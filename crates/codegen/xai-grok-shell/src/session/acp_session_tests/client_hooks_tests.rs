@@ -981,6 +981,7 @@ async fn nested_code_mode_hooks_replace_output_and_deliver_context_once_after_ou
             actor.agent.borrow().tool_bridge().toolset(),
             None,
         ).unwrap();
+        actor.chat_state_handle.push_assistant_response(outer_exec_call());
         let (progress, _receiver) = xai_grok_code_mode_protocol::nested_tool_progress_channel();
         let output = actor.dispatch_code_mode_nested_tool(
             xai_grok_code_mode_protocol::CodeModeNestedToolCall {
@@ -1013,6 +1014,14 @@ async fn nested_code_mode_hooks_replace_output_and_deliver_context_once_after_ou
         assert!(!conversation.iter().any(|item| item.text_content().contains("private-original-output")));
         assert!(actor.code_mode_hook_followups.borrow().is_empty());
     }).await;
+}
+
+fn outer_exec_call() -> ConversationItem {
+    ConversationItem::assistant_tool_calls(vec![xai_grok_sampling_types::ToolCall {
+        id: "outer-exec".into(),
+        name: "exec".into(),
+        arguments: r#"{"source":"await tools.mock_replacement_tool({})"}"#.into(),
+    }])
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -1321,6 +1330,9 @@ async fn delivered_nested_post_hook_notes_trigger_compaction_and_preflight() {
             assert!(actor.check_auto_compact_needed().await.is_none());
             assert!(actor.check_preflight_overflow().await.is_none());
 
+            actor
+                .chat_state_handle
+                .push_assistant_response(outer_exec_call());
             let (progress, _receiver) = xai_grok_code_mode_protocol::nested_tool_progress_channel();
             actor
                 .dispatch_code_mode_nested_tool(
@@ -1805,6 +1817,15 @@ async fn post_tool_use_failure_additional_context_reaches_model() {
                     r#"{"todos":[{"id":"t1","content":"do","status":"completed"}]}"#,
                 ),
             };
+            actor
+                .chat_state_handle
+                .push_assistant_response(ConversationItem::assistant_tool_calls(vec![
+                    xai_grok_sampling_types::ToolCall {
+                        id: failing_call.id.as_str().into(),
+                        name: failing_call.function.name.clone(),
+                        arguments: failing_call.function.arguments.as_str().into(),
+                    },
+                ]));
 
             actor
                 .execute_tool_calls(vec![failing_call], None)

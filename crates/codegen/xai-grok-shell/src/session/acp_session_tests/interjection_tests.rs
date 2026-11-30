@@ -87,6 +87,17 @@ async fn model_authored_interjections_keep_agent_message_classification() {
         .await;
 }
 
+fn seed_read_result(chat: &xai_chat_state::ChatStateHandle, content: &str) {
+    chat.push_assistant_response(ConversationItem::assistant_tool_calls(vec![
+        xai_grok_sampling_types::ToolCall {
+            id: "call-1".into(),
+            name: "read_file".into(),
+            arguments: "{}".into(),
+        },
+    ]));
+    chat.push_tool_result(ConversationItem::tool_result("call-1", content));
+}
+
 /// Draining a mid-turn interjection pushes a standalone synthetic user
 /// message tagged [`SyntheticReason::Interjection`] — even when the
 /// conversation tail is a `ToolResult`. The tool result content must be
@@ -99,9 +110,7 @@ async fn drain_interjections_pushes_synthetic_user_message_after_tool_result() {
             let (actor, _gateway_rx) = build_actor().await;
 
             const TOOL_RESULT_CONTENT: &str = "file contents: fn main() {}";
-            actor
-                .chat_state_handle
-                .push_tool_result(ConversationItem::tool_result("call-1", TOOL_RESULT_CONTENT));
+            seed_read_result(&actor.chat_state_handle, TOOL_RESULT_CONTENT);
             actor.pending_interjections.push(PendingInterjection {
                 origin: crate::session::PromptOrigin::User,
                 text: "please also add tests".to_string(),
@@ -167,9 +176,7 @@ async fn drain_multiple_interjections_pushes_one_user_message_each_in_order() {
             let (actor, _gateway_rx) = build_actor().await;
 
             const TOOL_RESULT_CONTENT: &str = "tool output";
-            actor
-                .chat_state_handle
-                .push_tool_result(ConversationItem::tool_result("call-1", TOOL_RESULT_CONTENT));
+            seed_read_result(&actor.chat_state_handle, TOOL_RESULT_CONTENT);
             actor.pending_interjections.push(PendingInterjection {
                 origin: crate::session::PromptOrigin::User,
                 text: "first steer".to_string(),
