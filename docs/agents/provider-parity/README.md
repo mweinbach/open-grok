@@ -29,6 +29,8 @@ not start until `guides/cross-cutting.md` and the target provider's
 | Rubric / manifest | [`_research-rubric.md`](_research-rubric.md), [`_wave-manifest.md`](_wave-manifest.md) | — |
 | Map | [research/00-provider-map-raw.md](research/00-provider-map-raw.md) | [00-provider-map.md](00-provider-map.md) |
 | Z AI | [research/zai.md](research/zai.md) | [guides/zai.md](guides/zai.md) |
+| OpenAI Codex | [research/codex.md](research/codex.md) | [guides/codex.md](guides/codex.md) |
+| Custom endpoint | [research/custom.md](research/custom.md) | [guides/custom.md](guides/custom.md) |
 
 ## Pending (not yet in tree)
 
@@ -40,7 +42,6 @@ an invitation to implement.
 | --- | --- | --- |
 | Cross-cutting | `research/cross-cutting.md` | `guides/cross-cutting.md` |
 | xAI | `research/xai.md` | `guides/xai.md` |
-| OpenAI Codex | `research/codex.md` | `guides/codex.md` |
 | Kimi Platform | `research/kimi-platform.md` | `guides/kimi-platform.md` |
 | Kimi Code | `research/kimi-code.md` | `guides/kimi-code.md` |
 | Fireworks AI | `research/fireworks.md` | `guides/fireworks.md` |
@@ -51,7 +52,6 @@ an invitation to implement.
 | Google Gemini | `research/gemini.md` | `guides/gemini.md` |
 | OpenCode Go | `research/opencode-go.md` | `guides/opencode-go.md` |
 | OpenRouter | `research/openrouter.md` | `guides/openrouter.md` |
-| Custom endpoint | `research/custom.md` | `guides/custom.md` |
 
 Canonical runtime contract: [`../providers.md`](../providers.md),
 [`../../provider-architecture.md`](../../provider-architecture.md).
