@@ -14,8 +14,10 @@ use futures_util::StreamExt;
 use futures_util::stream::{BoxStream, Stream};
 
 use xai_grok_sampling_types::{
-    ConversationItem, ConversationResponse, ResponseModelMetadata, SamplingError, StopReason,
-    TokenUsage, messages as messages_types, rs,
+    ApiBackend, AssistantMessagePhase, BackendToolCallItem, BackendToolKind, ConversationItem,
+    ConversationResponse, ModelProvider, ProviderTurnMetaItem, ResponseModelMetadata,
+    SamplingError, StopReason, TokenUsage, encode_reasoning_origin_id, messages as messages_types,
+    rs,
 };
 
 use crate::doom_loop_recovery::FailedResponseCapture;
@@ -233,6 +235,7 @@ pub fn stream_responses<'a>(
         Vec::new(),
         Arc::new(AtomicBool::new(false)),
         FailedResponseCapture::default(),
+        None,
     )
 }
 
@@ -256,6 +259,31 @@ pub fn stream_responses_with_client_custom_tools<'a>(
         client_custom_tool_names,
         Arc::new(AtomicBool::new(false)),
         FailedResponseCapture::default(),
+        None,
+    )
+}
+
+/// Responses stream transform with explicit provider provenance and
+/// request-scoped custom-tool declarations.
+pub fn stream_responses_for_provider<'a>(
+    raw_stream: BoxStream<'a, Result<rs::ResponseStreamEvent, SamplingError>>,
+    model_metadata: Option<ResponseModelMetadata>,
+    request_id: RequestId,
+    idle_timeout: Duration,
+    doom_loop: Option<crate::doom_loop::DoomLoopSignalCollector>,
+    client_custom_tool_names: Vec<String>,
+    provider: ModelProvider,
+) -> impl Stream<Item = SamplingEvent> + Send + 'a {
+    stream_responses_tracked(
+        raw_stream,
+        model_metadata,
+        request_id,
+        idle_timeout,
+        doom_loop,
+        client_custom_tool_names,
+        Arc::new(AtomicBool::new(false)),
+        FailedResponseCapture::default(),
+        Some(provider),
     )
 }
 
@@ -263,6 +291,7 @@ pub fn stream_responses_with_client_custom_tools<'a>(
 /// client-executed custom calls from backend x_search (same Responses
 /// `CustomToolCall` wire item); `output_observed` is set once any model output
 /// is seen so the actor can suppress retries once a stream has produced output.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn stream_responses_tracked<'a>(
     raw_stream: BoxStream<'a, Result<rs::ResponseStreamEvent, SamplingError>>,
     model_metadata: Option<ResponseModelMetadata>,
@@ -272,6 +301,7 @@ pub(crate) fn stream_responses_tracked<'a>(
     client_custom_tool_names: Vec<String>,
     output_observed: Arc<AtomicBool>,
     failed_response: FailedResponseCapture,
+    provider: Option<ModelProvider>,
 ) -> impl Stream<Item = SamplingEvent> + Send + 'a {
     async_stream::stream! {
         use rs::{ResponseStreamEvent, Status};
@@ -592,11 +622,16 @@ pub(crate) fn stream_responses_tracked<'a>(
                             };
                         }
                         rs::OutputItem::CustomToolCall(ct) => {
-                            // xAI's current Responses schema returns hosted X
-                            // search as `x_search_call`. The transport adapter
-                            // normalizes that provider-only item to a backend
-                            // CustomToolCall so the rest of the harness can keep
-                            // one provider-neutral lifecycle.
+                            // xAI's Responses schema returns hosted X search (`xs_*`)
+                            // and attachment search (`as_*`) as backend custom calls.
+                            let backend_name = if ct.id.starts_with("as_")
+                                || ct.call_id.starts_with("as_")
+                                || ct.name.contains("attachment_search")
+                            {
+                                "attachment_search"
+                            } else {
+                                "x_search"
+                            };
                             let was_started = backend_output_started.contains(&added_event.output_index)
                                 || backend_tool_started.contains(&ct.id)
                                 || backend_tool_started.contains(&ct.call_id);
@@ -607,7 +642,7 @@ pub(crate) fn stream_responses_tracked<'a>(
                                 yield SamplingEvent::BackendToolCallStarted {
                                     request_id: request_id.clone(),
                                     call_id: ct.id,
-                                    name: "x_search".to_string(),
+                                    name: backend_name.to_string(),
                                 };
                             }
                         }
@@ -898,6 +933,14 @@ pub(crate) fn stream_responses_tracked<'a>(
                         rs::OutputItem::CustomToolCall(ct)
                             if !client_custom_tool_names.iter().any(|name| name == &ct.name) =>
                         {
+                            let backend_name = if ct.id.starts_with("as_")
+                                || ct.call_id.starts_with("as_")
+                                || ct.name.contains("attachment_search")
+                            {
+                                "attachment_search"
+                            } else {
+                                "x_search"
+                            };
                             let was_started = backend_output_started.contains(&done_event.output_index)
                                 || backend_tool_started.contains(&ct.id)
                                 || backend_tool_started.contains(&ct.call_id);
@@ -908,14 +951,14 @@ pub(crate) fn stream_responses_tracked<'a>(
                                 yield SamplingEvent::BackendToolCallStarted {
                                     request_id: request_id.clone(),
                                     call_id: ct.id.clone(),
-                                    name: "x_search".to_string(),
+                                    name: backend_name.to_string(),
                                 };
                             }
                             let result = serde_json::to_value(ct).ok();
                             yield SamplingEvent::BackendToolCallCompleted {
                                 request_id: request_id.clone(),
                                 call_id: ct.id.clone(),
-                                name: "x_search".to_string(),
+                                name: backend_name.to_string(),
                                 result,
                             };
                         }
@@ -938,7 +981,7 @@ pub(crate) fn stream_responses_tracked<'a>(
 
                 // A done event without a preceding delta still carries the
                 // complete custom input. For backend custom calls it remains
-                // the x_search lifecycle start signal.
+                // the x_search / attachment_search lifecycle start signal.
                 ResponseStreamEvent::ResponseCustomToolCallInputDone(ev) => {
                     if let Some(&tool_index) = output_to_tool_index.get(&ev.output_index) {
                         completed_custom_inputs.insert(ev.item_id.clone());
@@ -968,6 +1011,11 @@ pub(crate) fn stream_responses_tracked<'a>(
                             };
                         }
                     } else {
+                        let backend_name = if ev.item_id.starts_with("as_") {
+                            "attachment_search"
+                        } else {
+                            "x_search"
+                        };
                         let was_started = backend_output_started.contains(&ev.output_index)
                             || backend_tool_started.contains(&ev.item_id);
                         backend_output_started.insert(ev.output_index);
@@ -976,7 +1024,7 @@ pub(crate) fn stream_responses_tracked<'a>(
                             yield SamplingEvent::BackendToolCallStarted {
                                 request_id: request_id.clone(),
                                 call_id: ev.item_id.clone(),
-                                name: "x_search".to_string(),
+                                name: backend_name.to_string(),
                             };
                         }
                     }
@@ -1125,14 +1173,30 @@ pub(crate) fn stream_responses_tracked<'a>(
         // `u.total_tokens` to `context_details.input + output` when
         // the backend emits it; on older deployments the wire
         // value passes through unchanged.
+        let cache_creation_prompt_tokens = response
+            .metadata
+            .as_mut()
+            .and_then(|m| m.remove(crate::client::CACHE_WRITE_TOKENS_METADATA_KEY))
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or(0);
+
+        let assistant_phase = response
+            .metadata
+            .as_mut()
+            .and_then(|m| m.remove(crate::client::ASSISTANT_PHASE_METADATA_KEY))
+            .and_then(|s| match s.as_str() {
+                "commentary" => Some(AssistantMessagePhase::Commentary),
+                "final_answer" => Some(AssistantMessagePhase::FinalAnswer),
+                _ => None,
+            });
+
         let usage = response.usage.as_ref().map(|u| TokenUsage {
             prompt_tokens: u.input_tokens,
             completion_tokens: u.output_tokens,
             total_tokens: u.total_tokens,
             reasoning_tokens: u.output_tokens_details.reasoning_tokens,
             cached_prompt_tokens: u.input_tokens_details.cached_tokens,
-            // Responses API has no cache-write signal.
-            cache_creation_prompt_tokens: 0,
+            cache_creation_prompt_tokens,
         });
 
         let cost_usd_ticks = response
@@ -1193,6 +1257,37 @@ pub(crate) fn stream_responses_tracked<'a>(
                 &mut items,
                 summaries,
             );
+        }
+        if let Some(origin_provider) = provider {
+            for item in &mut items {
+                if let ConversationItem::Reasoning(reasoning) = item {
+                    reasoning.id = encode_reasoning_origin_id(
+                        origin_provider,
+                        ApiBackend::Responses,
+                        &reasoning.id,
+                    );
+                }
+            }
+            if let Some(phase) = assistant_phase {
+                let insert_pos = items
+                    .iter()
+                    .rposition(|item| matches!(item, ConversationItem::Assistant(_)));
+                if let Some(pos) = insert_pos {
+                    items.insert(
+                        pos,
+                        ConversationItem::BackendToolCall(BackendToolCallItem {
+                            kind: BackendToolKind::ProviderTurnMeta(ProviderTurnMetaItem {
+                                id: format!("og_meta_{}", request_id.as_str()),
+                                provider: origin_provider,
+                                phase: Some(phase),
+                                thought_signatures: Vec::new(),
+                                reasoning_details: Vec::new(),
+                                annotations: Vec::new(),
+                            }),
+                        }),
+                    );
+                }
+            }
         }
 
         let has_tool_calls = items.iter().any(|i| match i {
@@ -1486,6 +1581,7 @@ mod tests {
                 Vec::new(),
                 Arc::new(AtomicBool::new(false)),
                 capture.clone(),
+                None,
             ))
             .await;
 
@@ -2459,6 +2555,7 @@ mod tests {
             Vec::new(),
             Arc::clone(&output_observed),
             FailedResponseCapture::default(),
+            None,
         ))
         .await;
 

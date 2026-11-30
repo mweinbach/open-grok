@@ -35,7 +35,10 @@ use crate::retry::{
     self as retry_mod, RetryDecision, classify_error, clone_error, resolve_max_retries,
 };
 use crate::stream::responses::stream_responses_tracked;
-use crate::stream::{stream_chat_completions, stream_google_ai_studio, stream_messages};
+use crate::stream::{
+    stream_chat_completions_for_provider, stream_google_ai_studio_for_provider,
+    stream_messages_for_provider,
+};
 use crate::types::RequestId;
 
 /// Default per-chunk idle timeout when neither config nor caller
@@ -568,6 +571,7 @@ async fn run_one_attempt(
     output_observed: Arc<AtomicBool>,
 ) -> AttemptOutcome {
     let length_policy = request.length_policy;
+    let provider = client.provider();
     match client.api_backend() {
         ApiBackend::ChatCompletions => {
             let (raw, metadata) = match client.conversation_stream(request).await {
@@ -575,7 +579,13 @@ async fn run_one_attempt(
                 Err(e) => return AttemptOutcome::InitFailed { error: e },
             };
             let (teed, captured) = tee_errors(raw);
-            let l2 = stream_chat_completions(teed, metadata, request_id.clone(), idle_timeout);
+            let l2 = stream_chat_completions_for_provider(
+                teed,
+                metadata,
+                request_id.clone(),
+                idle_timeout,
+                provider,
+            );
             drive_l2(
                 l2,
                 request_id,
@@ -617,6 +627,7 @@ async fn run_one_attempt(
                 client_custom_tool_names,
                 Arc::clone(&output_observed),
                 failed_response.clone(),
+                Some(provider),
             );
             drive_l2(
                 l2,
@@ -637,7 +648,13 @@ async fn run_one_attempt(
                 Err(e) => return AttemptOutcome::InitFailed { error: e },
             };
             let (teed, captured) = tee_errors(raw);
-            let l2 = stream_messages(teed, metadata, request_id.clone(), idle_timeout);
+            let l2 = stream_messages_for_provider(
+                teed,
+                metadata,
+                request_id.clone(),
+                idle_timeout,
+                provider,
+            );
             drive_l2(
                 l2,
                 request_id,
@@ -657,7 +674,13 @@ async fn run_one_attempt(
                 Err(e) => return AttemptOutcome::InitFailed { error: e },
             };
             let (teed, captured) = tee_errors(raw);
-            let l2 = stream_google_ai_studio(teed, metadata, request_id.clone(), idle_timeout);
+            let l2 = stream_google_ai_studio_for_provider(
+                teed,
+                metadata,
+                request_id.clone(),
+                idle_timeout,
+                provider,
+            );
             drive_l2(
                 l2,
                 request_id,

@@ -10,8 +10,10 @@ use futures_util::StreamExt;
 use futures_util::stream::{BoxStream, Stream};
 
 use xai_grok_sampling_types::{
-    AssistantItem, ChatCompletionChunk, ConversationItem, ConversationResponse,
-    ResponseModelMetadata, SamplingError, StopReason, TokenUsage, ToolCall,
+    ApiBackend, AssistantItem, BackendToolCallItem, BackendToolKind, ChatCompletionChunk,
+    ConversationItem, ConversationResponse, FinishReason, ModelProvider, ProviderTurnMetaItem,
+    ResponseModelMetadata, SamplingError, StopReason, ThoughtSignatureEntry, TokenUsage, ToolCall,
+    encode_reasoning_origin_id,
 };
 
 use crate::events::{SamplingChannel, SamplingErrorInfo, SamplingEvent};
@@ -21,23 +23,34 @@ use crate::types::RequestId;
 /// Transform a raw Chat Completions chunk stream into a stream of
 /// [`SamplingEvent`]s.
 ///
-/// The output stream emits exactly one terminal event per request:
-/// [`SamplingEvent::Completed`] on normal stream end, or
-/// [`SamplingEvent::Failed`] on error / idle timeout. Callers must not
-/// consume past the terminal event (the implementation `return`s after
-/// yielding it).
-///
-/// `idle_timeout` covers two cases:
-/// 1. The transport stops yielding chunks at all (`tokio::time::timeout`).
-/// 2. The transport keeps yielding empty / keepalive chunks but no
-///    meaningful content (separate `last_content_chunk_at` timer).
-///
-/// Both produce `SamplingEvent::Failed { kind: IdleTimeout }`.
+/// Uses [`ModelProvider::Xai`] as the default provenance stamp when the caller
+/// does not supply a provider; prefer [`stream_chat_completions_for_provider`]
+/// when the active provider is known.
 pub fn stream_chat_completions<'a>(
     raw_stream: BoxStream<'a, Result<ChatCompletionChunk, SamplingError>>,
     model_metadata: Option<ResponseModelMetadata>,
     request_id: RequestId,
     idle_timeout: Duration,
+) -> impl Stream<Item = SamplingEvent> + Send + 'a {
+    stream_chat_completions_for_provider(
+        raw_stream,
+        model_metadata,
+        request_id,
+        idle_timeout,
+        ModelProvider::Xai,
+    )
+}
+
+/// Transform a raw Chat Completions chunk stream into a stream of
+/// [`SamplingEvent`]s with explicit provider provenance for cross-provider
+/// history sanitization and lossless turn metadata (`reasoning_details`,
+/// Gemini `extra_content.google.thought_signature`).
+pub fn stream_chat_completions_for_provider<'a>(
+    raw_stream: BoxStream<'a, Result<ChatCompletionChunk, SamplingError>>,
+    model_metadata: Option<ResponseModelMetadata>,
+    request_id: RequestId,
+    idle_timeout: Duration,
+    provider: ModelProvider,
 ) -> impl Stream<Item = SamplingEvent> + Send + 'a {
     async_stream::stream! {
         let stream_start = Instant::now();
@@ -66,37 +79,19 @@ pub fn stream_chat_completions<'a>(
         let mut usage: Option<TokenUsage> = None;
         let mut cost_usd_ticks: Option<i64> = None;
         let mut finish_reason: Option<StopReason> = None;
+        let mut raw_finish_reason: Option<FinishReason> = None;
 
         let mut content_acc = String::new();
         let mut reasoning_acc = String::new();
+        let mut reasoning_details_acc: Vec<serde_json::Value> = Vec::new();
         // Tool call deltas keyed by positional index. Each entry is
-        // (id, name, arguments_buffer); the first chunk for an index
-        // carries id+name and starts the arguments buffer, subsequent
-        // chunks append to arguments only.
-        let mut tool_call_acc: BTreeMap<u32, (String, String, String)> = BTreeMap::new();
-        // Exactly-once guard for ToolCallArgumentsComplete.
-        //
-        // Chat Completions has no per-call "arguments done" signal, so
-        // completion is inferred only once the chunk carrying `finish_reason`
-        // has been processed. Parallel calls may interleave
-        // arbitrarily, so a later index never proves an earlier call is done.
+        // (id, name, arguments_buffer, thought_signature).
+        let mut tool_call_acc: BTreeMap<u32, (String, String, String, Option<String>)> =
+            BTreeMap::new();
         let mut arguments_complete_emitted: BTreeSet<u32> = BTreeSet::new();
 
-        // Index counter spanning text + reasoning chunks (matches the
-        // shell's chunk_index used for notification correlation).
         let mut chunk_index: u64 = 0;
-        // Separate counter for AgentMessageChunk (text-only) emissions;
-        // mirrored onto ConversationResponse.message_chunks_emitted so
-        // downstream can detect lost-streaming-events scenarios.
         let mut message_chunk_count: u64 = 0;
-
-        // Content-aware idle timer: the outer
-        // `tokio::time::timeout(idle_timeout, stream.next())` already
-        // catches "transport stops yielding chunks". This second timer
-        // catches the more subtle case where the model keeps emitting
-        // keepalive / empty-delta SSE events that satisfy the outer
-        // timer but make no real progress -- some inference engines
-        // do exactly that.
         let mut last_content_chunk_at = Instant::now();
 
         let mut stream = raw_stream;
@@ -136,9 +131,7 @@ pub fn stream_chat_completions<'a>(
             }
 
             if let Some(u) = chunk.usage.clone() {
-                // Wire cost is cumulative for the response, so last-write-wins.
-                // Never clobber a known cost with missing/unreported.
-                let chunk_cost = xai_grok_sampling_types::reported_cost_ticks(u.cost_in_usd_ticks);
+                let chunk_cost = u.resolved_cost_usd_ticks();
                 cost_usd_ticks = match (cost_usd_ticks, chunk_cost) {
                     (_, Some(n)) => Some(n),
                     (prev, None) => prev,
@@ -146,14 +139,13 @@ pub fn stream_chat_completions<'a>(
                 usage = Some(u.into());
             }
 
-            // Track whether this chunk carried meaningful content.
-            // Set inside the choices loop and checked at the end.
             let mut chunk_has_content = false;
             let mut finish_seen = false;
 
             for choice in chunk.choices.into_iter() {
                 first_choice_seen = true;
                 if let Some(fr) = choice.finish_reason {
+                    raw_finish_reason = Some(fr);
                     finish_reason = Some(fr.into());
                     chunk_has_content = true;
                     finish_seen = true;
@@ -204,12 +196,21 @@ pub fn stream_chat_completions<'a>(
                     };
                 }
 
+                if !delta.reasoning_details.is_empty() {
+                    chunk_has_content = true;
+                    for detail in &delta.reasoning_details {
+                        if let Ok(val) = serde_json::to_value(detail) {
+                            reasoning_details_acc.push(val);
+                        }
+                    }
+                }
+
                 for tc_delta in delta.tool_calls.into_iter() {
                     chunk_has_content = true;
 
                     let entry = tool_call_acc
                         .entry(tc_delta.index)
-                        .or_insert_with(|| (String::new(), String::new(), String::new()));
+                        .or_insert_with(|| (String::new(), String::new(), String::new(), None));
 
                     let mut id_for_event: Option<String> = None;
                     let mut name_for_event: Option<String> = None;
@@ -229,6 +230,15 @@ pub fn stream_chat_completions<'a>(
                             args_for_event = Some(args);
                         }
                     }
+                    if let Some(sig) = tc_delta
+                        .extra_content
+                        .as_ref()
+                        .and_then(|v| v.pointer("/google/thought_signature"))
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
+                    {
+                        entry.3 = Some(sig.to_owned());
+                    }
 
                     yield SamplingEvent::ToolCallDelta {
                         request_id: request_id.clone(),
@@ -240,9 +250,8 @@ pub fn stream_chat_completions<'a>(
                 }
             }
 
-            // Terminal chunk: every started call's arguments are final.
             if finish_seen {
-                for (index, (id, name, _)) in tool_call_acc.iter() {
+                for (index, (id, name, _, _)) in tool_call_acc.iter() {
                     if arguments_complete_emitted.insert(*index) {
                         yield SamplingEvent::ToolCallArgumentsComplete {
                             request_id: request_id.clone(),
@@ -268,6 +277,26 @@ pub fn stream_chat_completions<'a>(
             }
         }
 
+        // Terminal error finish reasons indicate mid-stream provider failure;
+        // fail cleanly so the retry loop can recover instead of emitting a
+        // truncated turn as Stop.
+        if let Some(
+            fr @ (FinishReason::Error
+            | FinishReason::NetworkError
+            | FinishReason::InsufficientSystemResource
+            | FinishReason::Aborted),
+        ) = raw_finish_reason
+        {
+            let err = SamplingError::EventStreamError(format!(
+                "Chat Completions stream terminated with provider finish_reason `{fr:?}`"
+            ));
+            yield SamplingEvent::Failed {
+                request_id: request_id.clone(),
+                error: SamplingErrorInfo::from(&err),
+            };
+            return;
+        }
+
         // EOF (including [DONE] without a finish chunk) does not establish
         // that streamed text or tool arguments are complete. Retry through the
         // normal transport-error path and never finalize partial tool calls.
@@ -283,12 +312,22 @@ pub fn stream_chat_completions<'a>(
         }
 
         // ── Build the final response ─────────────────────────────────
+        let mut thought_signatures: Vec<ThoughtSignatureEntry> = Vec::new();
         let tool_calls: Vec<ToolCall> = tool_call_acc
             .into_values()
-            .map(|(id, name, arguments)| ToolCall {
-                id: std::sync::Arc::<str>::from(id),
-                name,
-                arguments: std::sync::Arc::<str>::from(arguments),
+            .map(|(id, name, arguments, thought_sig)| {
+                if let Some(signature) = thought_sig {
+                    thought_signatures.push(ThoughtSignatureEntry {
+                        call_id: Some(id.clone()),
+                        part_index: None,
+                        signature,
+                    });
+                }
+                ToolCall {
+                    id: std::sync::Arc::<str>::from(id),
+                    name,
+                    arguments: std::sync::Arc::<str>::from(arguments),
+                }
             })
             .collect();
 
@@ -297,29 +336,38 @@ pub fn stream_chat_completions<'a>(
             finish_reason = Some(StopReason::ToolCalls);
         }
 
-        // Build the trailing Assistant + any reasoning sibling.
+        // Build the trailing Assistant + any reasoning/metadata siblings.
         let mut items: Vec<ConversationItem> = Vec::new();
         if first_choice_seen {
             if !reasoning_acc.is_empty() {
-                // Some gateways (e.g. OpenRouter) omit
-                // `completion_tokens_details.reasoning_tokens` from the usage
-                // chunk. Fall back to a character-based estimate from the
-                // streamed reasoning text so token accounting stays non-zero.
                 if let Some(u) = usage.as_mut()
                     && u.reasoning_tokens == 0
                 {
                     u.reasoning_tokens = estimate_reasoning_tokens(&reasoning_acc);
                 }
-                items.push(ConversationItem::Reasoning(
-                    xai_grok_sampling_types::synthesized_reasoning_item(reasoning_acc),
-                ));
+                let mut reasoning =
+                    xai_grok_sampling_types::synthesized_reasoning_item(reasoning_acc);
+                reasoning.id =
+                    encode_reasoning_origin_id(provider, ApiBackend::ChatCompletions, "");
+                items.push(ConversationItem::Reasoning(reasoning));
+            }
+            if !reasoning_details_acc.is_empty() || !thought_signatures.is_empty() {
+                items.push(ConversationItem::BackendToolCall(BackendToolCallItem {
+                    kind: BackendToolKind::ProviderTurnMeta(ProviderTurnMetaItem {
+                        id: format!("og_meta_{}", request_id.as_str()),
+                        provider,
+                        phase: None,
+                        thought_signatures,
+                        reasoning_details: reasoning_details_acc,
+                        annotations: Vec::new(),
+                    }),
+                }));
             }
             items.push(ConversationItem::Assistant(AssistantItem {
                 content: std::sync::Arc::<str>::from(content_acc),
                 tool_calls,
                 model_id: Some(model),
                 model_fingerprint,
-                // Chat Completions does not echo the applied reasoning effort.
                 reasoning_effort: None,
             }));
         } else {
@@ -385,6 +433,7 @@ mod tests {
                     index: i as u32,
                     delta,
                     finish_reason: None,
+                    runinfra: None,
                 })
                 .collect(),
             usage: None,
@@ -765,9 +814,7 @@ mod tests {
             prompt_tokens: 100,
             completion_tokens: 150,
             total_tokens: 250,
-            prompt_tokens_details: None,
-            completion_tokens_details: None,
-            cost_in_usd_ticks: None,
+            ..Default::default()
         });
 
         let chunks: Vec<Result<ChatCompletionChunk, SamplingError>> = vec![
@@ -838,6 +885,7 @@ mod tests {
                     name: Some("do_thing".into()),
                     arguments: Some("{\"x\": \"trunc".into()),
                 }),
+                extra_content: None,
             }],
             tool_call_id: None,
         }]);
@@ -950,6 +998,7 @@ mod tests {
                     name: Some("do_thing".into()),
                     arguments: Some("{\"x\":".into()),
                 }),
+                extra_content: None,
             }],
             tool_call_id: None,
         }]);
@@ -968,6 +1017,7 @@ mod tests {
                     name: None,
                     arguments: Some("1}".into()),
                 }),
+                extra_content: None,
             }],
             tool_call_id: None,
         }]);
@@ -1112,9 +1162,7 @@ mod tests {
             prompt_tokens: 100,
             completion_tokens: 50,
             total_tokens: 150,
-            prompt_tokens_details: None,
-            completion_tokens_details: None,
-            cost_in_usd_ticks: None,
+            ..Default::default()
         });
 
         let chunks: Vec<Result<ChatCompletionChunk, SamplingError>> = vec![
@@ -1152,9 +1200,8 @@ mod tests {
                 prompt_tokens: 10,
                 completion_tokens: 5,
                 total_tokens: 15,
-                prompt_tokens_details: None,
-                completion_tokens_details: None,
                 cost_in_usd_ticks: wire,
+                ..Default::default()
             });
             let chunks: Vec<Result<ChatCompletionChunk, SamplingError>> = vec![
                 Ok(text_chunk("ok")),
@@ -1185,18 +1232,16 @@ mod tests {
             prompt_tokens: 10,
             completion_tokens: 5,
             total_tokens: 15,
-            prompt_tokens_details: None,
-            completion_tokens_details: None,
             cost_in_usd_ticks: Some(99),
+            ..Default::default()
         });
         let mut second = make_chunk(vec![ChatChunkDelta::default()]);
         second.usage = Some(Usage {
             prompt_tokens: 12,
             completion_tokens: 6,
             total_tokens: 18,
-            prompt_tokens_details: None,
-            completion_tokens_details: None,
             cost_in_usd_ticks: Some(0),
+            ..Default::default()
         });
         let chunks: Vec<Result<ChatCompletionChunk, SamplingError>> = vec![
             Ok(text_chunk("ok")),
@@ -1240,6 +1285,7 @@ mod tests {
                     name: name.map(Into::into),
                     arguments: args.map(Into::into),
                 }),
+                extra_content: None,
             }],
             tool_call_id: None,
         }])

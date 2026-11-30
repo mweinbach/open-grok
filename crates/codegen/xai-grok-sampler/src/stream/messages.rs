@@ -11,8 +11,9 @@ use futures_util::stream::{BoxStream, Stream};
 
 use xai_grok_sampling_types::messages::{self, MessageStreamEvent};
 use xai_grok_sampling_types::{
-    AssistantItem, ConversationItem, ConversationResponse, ResponseModelMetadata, SamplingError,
-    StopReason, TokenUsage, ToolCall, rs,
+    ApiBackend, AssistantItem, BackendToolCallItem, BackendToolKind, ConversationItem,
+    ConversationResponse, ModelProvider, ProviderRawInputItem, ResponseModelMetadata,
+    SamplingError, StopReason, TokenUsage, ToolCall, encode_reasoning_origin_id, rs,
 };
 
 use crate::events::{SamplingChannel, SamplingErrorInfo, SamplingEvent};
@@ -22,7 +23,7 @@ use crate::types::RequestId;
 /// Returns whether a Messages API event reflects real model progress rather than a liveness-only heartbeat (Ping).
 pub(crate) fn messages_event_has_meaningful_content(event: &MessageStreamEvent) -> bool {
     match event {
-        MessageStreamEvent::Ping => false,
+        MessageStreamEvent::Ping | MessageStreamEvent::Unknown => false,
         MessageStreamEvent::MessageStart { .. }
         | MessageStreamEvent::MessageDelta { .. }
         | MessageStreamEvent::MessageStop
@@ -33,10 +34,6 @@ pub(crate) fn messages_event_has_meaningful_content(event: &MessageStreamEvent) 
     }
 }
 
-/// Per-block streaming accumulator. The Anthropic Messages API reports
-/// content as a sequence of indexed blocks (text / thinking /
-/// tool_use), each with start / delta / stop events. We accumulate
-/// per-index and finalize each block on `ContentBlockStop`.
 struct BlockState {
     block_type: BlockType,
     text_acc: String,
@@ -45,8 +42,8 @@ struct BlockState {
     args_acc: String,
     thinking_acc: String,
     signature: String,
-    /// The first `SignatureDelta` replaces a start-seeded signature (no doubling); later deltas append.
     signature_delta_seen: bool,
+    compaction_acc: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -54,22 +51,34 @@ enum BlockType {
     Text,
     ToolUse,
     Thinking,
+    Compaction,
 }
 
 /// Transform a raw Anthropic Messages API stream into a stream of
 /// [`SamplingEvent`]s.
-///
-/// Yields exactly one terminal event ([`SamplingEvent::Completed`] or
-/// [`SamplingEvent::Failed`]) per request. Server-side `Error` events
-/// translate to `SamplingError::Api { status: 500, .. }` so the actor's
-/// retry loop treats them as retryable transport-level errors.
-/// Empty tool-input placeholders are finalized only after a non-truncated
-/// stop is known; populated JSON inputs may complete at their block stop.
 pub fn stream_messages<'a>(
     raw_stream: BoxStream<'a, Result<MessageStreamEvent, SamplingError>>,
     model_metadata: Option<ResponseModelMetadata>,
     request_id: RequestId,
     idle_timeout: Duration,
+) -> impl Stream<Item = SamplingEvent> + Send + 'a {
+    stream_messages_for_provider(
+        raw_stream,
+        model_metadata,
+        request_id,
+        idle_timeout,
+        ModelProvider::Custom,
+    )
+}
+
+/// Transform a raw Anthropic Messages API stream into a stream of
+/// [`SamplingEvent`]s with explicit provider provenance.
+pub fn stream_messages_for_provider<'a>(
+    raw_stream: BoxStream<'a, Result<MessageStreamEvent, SamplingError>>,
+    model_metadata: Option<ResponseModelMetadata>,
+    request_id: RequestId,
+    idle_timeout: Duration,
+    provider: ModelProvider,
 ) -> impl Stream<Item = SamplingEvent> + Send + 'a {
     async_stream::stream! {
         use messages::{ContentBlock, StreamDelta};
@@ -89,13 +98,9 @@ pub fn stream_messages<'a>(
             };
         }
 
-        // Per-block accumulators keyed by content block index.
         let mut blocks: BTreeMap<u32, BlockState> = BTreeMap::new();
 
-        // Final-message-level accumulators
         let mut final_model: Option<String> = None;
-        // Anthropic Messages API `input_tokens` is the uncached portion; cache hits and writes are reported
-        // in separate buckets and must be summed for the true total prompt size.
         let mut final_input_tokens: u32 = 0;
         let mut final_cache_read_input_tokens: u32 = 0;
         let mut final_cache_creation_input_tokens: u32 = 0;
@@ -104,27 +109,18 @@ pub fn stream_messages<'a>(
         let mut final_stop_message: Option<String> = None;
         let mut final_message_id: Option<String> = None;
         let mut final_raw_stop_reason: Option<String> = None;
-        // The provider's matched stop sequence (Messages `message_delta.stop_sequence`),
-        // set only on a `stop_sequence`-terminated turn; carried through so the
-        // headless `streaming-messages-json` consumer can echo it.
         let mut final_stop_sequence: Option<String> = None;
 
-        // Assistant-response accumulators (built up as ContentBlockStop events fire)
-        // Each thinking block becomes its own `rs::ReasoningItem`, emitted as sibling `ConversationItem::Reasoning`s before the trailing Assistant
-        // Keeping every block matters: a narration block after real reasoning must not evict it from passback
         let mut assistant_text = String::new();
         let mut assistant_tool_calls: BTreeMap<u32, ToolCall> = BTreeMap::new();
         let mut assistant_reasoning: Vec<rs::ReasoningItem> = Vec::new();
+        let mut compaction_items: Vec<ConversationItem> = Vec::new();
 
-        // Index counters
         let mut chunk_index: u64 = 0;
         let mut message_chunk_count: u64 = 0;
         let mut first_token_emitted = false;
         let mut last_content_chunk_at = Instant::now();
 
-        // Tool-call index counter for per-tool deltas (separate from
-        // the block index, which can be interleaved with text/thinking
-        // blocks).
         let mut next_tool_index: u32 = 0;
         let mut block_to_tool_index: BTreeMap<u32, u32> = BTreeMap::new();
 
@@ -162,23 +158,37 @@ pub fn stream_messages<'a>(
                 MessageStreamEvent::MessageStart { message } => {
                     final_message_id = Some(message.id.clone());
                     final_model = Some(message.model.clone());
-                    final_input_tokens = message.usage.input_tokens;
-                    final_cache_read_input_tokens = message.usage.cache_read_input_tokens;
-                    final_cache_creation_input_tokens = message.usage.cache_creation_input_tokens;
-                    // Surface the real id/model/input-usage in order, before any
-                    // content, so partial-mode framing emits them on the real
-                    // `message_start` instead of a synthesized placeholder.
+                    if !message.usage.iterations.is_empty() {
+                        final_input_tokens = message
+                            .usage
+                            .iterations
+                            .iter()
+                            .fold(0u32, |acc, it| acc.saturating_add(it.input_tokens));
+                        final_cache_read_input_tokens = message
+                            .usage
+                            .iterations
+                            .iter()
+                            .fold(0u32, |acc, it| acc.saturating_add(it.cache_read_input_tokens));
+                        final_cache_creation_input_tokens = message
+                            .usage
+                            .iterations
+                            .iter()
+                            .fold(0u32, |acc, it| {
+                                acc.saturating_add(it.cache_creation_input_tokens)
+                            });
+                    } else {
+                        final_input_tokens = message.usage.input_tokens;
+                        final_cache_read_input_tokens = message.usage.cache_read_input_tokens;
+                        final_cache_creation_input_tokens =
+                            message.usage.cache_creation_input_tokens;
+                    }
                     yield SamplingEvent::ResponseStarted {
                         request_id: request_id.clone(),
                         message_id: message.id,
                         model: message.model,
-                        input_tokens: u64::from(message.usage.input_tokens),
-                        cache_read_input_tokens: u64::from(
-                            message.usage.cache_read_input_tokens,
-                        ),
-                        cache_creation_input_tokens: u64::from(
-                            message.usage.cache_creation_input_tokens,
-                        ),
+                        input_tokens: u64::from(final_input_tokens),
+                        cache_read_input_tokens: u64::from(final_cache_read_input_tokens),
+                        cache_creation_input_tokens: u64::from(final_cache_creation_input_tokens),
                     };
                 }
 
@@ -201,6 +211,7 @@ pub fn stream_messages<'a>(
                                 thinking_acc: thinking.clone(),
                                 signature: signature.clone(),
                                 signature_delta_seen: false,
+                                compaction_acc: String::new(),
                             },
                         );
                         if !first_token_emitted {
@@ -222,6 +233,7 @@ pub fn stream_messages<'a>(
                                 thinking_acc: String::new(),
                                 signature: String::new(),
                                 signature_delta_seen: false,
+                                compaction_acc: String::new(),
                             },
                         );
                         if !first_token_emitted {
@@ -251,11 +263,10 @@ pub fn stream_messages<'a>(
                                 thinking_acc: String::new(),
                                 signature: String::new(),
                                 signature_delta_seen: false,
+                                compaction_acc: String::new(),
                             },
                         );
 
-                        // Emit initial id+name so subscribers can pre-allocate
-                        // UI for the tool call before arguments stream in.
                         yield SamplingEvent::ToolCallDelta {
                             request_id: request_id.clone(),
                             tool_index,
@@ -264,18 +275,52 @@ pub fn stream_messages<'a>(
                             arguments_delta: initial_arguments,
                         };
                     }
-                    // Encrypted reasoning the model chose to redact. Deliberately
-                    // parse-only: the `RedactedThinking` wire variant exists so a
-                    // stream that includes one deserializes instead of failing the
-                    // whole event parse and discarding an already-streamed
-                    // response, but its opaque `data` blob is not surfaced as a
-                    // `SamplingEvent` — forwarding it to the headless reducer's
-                    // `redacted_thinking` block would need a new event threaded
-                    // through the deferred sampler→shell→reducer hop and handled by
-                    // every `SamplingEvent` consumer (TUI included), so it is not
-                    // wired. No consumer claims redacted_thinking support.
+                    ContentBlock::Compaction { content } => {
+                        blocks.insert(
+                            index,
+                            BlockState {
+                                block_type: BlockType::Compaction,
+                                text_acc: String::new(),
+                                tool_name: String::new(),
+                                tool_id: String::new(),
+                                args_acc: String::new(),
+                                thinking_acc: String::new(),
+                                signature: String::new(),
+                                signature_delta_seen: false,
+                                compaction_acc: content.unwrap_or_default(),
+                            },
+                        );
+                    }
+                    ContentBlock::ServerToolUse { id, name, .. } => {
+                        yield SamplingEvent::BackendToolCallStarted {
+                            request_id: request_id.clone(),
+                            call_id: id,
+                            name,
+                        };
+                    }
+                    ContentBlock::WebSearchToolResult {
+                        tool_use_id,
+                        content,
+                    } => {
+                        yield SamplingEvent::BackendToolCallCompleted {
+                            request_id: request_id.clone(),
+                            call_id: tool_use_id,
+                            name: "web_search".to_owned(),
+                            result: Some(content),
+                        };
+                    }
+                    ContentBlock::ToolSearchToolResult {
+                        tool_use_id,
+                        content,
+                    } => {
+                        yield SamplingEvent::BackendToolCallCompleted {
+                            request_id: request_id.clone(),
+                            call_id: tool_use_id,
+                            name: "tool_search".to_owned(),
+                            result: Some(content),
+                        };
+                    }
                     ContentBlock::RedactedThinking { .. } => {}
-                    // Image / ToolResult are not expected in assistant streams.
                     _ => {}
                 },
 
@@ -301,8 +346,6 @@ pub fn stream_messages<'a>(
                                 }
                             }
                             StreamDelta::SignatureDelta { signature } => {
-                                // The first delta replaces any start-seeded signature so a gateway sending both never doubles it
-                                // Later deltas append: a signature split across deltas must survive whole
                                 if !state.signature_delta_seen {
                                     state.signature_delta_seen = true;
                                     state.signature.clear();
@@ -341,6 +384,12 @@ pub fn stream_messages<'a>(
                                     };
                                 }
                             }
+                            StreamDelta::CompactionDelta { content } => {
+                                if let Some(text) = content {
+                                    state.compaction_acc.push_str(&text);
+                                }
+                            }
+                            StreamDelta::CitationsDelta { .. } | StreamDelta::Unknown => {}
                         }
                     }
                 }
@@ -357,17 +406,12 @@ pub fn stream_messages<'a>(
                                 }
                             }
                             BlockType::Thinking => {
-                                // Surface the encrypted signature in order (at the
-                                // thinking block's stop) so partial-mode framing can
-                                // emit `signature_delta` before its `content_block_stop`.
                                 if !state.signature.is_empty() {
                                     yield SamplingEvent::ReasoningCompleted {
                                         request_id: request_id.clone(),
                                         signature: state.signature.clone(),
                                     };
                                 }
-                                // The block's deltas already streamed on the Reasoning channel
-                                // The reasoning item below carries the text back to the API, not `assistant_text`
                                 if !state.thinking_acc.is_empty()
                                     && signature_marks_narration(&state.signature)
                                 {
@@ -380,12 +424,6 @@ pub fn stream_messages<'a>(
                                     };
                                 }
                                 if !state.thinking_acc.is_empty() || !state.signature.is_empty() {
-                                    // Anthropic Messages API `Thinking` blocks uniquely
-                                    // carry an encrypted `signature` distinct
-                                    // from the text; either field may be
-                                    // empty. Build directly rather than via
-                                    // `synthesized_reasoning_item` since the
-                                    // helper assumes a non-empty summary.
                                     let summary = if state.thinking_acc.is_empty() {
                                         vec![]
                                     } else {
@@ -401,7 +439,11 @@ pub fn stream_messages<'a>(
                                         Some(state.signature)
                                     };
                                     assistant_reasoning.push(rs::ReasoningItem {
-                                        id: String::new(),
+                                        id: encode_reasoning_origin_id(
+                                            provider,
+                                            ApiBackend::Messages,
+                                            "",
+                                        ),
                                         summary,
                                         content: None,
                                         encrypted_content,
@@ -427,17 +469,37 @@ pub fn stream_messages<'a>(
                                     });
                                 }
                             }
+                            BlockType::Compaction => {
+                                if !state.compaction_acc.is_empty() {
+                                    let compaction_text = state.compaction_acc;
+                                    compaction_items.push(ConversationItem::BackendToolCall(
+                                        BackendToolCallItem {
+                                            kind: BackendToolKind::ProviderRawInput(
+                                                ProviderRawInputItem {
+                                                    id: format!(
+                                                        "anthropic_compact_{}_{index}",
+                                                        request_id.as_str()
+                                                    ),
+                                                    provider,
+                                                    raw: serde_json::json!({
+                                                        "type": "compaction",
+                                                        "content": compaction_text,
+                                                    }),
+                                                    cross_provider_fallback: Some(compaction_text),
+                                                },
+                                            ),
+                                        },
+                                    ));
+                                }
+                            }
                         }
                     }
                 }
 
                 MessageStreamEvent::MessageDelta { delta, usage } => {
-                    // Normalize the provider's stop detail to a plain message;
-                    // the shell logs it when it surfaces a refusal.
                     if let Some(details) = delta.stop_details {
                         final_stop_message = details.explanation;
                     }
-                    // Keep the exact wire string so consumers can echo it.
                     final_raw_stop_reason = delta
                         .stop_reason
                         .as_ref()
@@ -451,12 +513,8 @@ pub fn stream_messages<'a>(
                         messages::StopReason::MaxTokens => StopReason::Length,
                         messages::StopReason::StopSequence => StopReason::Stop,
                         messages::StopReason::ToolUse => StopReason::ToolCalls,
-                        // The model declined to continue; whatever streamed is
-                        // the complete response, so end the turn cleanly.
                         messages::StopReason::Refusal => StopReason::ContentFilter,
                         messages::StopReason::PauseTurn => {
-                            // Anthropic Messages API expects a resend-to-continue; we end the
-                            // turn instead, so leave a triage trail.
                             tracing::warn!(
                                 wire_stop_reason = "pause_turn",
                                 "pause_turn ended the turn like stop (no auto-continue)"
@@ -464,10 +522,6 @@ pub fn stream_messages<'a>(
                             StopReason::Stop
                         }
                         messages::StopReason::ModelContextWindowExceeded => {
-                            // Output-side overflow on a successful stream: stays in the
-                            // max_tokens truncation class — compact-on-error recovery needs
-                            // an Api error carrying model metadata plus a prompt-side
-                            // overflow, neither of which exists here.
                             tracing::warn!(
                                 wire_stop_reason = "model_context_window_exceeded",
                                 "context window hit mid-generation; mapping to the Length stop class"
@@ -482,28 +536,41 @@ pub fn stream_messages<'a>(
                             StopReason::Stop
                         }
                     }).or(final_stop_reason);
-                    final_output_tokens = usage.output_tokens;
-                    // Optional on the delta; preserve message_start values when omitted.
-                    if let Some(input) = usage.input_tokens {
-                        final_input_tokens = input;
-                    }
-                    if let Some(cache_read) = usage.cache_read_input_tokens {
-                        final_cache_read_input_tokens = cache_read;
-                    }
-                    if let Some(cache_creation) = usage.cache_creation_input_tokens {
-                        final_cache_creation_input_tokens = cache_creation;
+                    if !usage.iterations.is_empty() {
+                        final_input_tokens = usage
+                            .iterations
+                            .iter()
+                            .fold(0u32, |acc, it| acc.saturating_add(it.input_tokens));
+                        final_output_tokens = usage
+                            .iterations
+                            .iter()
+                            .fold(0u32, |acc, it| acc.saturating_add(it.output_tokens));
+                        final_cache_read_input_tokens = usage
+                            .iterations
+                            .iter()
+                            .fold(0u32, |acc, it| acc.saturating_add(it.cache_read_input_tokens));
+                        final_cache_creation_input_tokens = usage
+                            .iterations
+                            .iter()
+                            .fold(0u32, |acc, it| {
+                                acc.saturating_add(it.cache_creation_input_tokens)
+                            });
+                    } else {
+                        final_output_tokens = usage.output_tokens;
+                        if let Some(input) = usage.input_tokens {
+                            final_input_tokens = input;
+                        }
+                        if let Some(cache_read) = usage.cache_read_input_tokens {
+                            final_cache_read_input_tokens = cache_read;
+                        }
+                        if let Some(cache_creation) = usage.cache_creation_input_tokens {
+                            final_cache_creation_input_tokens = cache_creation;
+                        }
                     }
                 }
 
-                MessageStreamEvent::MessageStop => {
-                    // Final message complete; the loop exits naturally
-                    // when the underlying stream ends.
-                }
-
-                MessageStreamEvent::Ping => {
-                    // Liveness only, no action; the inner timeout was
-                    // already reset above by the successful `next()`.
-                }
+                MessageStreamEvent::MessageStop => {}
+                MessageStreamEvent::Ping | MessageStreamEvent::Unknown => {}
 
                 MessageStreamEvent::Error { error } => {
                     let error_message = format!("{}: {}", error.r#type, error.message);
@@ -513,7 +580,6 @@ pub fn stream_messages<'a>(
                         model_metadata: None,
                         retry_after_secs: None,
                         should_retry: None,
-                        // Messages-style error events carry no code slot.
                         error_code: None,
                     };
                     yield SamplingEvent::Failed {
@@ -559,9 +625,7 @@ pub fn stream_messages<'a>(
             }
         }
 
-        // ── Build the final response ─────────────────────────────────
         let model_id = final_model.unwrap_or_default();
-        // Match the OAI Responses convention: prompt_tokens = full prompt, cached_prompt_tokens = cache hits only.
         let total_prompt_tokens = final_input_tokens
             .saturating_add(final_cache_read_input_tokens)
             .saturating_add(final_cache_creation_input_tokens);
@@ -591,11 +655,11 @@ pub fn stream_messages<'a>(
             tool_calls: assistant_tool_calls.into_values().collect(),
             model_id: Some(model_id),
             model_fingerprint: None,
-            // The Messages API does not echo the applied reasoning effort.
             reasoning_effort: None,
         });
 
         let mut items: Vec<ConversationItem> = Vec::new();
+        items.extend(compaction_items);
         items.extend(assistant_reasoning.into_iter().map(ConversationItem::Reasoning));
         items.push(assistant_item);
 
@@ -607,7 +671,6 @@ pub fn stream_messages<'a>(
             items,
             stop_reason,
             usage,
-            // Anthropic Messages API carries no cost on the wire.
             cost_usd_ticks: None,
             message_chunks_emitted: message_chunk_count,
             doom_loop_signals: Vec::new(),

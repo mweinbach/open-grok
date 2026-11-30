@@ -26,9 +26,11 @@ async fn stream_text_and_thinking_tokens() {
                 finish_reason: None,
                 finish_message: None,
                 index: Some(0),
+                grounding_metadata: None,
             }],
             usage_metadata: None,
             model_version: Some("gemini-2.5-flash".to_string()),
+            prompt_feedback: None,
         }),
         Ok(GenerateContentResponse {
             candidates: vec![Candidate {
@@ -39,9 +41,11 @@ async fn stream_text_and_thinking_tokens() {
                 finish_reason: None,
                 finish_message: None,
                 index: Some(0),
+                grounding_metadata: None,
             }],
             usage_metadata: None,
             model_version: Some("gemini-2.5-flash".to_string()),
+            prompt_feedback: None,
         }),
         Ok(GenerateContentResponse {
             candidates: vec![Candidate {
@@ -52,14 +56,18 @@ async fn stream_text_and_thinking_tokens() {
                 finish_reason: Some(FinishReason::Stop),
                 finish_message: None,
                 index: Some(0),
+                grounding_metadata: None,
             }],
             usage_metadata: Some(UsageMetadata {
                 prompt_token_count: Some(10),
                 candidates_token_count: Some(5),
                 total_token_count: Some(15),
                 cached_content_token_count: Some(2),
+                thoughts_token_count: Some(3),
+                tool_use_prompt_token_count: None,
             }),
             model_version: Some("gemini-2.5-flash".to_string()),
+            prompt_feedback: None,
         }),
     ];
 
@@ -135,6 +143,7 @@ async fn stream_text_and_thinking_tokens() {
     assert_eq!(usage.completion_tokens, 5);
     assert_eq!(usage.total_tokens, 15);
     assert_eq!(usage.cached_prompt_tokens, 2);
+    assert_eq!(usage.reasoning_tokens, 3);
 }
 
 #[tokio::test]
@@ -149,15 +158,18 @@ async fn stream_function_call_events() {
                         args: serde_json::json!({ "expr": "2 + 2" }),
                         id: Some("call_calc_42".to_string()),
                     }),
+                    thought_signature: Some("sig-gemini-42".to_string()),
                     ..Default::default()
                 }],
             }),
             finish_reason: Some(FinishReason::Stop),
             finish_message: None,
             index: Some(0),
+            grounding_metadata: None,
         }],
         usage_metadata: None,
         model_version: Some("gemini-2.5-flash".to_string()),
+        prompt_feedback: None,
     })];
 
     let raw = stream::iter(chunks).boxed();
@@ -203,10 +215,25 @@ async fn stream_function_call_events() {
         .expect("Completed event");
 
     assert_eq!(completed.stop_reason, Some(StopReason::ToolCalls));
-    let assistant = match &completed.items[0] {
-        ConversationItem::Assistant(a) => a,
-        other => panic!("expected assistant item, got {other:?}"),
-    };
+    assert!(completed.items.iter().any(|item| matches!(
+        item,
+        ConversationItem::BackendToolCall(b)
+            if matches!(
+                &b.kind,
+                BackendToolKind::ProviderTurnMeta(meta)
+                    if meta.thought_signatures.len() == 1
+                        && meta.thought_signatures[0].call_id.as_deref() == Some("call_calc_42")
+                        && meta.thought_signatures[0].signature == "sig-gemini-42"
+            )
+    )));
+    let assistant = completed
+        .items
+        .iter()
+        .find_map(|item| match item {
+            ConversationItem::Assistant(a) => Some(a),
+            _ => None,
+        })
+        .expect("expected assistant item");
     assert_eq!(assistant.tool_calls.len(), 1);
     assert_eq!(assistant.tool_calls[0].name, "calculator");
     assert_eq!(assistant.tool_calls[0].id.as_ref(), "call_calc_42");

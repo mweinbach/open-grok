@@ -1467,6 +1467,9 @@ pub struct ConversationRequest {
     /// `x_grok_session_id` for `prompt_cache_key` and session-affinity
     /// headers. Telemetry headers keep the real session id.
     pub x_grok_cache_affinity_id: Option<String>,
+    /// Parent session id when this request originates from a subagent; lets
+    /// adapters attach parent-affinity headers (e.g. `x-session-affinity`).
+    pub x_grok_parent_session_id: Option<String>,
     /// Optional opaque tracing context (e.g., where to persist the finalized request payload).
     /// Consumers downcast via `trace.as_ref().unwrap().as_any().downcast_ref::<T>()`.
     pub trace: Option<Box<dyn TraceContext>>,
@@ -4529,7 +4532,7 @@ impl From<ConversationRequest> for ChatCompletionRequest {
             x_grok_deployment_id: req.x_grok_deployment_id,
             x_grok_user_id: req.x_grok_user_id,
             x_grok_cache_affinity_id: req.x_grok_cache_affinity_id,
-            x_grok_parent_session_id: None,
+            x_grok_parent_session_id: req.x_grok_parent_session_id,
             trace: None,
         }
     }

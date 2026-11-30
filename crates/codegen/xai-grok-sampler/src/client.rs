@@ -60,29 +60,40 @@ const AGENT_PRODUCT: &str = "grok-shell";
 const ANTHROPIC_DEFAULT_MAX_TOKENS: u32 = 128_000;
 const X_CODEX_BETA_FEATURES_HEADER: &str = "x-codex-beta-features";
 const REMOTE_COMPACTION_V2_FEATURE: &str = "remote_compaction_v2";
+#[cfg(test)]
 const FIREWORKS_MAX_CONCURRENT_REQUESTS: usize = 2;
 
-static FIREWORKS_REQUEST_GATE: OnceLock<Arc<Semaphore>> = OnceLock::new();
+static PROVIDER_REQUEST_GATES: OnceLock<
+    std::sync::Mutex<std::collections::HashMap<ModelProvider, Arc<Semaphore>>>,
+> = OnceLock::new();
 
-fn fireworks_request_gate() -> Arc<Semaphore> {
-    Arc::clone(
-        FIREWORKS_REQUEST_GATE
-            .get_or_init(|| Arc::new(Semaphore::new(FIREWORKS_MAX_CONCURRENT_REQUESTS))),
-    )
+fn provider_request_gate(provider: ModelProvider) -> Option<Arc<Semaphore>> {
+    let limit = provider_adapter(provider).default_max_concurrent_requests()?;
+    let mut gates = PROVIDER_REQUEST_GATES
+        .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+        .lock()
+        .expect("provider request gates mutex poisoned");
+    Some(Arc::clone(
+        gates
+            .entry(provider)
+            .or_insert_with(|| Arc::new(Semaphore::new(limit))),
+    ))
 }
 
 async fn acquire_provider_request_permit_from(
     provider: ModelProvider,
-    fireworks_gate: Arc<Semaphore>,
+    gate: Arc<Semaphore>,
 ) -> Option<OwnedSemaphorePermit> {
-    if provider != ModelProvider::Fireworks {
+    if provider_adapter(provider)
+        .default_max_concurrent_requests()
+        .is_none()
+    {
         return None;
     }
     Some(
-        fireworks_gate
-            .acquire_owned()
+        gate.acquire_owned()
             .await
-            .expect("Fireworks request gate is never closed"),
+            .expect("provider request gate is never closed"),
     )
 }
 
@@ -789,42 +800,76 @@ fn patch_raw_input_replacements(
     Ok(())
 }
 
-fn contains_native_custom_responses_lane(body: &serde_json::Value) -> bool {
+fn contains_disallowed_custom_responses_lane(
+    body: &serde_json::Value,
+    allow_apply_patch: bool,
+) -> bool {
+    let is_disallowed_name =
+        |name: Option<&str>| !(allow_apply_patch && name == Some("apply_patch"));
     let custom_tool = body
         .get("tools")
         .and_then(serde_json::Value::as_array)
         .into_iter()
         .flatten()
-        .any(|tool| tool.get("type").and_then(serde_json::Value::as_str) == Some("custom"));
+        .any(|tool| {
+            tool.get("type").and_then(serde_json::Value::as_str) == Some("custom")
+                && is_disallowed_name(tool.get("name").and_then(serde_json::Value::as_str))
+        });
+    let apply_patch_call_ids: std::collections::HashSet<&str> = if allow_apply_patch {
+        body.get("input")
+            .and_then(serde_json::Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter(|item| {
+                item.get("type").and_then(serde_json::Value::as_str) == Some("custom_tool_call")
+                    && item.get("name").and_then(serde_json::Value::as_str) == Some("apply_patch")
+            })
+            .filter_map(|item| item.get("call_id").and_then(serde_json::Value::as_str))
+            .collect()
+    } else {
+        std::collections::HashSet::new()
+    };
     let custom_input = body
         .get("input")
         .and_then(serde_json::Value::as_array)
         .into_iter()
         .flatten()
         .any(|item| {
-            item.get("type")
-                .and_then(serde_json::Value::as_str)
-                .is_some_and(|kind| matches!(kind, "custom_tool_call" | "custom_tool_call_output"))
+            let kind = item.get("type").and_then(serde_json::Value::as_str);
+            match kind {
+                Some("custom_tool_call") => {
+                    is_disallowed_name(item.get("name").and_then(serde_json::Value::as_str))
+                }
+                Some("custom_tool_call_output") => !item
+                    .get("call_id")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|call_id| apply_patch_call_ids.contains(call_id)),
+                _ => false,
+            }
         });
     let custom_choice = body
         .get("tool_choice")
         .and_then(serde_json::Value::as_object)
-        .and_then(|choice| choice.get("type"))
-        .and_then(serde_json::Value::as_str)
-        == Some("custom");
+        .and_then(|choice| {
+            (choice.get("type").and_then(serde_json::Value::as_str) == Some("custom"))
+                .then(|| choice.get("name").and_then(serde_json::Value::as_str))
+        })
+        .is_some_and(is_disallowed_name);
     custom_tool || custom_input || custom_choice
 }
 
 /// Final defense-in-depth boundary before a Responses body reaches the
 /// network. Providers without native custom-tool support must receive the
 /// function-envelope projection, never `type: "custom"` declarations or
-/// custom call/output history.
+/// custom call/output history (except `apply_patch` when the provider profile
+/// explicitly opts into freeform `apply_patch`).
 fn validate_responses_wire_body_for_provider(
     body: &serde_json::Value,
     provider: ModelProvider,
 ) -> Result<()> {
-    if provider.profile().code_mode_transport != CodeModeTransport::NativeCustomGrammar
-        && contains_native_custom_responses_lane(body)
+    let profile = provider.profile();
+    if profile.code_mode_transport != CodeModeTransport::NativeCustomGrammar
+        && contains_disallowed_custom_responses_lane(body, profile.allows_custom_apply_patch)
     {
         return Err(SamplingError::InvalidConfiguration(
             "selected provider does not support native Responses custom tools",
@@ -900,44 +945,69 @@ fn retain_codex_remote_compaction_v2_request_fields(
 /// On terminal Responses API events (`response.completed` /
 /// `response.incomplete`), rewrite `response.usage.total_tokens` to the
 /// live context length when the wire includes
-/// `response.usage.context_details.{input_tokens, output_tokens}`.
-///
-/// `total_tokens` drives the CLI's `/context` bar, the auto-compact
-/// threshold, and `meta.totalTokens` on persisted sessions. Under
-/// server-side multi-turn loops (e.g. `web_search`, `x_search`) the
-/// wire's cumulative total inflates as the loop runs; `context_details`
-/// reports the final turn's prompt + output tokens — the real live
-/// context the model is sitting in. Billing fields
-/// (`input_tokens`, `output_tokens`, `input_tokens_details.cached_tokens`,
-/// `output_tokens_details.reasoning_tokens`) stay on the cumulative
-/// wire values so telemetry is unaffected.
-///
-/// No-op when:
-/// - the event is not terminal,
-/// - `response.usage` is `None`,
-/// - `context_details` is absent (older backends / non-loop responses),
-/// - or either of `context_details.{input_tokens, output_tokens}` is
-///   missing — we don't guess the missing half.
+/// `response.usage.context_details.{input_tokens, output_tokens}`, and stash
+/// fields omitted by `async-openai` (`cost_in_usd_ticks` / `cost`,
+/// `input_tokens_details.cache_write_tokens`, assistant message `phase`).
 fn apply_terminal_event_overrides(event: &mut rs::ResponseStreamEvent, data: &str) {
     let response = match event {
         rs::ResponseStreamEvent::ResponseCompleted(e) => &mut e.response,
         rs::ResponseStreamEvent::ResponseIncomplete(e) => &mut e.response,
         _ => return,
     };
-    // Re-parse for fields async_openai's types omit (context total, cost ticks).
     let Ok(value) = serde_json::from_str::<serde_json::Value>(data) else {
         return;
     };
-    // Stash cost ticks in metadata for stream_responses.
-    if let Some(ticks) = xai_grok_sampling_types::reported_cost_ticks(
+    let cost_ticks = xai_grok_sampling_types::reported_cost_ticks(
         value
             .pointer("/response/usage/cost_in_usd_ticks")
             .and_then(|v| v.as_i64()),
-    ) {
+    )
+    .or_else(|| {
+        value
+            .pointer("/response/usage/cost")
+            .and_then(|v| v.as_f64())
+            .filter(|c| c.is_finite() && *c > 0.0)
+            .and_then(|usd| {
+                let ticks = (usd * 1e10_f64).round();
+                (ticks >= 1.0 && ticks < (i64::MAX as f64)).then_some(ticks as i64)
+            })
+    });
+    if let Some(ticks) = cost_ticks {
         response
             .metadata
             .get_or_insert_with(Default::default)
             .insert(COST_USD_TICKS_METADATA_KEY.to_owned(), ticks.to_string());
+    }
+    if let Some(cache_write) = value
+        .pointer("/response/usage/input_tokens_details/cache_write_tokens")
+        .and_then(|v| v.as_u64())
+        .and_then(|n| u32::try_from(n).ok())
+        .filter(|&n| n > 0)
+    {
+        response
+            .metadata
+            .get_or_insert_with(Default::default)
+            .insert(
+                CACHE_WRITE_TOKENS_METADATA_KEY.to_owned(),
+                cache_write.to_string(),
+            );
+    }
+    if let Some(phase) = value
+        .pointer("/response/output")
+        .and_then(|v| v.as_array())
+        .and_then(|items| {
+            items.iter().rev().find_map(|item| {
+                (item.get("type").and_then(|t| t.as_str()) == Some("message")
+                    && item.get("role").and_then(|r| r.as_str()) == Some("assistant"))
+                .then(|| item.get("phase").and_then(|p| p.as_str()))
+                .flatten()
+            })
+        })
+    {
+        response
+            .metadata
+            .get_or_insert_with(Default::default)
+            .insert(ASSISTANT_PHASE_METADATA_KEY.to_owned(), phase.to_owned());
     }
     let Some(usage) = response.usage.as_mut() else {
         return;
@@ -950,6 +1020,10 @@ fn apply_terminal_event_overrides(event: &mut rs::ResponseStreamEvent, data: &st
 
 /// Metadata key for cost ticks past typed Response events.
 pub(crate) const COST_USD_TICKS_METADATA_KEY: &str = "xai.cost_usd_ticks";
+/// Metadata key for Responses cache-write token count past typed Response events.
+pub(crate) const CACHE_WRITE_TOKENS_METADATA_KEY: &str = "open_grok.cache_write_tokens";
+/// Metadata key for Codex/OpenAI Responses assistant message `phase`.
+pub(crate) const ASSISTANT_PHASE_METADATA_KEY: &str = "open_grok.assistant_phase";
 
 /// Read `response.usage.context_details.{input_tokens, output_tokens}`
 /// from the parsed terminal-event JSON and return their sum. Returns `None`
@@ -992,11 +1066,18 @@ fn splice_extra_tool_entries(
 }
 
 fn extract_retry_after(headers: &reqwest::header::HeaderMap) -> Option<u64> {
-    headers
+    if let Some(secs) = headers
         .get(reqwest::header::RETRY_AFTER)
         .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.parse::<u64>().ok())
-        .map(|s| s.min(120))
+        .and_then(|s| s.trim().parse::<u64>().ok())
+    {
+        return Some(secs.min(120));
+    }
+    headers
+        .get("retry-after-ms")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .map(|ms| ms.div_ceil(1000).min(120))
 }
 
 fn extract_should_retry(headers: &reqwest::header::HeaderMap) -> Option<bool> {
@@ -1624,11 +1705,22 @@ impl SamplingClient {
             }
         }
 
-        let http = if config.force_http1 {
-            tracing::info!("Using HTTP/1.1 for sampling client (force_http1=true)");
-            crate::shared_http::client_http1().map_err(SamplingError::Http)?
-        } else {
-            crate::shared_http::client().map_err(SamplingError::Http)?
+        let no_redirect = provider_adapter.requires_no_redirect_http_client();
+        let http = match (config.force_http1, no_redirect) {
+            (true, true) => {
+                tracing::info!(
+                    "Using redirect-free HTTP/1.1 for sampling client (force_http1=true)"
+                );
+                crate::shared_http::client_http1_no_redirect().map_err(SamplingError::Http)?
+            }
+            (true, false) => {
+                tracing::info!("Using HTTP/1.1 for sampling client (force_http1=true)");
+                crate::shared_http::client_http1().map_err(SamplingError::Http)?
+            }
+            (false, true) => {
+                crate::shared_http::client_no_redirect().map_err(SamplingError::Http)?
+            }
+            (false, false) => crate::shared_http::client().map_err(SamplingError::Http)?,
         };
 
         tracing::info!(
@@ -1944,7 +2036,8 @@ impl SamplingClient {
     }
 
     async fn acquire_provider_request_permit(&self) -> Option<OwnedSemaphorePermit> {
-        acquire_provider_request_permit_from(self.defaults.provider, fireworks_request_gate()).await
+        let gate = provider_request_gate(self.defaults.provider)?;
+        acquire_provider_request_permit_from(self.defaults.provider, gate).await
     }
 
     /// Execute the provider-local Codex-compatible standalone search endpoint.
@@ -2048,20 +2141,21 @@ impl SamplingClient {
             request.service_tier = self.defaults.service_tier.clone();
         }
 
+        if request.prompt_cache_key.is_none() {
+            request.prompt_cache_key = self.provider_adapter.prompt_cache_key_for_backend(
+                request
+                    .x_grok_cache_affinity_id
+                    .as_deref()
+                    .or(request.x_grok_session_id.as_deref()),
+                ApiBackend::ChatCompletions,
+            );
+        }
+
         let fireworks_reasoning_effort = (self.defaults.provider == ModelProvider::Fireworks)
             .then_some(self.defaults.reasoning_effort)
             .flatten()
             .map(|default| request.reasoning_effort.unwrap_or(default));
-        // These fields are OpenRouter's wire projection, not shared reasoning
-        // defaults. Clear them even on a reused or directly supplied request
-        // before any other provider sees the body. Model names and URLs do
-        // not grant gateway-specific wire capabilities.
-        if self.defaults.provider != ModelProvider::OpenRouter {
-            request.reasoning = None;
-            for message in &mut request.messages {
-                message.reasoning = None;
-            }
-        }
+        crate::provider::strip_foreign_chat_extensions(&mut request, self.defaults.provider);
         self.provider_adapter.sanitize_chat_request(&mut request);
         if let Some(reasoning_effort) = fireworks_reasoning_effort {
             request.reasoning_effort = Some(reasoning_effort);
@@ -2098,6 +2192,30 @@ impl SamplingClient {
             let message = user_facing_api_error_message(status, bytes.as_ref());
             return Err(SamplingError::Api {
                 status,
+                message,
+                model_metadata,
+                retry_after_secs,
+                should_retry,
+                error_code: parse_error_code(bytes.as_ref()),
+            });
+        }
+
+        // Some gateways (e.g. OpenRouter) can return HTTP 200 with a JSON
+        // `{"error": ...}` body and no `choices`. Surface that as an API error
+        // so retry/fallback classification sees the real upstream error code.
+        if let Ok(raw) = serde_json::from_slice::<serde_json::Value>(&bytes)
+            && raw.get("choices").is_none()
+            && raw.get("error").is_some()
+        {
+            let err_status = raw
+                .pointer("/error/code")
+                .and_then(|v| v.as_u64())
+                .and_then(|c| u16::try_from(c).ok())
+                .and_then(|c| reqwest::StatusCode::from_u16(c).ok())
+                .unwrap_or(reqwest::StatusCode::BAD_GATEWAY);
+            let message = user_facing_api_error_message(err_status, bytes.as_ref());
+            return Err(SamplingError::Api {
+                status: err_status,
                 message,
                 model_metadata,
                 retry_after_secs,
@@ -2148,7 +2266,8 @@ impl SamplingClient {
             agent_id: payload.x_grok_agent_id.as_deref().unwrap_or_default(),
             deployment_id: payload.x_grok_deployment_id.as_deref(),
             user_id: payload.x_grok_user_id.as_deref(),
-            cache_affinity_id: None,
+            cache_affinity_id: payload.x_grok_cache_affinity_id.as_deref(),
+            parent_session_id: payload.x_grok_parent_session_id.as_deref(),
         };
         let SentRequest {
             builder,
@@ -2214,7 +2333,8 @@ impl SamplingClient {
             agent_id: payload.x_grok_agent_id.as_deref().unwrap_or_default(),
             deployment_id: payload.x_grok_deployment_id.as_deref(),
             user_id: payload.x_grok_user_id.as_deref(),
-            cache_affinity_id: None,
+            cache_affinity_id: payload.x_grok_cache_affinity_id.as_deref(),
+            parent_session_id: payload.x_grok_parent_session_id.as_deref(),
         };
         let SentRequest {
             builder,
@@ -2430,6 +2550,8 @@ impl SamplingClient {
                 codex_permissions: self.defaults.codex_permissions.clone(),
                 session_id: request.x_grok_session_id.clone(),
                 turn_id: request.x_grok_turn_idx.clone(),
+                base_url: Some(self.base_url.clone()),
+                wire_capabilities: Default::default(),
             },
         );
         if remote_v2 {
@@ -2699,6 +2821,116 @@ impl SamplingClient {
         collector.finish()
     }
 
+    /// Replace an xAI Responses conversation history through xAI's unary
+    /// `/v1/responses/compact` endpoint.
+    pub async fn compact_xai_responses_conversation(
+        &self,
+        mut request: ConversationRequest,
+        instructions: &str,
+    ) -> Result<Vec<xai_grok_sampling_types::ConversationItem>> {
+        if self.defaults.provider != ModelProvider::Xai
+            || self.defaults.api_backend != ApiBackend::Responses
+        {
+            return Err(SamplingError::InvalidConfiguration(
+                "xAI responses/compact is available only for the xAI Responses provider",
+            ));
+        }
+        if request.items.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        self.prepare_responses_conversation(&mut request)?;
+        let model = request
+            .model
+            .clone()
+            .unwrap_or_else(|| self.defaults.model.clone());
+        let responses_request: rs::CreateResponse = (&request).into();
+        let mut request_body =
+            serde_json::to_value(&responses_request).map_err(SamplingError::Serialization)?;
+        xai_grok_sampling_types::patch_reasoning_text_types(&mut request_body);
+        xai_grok_sampling_types::strip_sentinel_web_search_actions(&mut request_body);
+        if let Some(body) = request_body.as_object_mut() {
+            body.retain(|key, _| matches!(key.as_str(), "model" | "input" | "instructions"));
+            if !instructions.trim().is_empty() {
+                body.insert(
+                    "instructions".to_owned(),
+                    serde_json::Value::String(instructions.to_owned()),
+                );
+            }
+        }
+
+        let endpoint = self.endpoint("responses/compact");
+        let timeout_secs = self
+            .defaults
+            .idle_timeout_secs
+            .unwrap_or(300)
+            .saturating_mul(4)
+            .max(1);
+        let grok_headers = GrokRequestHeaders {
+            conv_id: request.x_grok_conv_id.as_deref().unwrap_or_default(),
+            req_id: request.x_grok_req_id.as_deref().unwrap_or_default(),
+            model_id: &model,
+            session_id: request.x_grok_session_id.as_deref().unwrap_or_default(),
+            turn_idx: request.x_grok_turn_idx.as_deref(),
+            transient_retry: request.x_grok_transient_retry.as_deref(),
+            agent_id: request.x_grok_agent_id.as_deref().unwrap_or_default(),
+            deployment_id: None,
+            user_id: None,
+            cache_affinity_id: request.x_grok_cache_affinity_id.as_deref(),
+            parent_session_id: request.x_grok_parent_session_id.as_deref(),
+        };
+        let SentRequest {
+            builder,
+            sent_bearer,
+        } = self.post(&endpoint);
+        let response = self
+            .provider_adapter
+            .apply_request_headers(builder, grok_headers)
+            .timeout(std::time::Duration::from_secs(timeout_secs))
+            .json(&request_body)
+            .send()
+            .await
+            .map_err(SamplingError::Http)?;
+        let status = response.status();
+        let model_metadata = extract_model_metadata(response.headers());
+        let retry_after_secs = extract_retry_after(response.headers());
+        let should_retry = extract_should_retry(response.headers());
+        let bytes = response.bytes().await.map_err(SamplingError::Http)?;
+        if !status.is_success() {
+            let server_message = user_facing_api_error_message(status, bytes.as_ref());
+            if status == reqwest::StatusCode::UNAUTHORIZED {
+                self.record_401_attribution(
+                    crate::attribution::SamplingConsumer::Responses,
+                    sent_bearer.as_deref(),
+                );
+                return Err(auth_rejected(
+                    format!("Unauthorized (401) from {endpoint}: {server_message}"),
+                    sent_bearer.as_deref(),
+                ));
+            }
+            return Err(SamplingError::Api {
+                status,
+                message: server_message,
+                model_metadata,
+                retry_after_secs,
+                should_retry,
+                error_code: parse_error_code(bytes.as_ref()),
+            });
+        }
+        let response: CodexCompactHistoryResponse =
+            serde_json::from_slice(&bytes).map_err(SamplingError::Serialization)?;
+        if response.output.is_empty() {
+            return Err(SamplingError::serialization_message(
+                "xAI compact response contained no replacement history",
+            ));
+        }
+        xai_grok_sampling_types::provider_compact_output_to_conversation_items(
+            ModelProvider::Xai,
+            response.output,
+        )
+        .map_err(SamplingError::serialization_message)
+    }
+
     /// Apply default configuration to a Responses API request.
     fn apply_response_defaults(&self, request: &mut CreateResponseWrapper) -> Result<()> {
         // Apply model default if not specified
@@ -2732,15 +2964,13 @@ impl SamplingClient {
             includes.push(rs::IncludeEnum::ReasoningEncryptedContent);
         }
 
-        // codex-rs keys HTTP prompt caching by the stable session ID. Keep
-        // this provider-scoped so xAI's request body remains unchanged, and
-        // preserve an explicit cache key if a caller supplied one.
         if request.inner.prompt_cache_key.is_none() {
-            request.inner.prompt_cache_key = self.provider_adapter.prompt_cache_key(
+            request.inner.prompt_cache_key = self.provider_adapter.prompt_cache_key_for_backend(
                 request
                     .x_grok_cache_affinity_id
                     .as_deref()
                     .or(request.x_grok_session_id.as_deref()),
+                ApiBackend::Responses,
             );
         }
 
@@ -2803,6 +3033,7 @@ impl SamplingClient {
             deployment_id: request.x_grok_deployment_id.as_deref(),
             user_id: request.x_grok_user_id.as_deref(),
             cache_affinity_id: request.x_grok_cache_affinity_id.as_deref(),
+            parent_session_id: request.x_grok_parent_session_id.as_deref(),
         };
         let mut request_body = serde_json::to_value(&request.inner).map_err(|e| {
             tracing::error!("Failed to serialize responses request: {}", e);
@@ -2811,10 +3042,6 @@ impl SamplingClient {
         let extra_tool_entries = std::mem::take(&mut request.extra_tool_entries);
         splice_extra_tool_entries(&mut request_body, extra_tool_entries);
         let native_multi_agent = has_native_multi_agent_tools(&request_body);
-        // async-openai's ReasoningTextContent struct omits the `type`
-        // discriminator that the Responses API requires on input. Patch
-        // it in post-serialize. This is the last surviving piece of the
-        // old raw_output machinery.
         xai_grok_sampling_types::patch_reasoning_text_types(&mut request_body);
         xai_grok_sampling_types::strip_sentinel_web_search_actions(&mut request_body);
         patch_custom_tool_output_wire_fields(
@@ -2848,6 +3075,8 @@ impl SamplingClient {
                 codex_permissions: self.defaults.codex_permissions.clone(),
                 session_id: request.x_grok_session_id.clone(),
                 turn_id: request.x_grok_turn_idx.clone(),
+                base_url: Some(self.base_url.clone()),
+                wire_capabilities: Default::default(),
             },
         );
         validate_responses_wire_body_for_provider(&request_body, self.defaults.provider)?;
@@ -2939,20 +3168,6 @@ impl SamplingClient {
     }
 
     /// Create a streaming response using the Responses API.
-    ///
-    /// Returns a stream of `rs::ResponseStreamEvent` which includes events like:
-    /// - `response.created` - Initial response object
-    /// - `response.output_text.delta` - Text content deltas
-    /// - `response.function_call_arguments.delta` - Function call argument deltas
-    /// - `response.completed` - Final response with all output
-    ///
-    /// The third tuple element is a per-request doom-loop signal collector,
-    /// `Some` only when `SamplerConfig::doom_loop_recovery` is set — the same
-    /// gate that adds the xAI-only `x-grok-doom-loop-check` request header.
-    /// Codex still gets an isolated collector but never receives the xAI
-    /// header. The collector is filled by the SSE decoder as the server
-    /// reports triggers and is meant to be handed to `stream_responses` so
-    /// the signals land on the final `ConversationResponse`.
     #[tracing::instrument(
         name = "http.create_response_stream",
         skip_all,
@@ -3002,6 +3217,7 @@ impl SamplingClient {
             deployment_id: request.x_grok_deployment_id.as_deref(),
             user_id: request.x_grok_user_id.as_deref(),
             cache_affinity_id: request.x_grok_cache_affinity_id.as_deref(),
+            parent_session_id: request.x_grok_parent_session_id.as_deref(),
         };
         let extra_tool_entries = std::mem::take(&mut request.extra_tool_entries);
         let mut request_body = serde_json::to_value(&request.inner).map_err(|e| {
@@ -3053,6 +3269,8 @@ impl SamplingClient {
                 codex_permissions: self.defaults.codex_permissions.clone(),
                 session_id: request.x_grok_session_id.clone(),
                 turn_id: request.x_grok_turn_idx.clone(),
+                base_url: Some(self.base_url.clone()),
+                wire_capabilities: Default::default(),
             },
         );
         validate_responses_wire_body_for_provider(&request_body, self.defaults.provider)?;
@@ -3263,6 +3481,9 @@ impl SamplingClient {
             request.inner.top_p = self.defaults.top_p;
         }
 
+        self.provider_adapter
+            .sanitize_messages_request(&mut request.inner);
+
         Ok(())
     }
 
@@ -3293,7 +3514,8 @@ impl SamplingClient {
             agent_id: request.x_grok_agent_id.as_deref().unwrap_or_default(),
             deployment_id: request.x_grok_deployment_id.as_deref(),
             user_id: request.x_grok_user_id.as_deref(),
-            cache_affinity_id: None,
+            cache_affinity_id: request.x_grok_cache_affinity_id.as_deref(),
+            parent_session_id: request.x_grok_parent_session_id.as_deref(),
         };
         let SentRequest {
             builder,
@@ -3361,11 +3583,6 @@ impl SamplingClient {
     }
 
     /// Create a streaming message using the Anthropic Messages API.
-    ///
-    /// Returns a stream of `MessageStreamEvent` which includes events like:
-    /// - `message_start` - Initial message object
-    /// - `content_block_start` / `content_block_delta` / `content_block_stop` - Content blocks
-    /// - `message_delta` / `message_stop` - Final message with stop reason
     #[tracing::instrument(
         name = "http.create_message_stream",
         skip_all,
@@ -3412,7 +3629,8 @@ impl SamplingClient {
             agent_id: request.x_grok_agent_id.as_deref().unwrap_or_default(),
             deployment_id: request.x_grok_deployment_id.as_deref(),
             user_id: request.x_grok_user_id.as_deref(),
-            cache_affinity_id: None,
+            cache_affinity_id: request.x_grok_cache_affinity_id.as_deref(),
+            parent_session_id: request.x_grok_parent_session_id.as_deref(),
         };
         let SentRequest {
             builder,
@@ -3491,9 +3709,6 @@ impl SamplingClient {
         // Turn raw bytes into SSE events
         let event_stream = byte_stream.eventsource();
 
-        // Map SSE events into MessageStreamEvent.
-        // Uses `scan` so transport errors terminate the stream after the first
-        // error (same pattern as `chat_completion_stream`).
         let events = event_stream
             .scan(false, |had_transport_error, event_res| {
                 if *had_transport_error {
@@ -3557,15 +3772,32 @@ impl SamplingClient {
             .clone()
             .unwrap_or_else(|| self.defaults.model.clone());
         let url = self.google_ai_studio_endpoint(&model, true);
-        let wire_req =
+        let mut wire_req =
             xai_grok_sampling_types::conversation::build_google_ai_studio_request(&request);
+        self.provider_adapter
+            .sanitize_google_ai_studio_request(&mut wire_req, &model);
 
+        let grok_headers = GrokRequestHeaders {
+            conv_id: request.x_grok_conv_id.as_deref().unwrap_or_default(),
+            req_id: request.x_grok_req_id.as_deref().unwrap_or_default(),
+            model_id: &model,
+            session_id: request.x_grok_session_id.as_deref().unwrap_or_default(),
+            turn_idx: request.x_grok_turn_idx.as_deref(),
+            transient_retry: request.x_grok_transient_retry.as_deref(),
+            agent_id: request.x_grok_agent_id.as_deref().unwrap_or_default(),
+            deployment_id: None,
+            user_id: None,
+            cache_affinity_id: request.x_grok_cache_affinity_id.as_deref(),
+            parent_session_id: request.x_grok_parent_session_id.as_deref(),
+        };
         let SentRequest {
             builder,
             sent_bearer,
         } = self.post(&url);
 
-        let http_request = builder
+        let http_request = self
+            .provider_adapter
+            .apply_request_headers(builder, grok_headers)
             .header(ACCEPT, HeaderValue::from_static("text/event-stream"))
             .json(&wire_req);
 
@@ -3707,16 +3939,21 @@ impl SamplingClient {
             request.service_tier = self.defaults.service_tier.clone();
         }
 
-        // Codex rejects invalid base64 data URLs, remote image URLs, and
-        // detail=low tool images with a non-retryable 400 that bricks the
-        // turn. Prepare images before conversion (parity with codex-rs
-        // `prepare_response_items`). Other providers keep existing behavior.
-        if self.defaults.provider == ModelProvider::Codex {
+        // Providers whose wire APIs require inline base64 data URLs (e.g.
+        // ChatGPT Codex) reject remote image URLs or invalid data URLs with a
+        // non-retryable 400. Prepare images before conversion.
+        if self
+            .defaults
+            .provider
+            .profile()
+            .requires_inline_data_url_images
+        {
             let prepared = request.prepare_images_for_codex();
             if prepared > 0 {
                 tracing::warn!(
                     prepared,
-                    "replaced {prepared} unsendable image(s) before Codex request"
+                    provider = self.defaults.provider.as_str(),
+                    "replaced {prepared} unsendable image(s) before request"
                 );
             }
         }
@@ -3746,6 +3983,7 @@ impl SamplingClient {
     /// `ConversationRequest` is converted to the Responses wire model.
     fn prepare_responses_conversation(&self, request: &mut ConversationRequest) -> Result<()> {
         self.apply_conversation_defaults(request)?;
+        request.sanitize_for_responses_provider(self.defaults.provider);
         self.project_responses_conversation(request)?;
         request.hosted_tools = xai_grok_sampling_types::hosted_tools_for_provider(
             &request.hosted_tools,
@@ -3818,11 +4056,6 @@ impl SamplingClient {
     }
 
     /// Send a conversation request using the Responses API (streaming).
-    ///
-    /// Converts the `ConversationRequest` to Responses API format internally.
-    /// The third tuple element is the per-request doom-loop signal collector
-    /// (see [`Self::create_response_stream`]); callers that don't consume the
-    /// signals can ignore it.
     #[allow(clippy::type_complexity)]
     pub async fn conversation_stream_responses(
         &self,
@@ -3839,9 +4072,7 @@ impl SamplingClient {
     }
 
     /// Streaming Responses request plus the native custom-tool names from the
-    /// exact post-projection request. The actor needs those names to classify
-    /// returned custom calls without projecting the conversation a second
-    /// time. External callers retain the stable three-part API above.
+    /// exact post-projection request.
     #[allow(clippy::type_complexity)]
     pub(crate) async fn conversation_stream_responses_with_client_custom_tools(
         &self,
@@ -3861,12 +4092,11 @@ impl SamplingClient {
         let x_grok_req_id = request.x_grok_req_id.clone();
         let x_grok_session_id = request.x_grok_session_id.clone();
         let x_grok_cache_affinity_id = request.x_grok_cache_affinity_id.clone();
+        let x_grok_parent_session_id = request.x_grok_parent_session_id.clone();
         let x_grok_turn_idx = request.x_grok_turn_idx.clone();
         let x_grok_transient_retry = request.x_grok_transient_retry.clone();
         let x_grok_agent_id = request.x_grok_agent_id.clone();
 
-        // The hosted tools travel as raw JSON, spliced in after serialization by
-        // `splice_extra_tool_entries`, whose doc explains why each one does.
         let extra_tools = xai_grok_sampling_types::extra_tool_entries(&request.hosted_tools);
         let named_custom_tool_outputs = request.named_custom_tool_outputs();
         let raw_input_replacements =
@@ -3884,6 +4114,7 @@ impl SamplingClient {
         wrapper.x_grok_req_id = x_grok_req_id;
         wrapper.x_grok_session_id = x_grok_session_id;
         wrapper.x_grok_cache_affinity_id = x_grok_cache_affinity_id;
+        wrapper.x_grok_parent_session_id = x_grok_parent_session_id;
         wrapper.x_grok_turn_idx = x_grok_turn_idx;
         wrapper.x_grok_transient_retry = x_grok_transient_retry;
         wrapper.x_grok_agent_id = x_grok_agent_id;
@@ -3901,8 +4132,6 @@ impl SamplingClient {
     }
 
     /// Send a conversation request using the Responses API (non-streaming).
-    ///
-    /// Converts the `ConversationRequest` to Responses API format internally.
     pub async fn conversation_responses(
         &self,
         mut request: ConversationRequest,
@@ -3915,12 +4144,11 @@ impl SamplingClient {
         let x_grok_req_id = request.x_grok_req_id.clone();
         let x_grok_session_id = request.x_grok_session_id.clone();
         let x_grok_cache_affinity_id = request.x_grok_cache_affinity_id.clone();
+        let x_grok_parent_session_id = request.x_grok_parent_session_id.clone();
         let x_grok_turn_idx = request.x_grok_turn_idx.clone();
         let x_grok_transient_retry = request.x_grok_transient_retry.clone();
         let x_grok_agent_id = request.x_grok_agent_id.clone();
 
-        // The hosted tools travel as raw JSON, spliced in by `create_response` through
-        // `splice_extra_tool_entries`, whose doc explains why each one does.
         let extra_tools = xai_grok_sampling_types::extra_tool_entries(&request.hosted_tools);
         let named_custom_tool_outputs = request.named_custom_tool_outputs();
         let raw_input_replacements =
@@ -3938,6 +4166,7 @@ impl SamplingClient {
         wrapper.x_grok_req_id = x_grok_req_id;
         wrapper.x_grok_session_id = x_grok_session_id;
         wrapper.x_grok_cache_affinity_id = x_grok_cache_affinity_id;
+        wrapper.x_grok_parent_session_id = x_grok_parent_session_id;
         wrapper.x_grok_turn_idx = x_grok_turn_idx;
         wrapper.x_grok_transient_retry = x_grok_transient_retry;
         wrapper.x_grok_agent_id = x_grok_agent_id;
@@ -3954,8 +4183,6 @@ impl SamplingClient {
     }
 
     /// Send a conversation request using the Anthropic Messages API (streaming).
-    ///
-    /// Converts the `ConversationRequest` to Messages API format internally.
     pub async fn conversation_stream_messages(
         &self,
         mut request: ConversationRequest,
@@ -3970,6 +4197,8 @@ impl SamplingClient {
         let x_grok_conv_id = request.x_grok_conv_id.clone();
         let x_grok_req_id = request.x_grok_req_id.clone();
         let x_grok_session_id = request.x_grok_session_id.clone();
+        let x_grok_cache_affinity_id = request.x_grok_cache_affinity_id.clone();
+        let x_grok_parent_session_id = request.x_grok_parent_session_id.clone();
         let x_grok_turn_idx = request.x_grok_turn_idx.clone();
         let x_grok_transient_retry = request.x_grok_transient_retry.clone();
         let x_grok_agent_id = request.x_grok_agent_id.clone();
@@ -3980,6 +4209,8 @@ impl SamplingClient {
         wrapper.x_grok_conv_id = x_grok_conv_id;
         wrapper.x_grok_req_id = x_grok_req_id;
         wrapper.x_grok_session_id = x_grok_session_id;
+        wrapper.x_grok_cache_affinity_id = x_grok_cache_affinity_id;
+        wrapper.x_grok_parent_session_id = x_grok_parent_session_id;
         wrapper.x_grok_turn_idx = x_grok_turn_idx;
         wrapper.x_grok_transient_retry = x_grok_transient_retry;
         wrapper.x_grok_agent_id = x_grok_agent_id;
@@ -4008,8 +4239,6 @@ impl SamplingClient {
     }
 
     /// Send a conversation request using the Anthropic Messages API (non-streaming).
-    ///
-    /// Converts the `ConversationRequest` to Messages API format internally.
     pub async fn conversation_messages(
         &self,
         mut request: ConversationRequest,
@@ -4021,6 +4250,8 @@ impl SamplingClient {
         let x_grok_conv_id = request.x_grok_conv_id.clone();
         let x_grok_req_id = request.x_grok_req_id.clone();
         let x_grok_session_id = request.x_grok_session_id.clone();
+        let x_grok_cache_affinity_id = request.x_grok_cache_affinity_id.clone();
+        let x_grok_parent_session_id = request.x_grok_parent_session_id.clone();
         let x_grok_turn_idx = request.x_grok_turn_idx.clone();
         let x_grok_transient_retry = request.x_grok_transient_retry.clone();
         let x_grok_agent_id = request.x_grok_agent_id.clone();
@@ -4031,6 +4262,8 @@ impl SamplingClient {
         wrapper.x_grok_conv_id = x_grok_conv_id;
         wrapper.x_grok_req_id = x_grok_req_id;
         wrapper.x_grok_session_id = x_grok_session_id;
+        wrapper.x_grok_cache_affinity_id = x_grok_cache_affinity_id;
+        wrapper.x_grok_parent_session_id = x_grok_parent_session_id;
         wrapper.x_grok_turn_idx = x_grok_turn_idx;
         wrapper.x_grok_transient_retry = x_grok_transient_retry;
         wrapper.x_grok_agent_id = x_grok_agent_id;
@@ -4059,36 +4292,54 @@ impl SamplingClient {
     ) -> Result<ConversationResponse> {
         let request_id = crate::types::RequestId::random();
         let length_policy = request.length_policy;
+        let provider = self.provider();
         let result = match self.api_backend() {
             ApiBackend::ChatCompletions => {
                 let (raw, meta) = self.conversation_stream(request).await?;
-                let events =
-                    crate::stream::stream_chat_completions(raw, meta, request_id, idle_timeout);
+                let events = crate::stream::stream_chat_completions_for_provider(
+                    raw,
+                    meta,
+                    request_id,
+                    idle_timeout,
+                    provider,
+                );
                 crate::stream::collect_response(events).await
             }
             ApiBackend::Responses => {
                 let (raw, meta, doom_loop, client_custom_tool_names) = self
                     .conversation_stream_responses_with_client_custom_tools(request)
                     .await?;
-                let events = crate::stream::stream_responses_with_client_custom_tools(
+                let events = crate::stream::stream_responses_for_provider(
                     raw,
                     meta,
                     request_id,
                     idle_timeout,
                     doom_loop,
                     client_custom_tool_names,
+                    provider,
                 );
                 crate::stream::collect_response(events).await
             }
             ApiBackend::Messages => {
                 let (raw, meta) = self.conversation_stream_messages(request).await?;
-                let events = crate::stream::stream_messages(raw, meta, request_id, idle_timeout);
+                let events = crate::stream::stream_messages_for_provider(
+                    raw,
+                    meta,
+                    request_id,
+                    idle_timeout,
+                    provider,
+                );
                 crate::stream::collect_response(events).await
             }
             ApiBackend::GoogleAiStudio => {
                 let (raw, meta) = self.conversation_stream_google_ai_studio(request).await?;
-                let events =
-                    crate::stream::stream_google_ai_studio(raw, meta, request_id, idle_timeout);
+                let events = crate::stream::stream_google_ai_studio_for_provider(
+                    raw,
+                    meta,
+                    request_id,
+                    idle_timeout,
+                    provider,
+                );
                 crate::stream::collect_response(events).await
             }
         };
@@ -4309,6 +4560,20 @@ mod tests {
             validate_responses_wire_body_for_provider(&body, ModelProvider::Codex)
                 .expect("Codex supports native custom Responses content");
         }
+
+        let apply_patch_body = serde_json::json!({
+            "tools": [{"type": "custom", "name": "apply_patch"}],
+            "input": [
+                {"type": "custom_tool_call", "name": "apply_patch", "call_id": "ap-1"},
+                {"type": "custom_tool_call_output", "call_id": "ap-1", "output": "ok"}
+            ]
+        });
+        validate_responses_wire_body_for_provider(&apply_patch_body, ModelProvider::DeepSeek)
+            .expect("DeepSeek Responses supports freeform apply_patch");
+        assert!(matches!(
+            validate_responses_wire_body_for_provider(&apply_patch_body, ModelProvider::Xai),
+            Err(SamplingError::InvalidConfiguration(_))
+        ));
 
         validate_responses_wire_body_for_provider(
             &serde_json::json!({
@@ -4789,33 +5054,9 @@ mod tests {
     /// top level, plus `stream: true` and `stream_options.include_usage: true`.
     #[test]
     fn streaming_chat_request_serializes_correctly() {
-        let request = ChatCompletionRequest {
-            model: Some("test-model".into()),
-            messages: vec![ChatRequestMessage::user("hello")],
-            temperature: Some(0.7),
-            max_tokens: None,
-            top_p: None,
-            frequency_penalty: None,
-            presence_penalty: None,
-            user: None,
-            tools: None,
-            tool_choice: None,
-            search_parameters: None,
-            response_format: None,
-            reasoning_effort: None,
-            reasoning: None,
-            thinking: None,
-            service_tier: None,
-            x_grok_conv_id: None,
-            x_grok_req_id: None,
-            x_grok_session_id: None,
-            x_grok_turn_idx: None,
-            x_grok_transient_retry: None,
-            x_grok_agent_id: None,
-            x_grok_deployment_id: None,
-            x_grok_user_id: None,
-            trace: None,
-        };
+        let request =
+            ChatCompletionRequest::new("test-model", vec![ChatRequestMessage::user("hello")])
+                .with_temperature(0.7);
 
         let wrapper = StreamingChatRequest {
             inner: &request,
@@ -5103,7 +5344,11 @@ mod tests {
 
     #[test]
     fn deepseek_accepts_chat_and_responses_clients() {
-        for backend in [ApiBackend::ChatCompletions, ApiBackend::Responses] {
+        for backend in [
+            ApiBackend::ChatCompletions,
+            ApiBackend::Responses,
+            ApiBackend::Messages,
+        ] {
             let config = SamplerConfig {
                 provider: ModelProvider::DeepSeek,
                 api_backend: backend,
@@ -5117,7 +5362,7 @@ mod tests {
 
         let config = SamplerConfig {
             provider: ModelProvider::DeepSeek,
-            api_backend: ApiBackend::Messages,
+            api_backend: ApiBackend::GoogleAiStudio,
             ..minimal_config()
         };
         assert!(matches!(
@@ -5313,6 +5558,7 @@ mod tests {
             deployment_id: Some("deployment-1"),
             user_id: Some("user-1"),
             cache_affinity_id: None,
+            parent_session_id: None,
         };
         let http = reqwest::Client::new();
         let xai = headers
@@ -5379,6 +5625,7 @@ mod tests {
             deployment_id: None,
             user_id: None,
             cache_affinity_id: None,
+            parent_session_id: None,
         };
         let http = reqwest::Client::new();
 

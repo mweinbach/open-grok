@@ -28,6 +28,8 @@ fn message_start() -> MessageStreamEvent {
                 output_tokens: 0,
                 cache_creation_input_tokens: 0,
                 cache_read_input_tokens: 0,
+                cache_creation: None,
+                iterations: Vec::new(),
             },
         },
     }
@@ -108,6 +110,7 @@ fn message_delta_with_stop(stop: messages::StopReason) -> MessageStreamEvent {
             input_tokens: Some(10),
             cache_read_input_tokens: None,
             cache_creation_input_tokens: None,
+            iterations: Vec::new(),
         },
     }
 }
@@ -130,6 +133,7 @@ fn message_delta_refusal_with_explanation(explanation: &str) -> MessageStreamEve
             input_tokens: Some(10),
             cache_read_input_tokens: None,
             cache_creation_input_tokens: None,
+            iterations: Vec::new(),
         },
     }
 }
@@ -888,6 +892,8 @@ fn message_start_with_cache(
                 output_tokens: 0,
                 cache_creation_input_tokens: cache_creation,
                 cache_read_input_tokens: cache_read,
+                cache_creation: None,
+                iterations: Vec::new(),
             },
         },
     }
@@ -910,6 +916,7 @@ fn message_delta_with_cache(
             input_tokens: input,
             cache_read_input_tokens: cache_read,
             cache_creation_input_tokens: cache_creation,
+            iterations: Vec::new(),
         },
     }
 }
@@ -1305,6 +1312,7 @@ async fn ambiguous_empty_tool_waits_for_known_non_length_stop() {
                 input_tokens: None,
                 cache_read_input_tokens: None,
                 cache_creation_input_tokens: None,
+                iterations: Vec::new(),
             },
         }));
         raw_events.push(Ok(MessageStreamEvent::MessageStop));
