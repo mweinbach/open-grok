@@ -31,6 +31,8 @@ not start until `guides/cross-cutting.md` and the target provider's
 | Z AI | [research/zai.md](research/zai.md) | [guides/zai.md](guides/zai.md) |
 | OpenAI Codex | [research/codex.md](research/codex.md) | [guides/codex.md](guides/codex.md) |
 | Custom endpoint | [research/custom.md](research/custom.md) | [guides/custom.md](guides/custom.md) |
+| Google Gemini | [research/gemini.md](research/gemini.md) | [guides/gemini.md](guides/gemini.md) |
+| OpenCode Go | [research/opencode-go.md](research/opencode-go.md) | [guides/opencode-go.md](guides/opencode-go.md) |
 
 ## Pending (not yet in tree)
 
@@ -49,8 +51,6 @@ an invitation to implement.
 | Meta API | `research/meta.md` | `guides/meta.md` |
 | Wafer AI | `research/wafer.md` | `guides/wafer.md` |
 | RunInfra | `research/runinfra.md` | `guides/runinfra.md` |
-| Google Gemini | `research/gemini.md` | `guides/gemini.md` |
-| OpenCode Go | `research/opencode-go.md` | `guides/opencode-go.md` |
 | OpenRouter | `research/openrouter.md` | `guides/openrouter.md` |
 
 Canonical runtime contract: [`../providers.md`](../providers.md),
