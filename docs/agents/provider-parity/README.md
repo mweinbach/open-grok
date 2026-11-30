@@ -35,6 +35,11 @@ not start until `guides/cross-cutting.md` and the target provider's
 | OpenCode Go | [research/opencode-go.md](research/opencode-go.md) | [guides/opencode-go.md](guides/opencode-go.md) |
 | Meta API | [research/meta.md](research/meta.md) | [guides/meta.md](guides/meta.md) |
 | Fireworks AI | [research/fireworks.md](research/fireworks.md) | [guides/fireworks.md](guides/fireworks.md) |
+| Wafer AI | [research/wafer.md](research/wafer.md) | [guides/wafer.md](guides/wafer.md) |
+| Kimi Code | [research/kimi-code.md](research/kimi-code.md) | [guides/kimi-code.md](guides/kimi-code.md) |
+| RunInfra | [research/runinfra.md](research/runinfra.md) | [guides/runinfra.md](guides/runinfra.md) |
+| DeepSeek | [research/deepseek.md](research/deepseek.md) | [guides/deepseek.md](guides/deepseek.md) |
+| Kimi Platform | [research/kimi-platform.md](research/kimi-platform.md) | [guides/kimi-platform.md](guides/kimi-platform.md) |
 
 ## Pending (not yet in tree)
 
@@ -46,11 +51,6 @@ an invitation to implement.
 | --- | --- | --- |
 | Cross-cutting | `research/cross-cutting.md` | `guides/cross-cutting.md` |
 | xAI | `research/xai.md` | `guides/xai.md` |
-| Kimi Platform | `research/kimi-platform.md` | `guides/kimi-platform.md` |
-| Kimi Code | `research/kimi-code.md` | `guides/kimi-code.md` |
-| DeepSeek | `research/deepseek.md` | `guides/deepseek.md` |
-| Wafer AI | `research/wafer.md` | `guides/wafer.md` |
-| RunInfra | `research/runinfra.md` | `guides/runinfra.md` |
 | OpenRouter | `research/openrouter.md` | `guides/openrouter.md` |
 
 Canonical runtime contract: [`../providers.md`](../providers.md),
