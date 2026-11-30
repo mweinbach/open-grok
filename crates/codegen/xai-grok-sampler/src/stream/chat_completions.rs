@@ -69,6 +69,7 @@ pub fn stream_chat_completions<'a>(
 
         let mut content_acc = String::new();
         let mut reasoning_acc = String::new();
+        let mut thought_signature: Option<String> = None;
         // Tool call deltas keyed by positional index. Each entry is
         // (id, name, arguments_buffer); the first chunk for an index
         // carries id+name and starts the arguments buffer, subsequent
@@ -182,6 +183,17 @@ pub fn stream_chat_completions<'a>(
                         text,
                         chunk_index,
                     };
+                }
+
+                if let Some(signature) = delta
+                    .extra_content
+                    .as_ref()
+                    .and_then(|value| value.pointer("/google/thought_signature"))
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|value| !value.is_empty())
+                {
+                    thought_signature = Some(signature.to_owned());
+                    chunk_has_content = true;
                 }
 
                 let thought = delta.reasoning_text();
@@ -300,19 +312,21 @@ pub fn stream_chat_completions<'a>(
         // Build the trailing Assistant + any reasoning sibling.
         let mut items: Vec<ConversationItem> = Vec::new();
         if first_choice_seen {
-            if !reasoning_acc.is_empty() {
+            if !reasoning_acc.is_empty() || thought_signature.is_some() {
                 // Some gateways (e.g. OpenRouter) omit
                 // `completion_tokens_details.reasoning_tokens` from the usage
                 // chunk. Fall back to a character-based estimate from the
                 // streamed reasoning text so token accounting stays non-zero.
                 if let Some(u) = usage.as_mut()
                     && u.reasoning_tokens == 0
+                    && !reasoning_acc.is_empty()
                 {
                     u.reasoning_tokens = estimate_reasoning_tokens(&reasoning_acc);
                 }
-                items.push(ConversationItem::Reasoning(
-                    xai_grok_sampling_types::synthesized_reasoning_item(reasoning_acc),
-                ));
+                let mut reasoning =
+                    xai_grok_sampling_types::synthesized_reasoning_item(reasoning_acc);
+                reasoning.encrypted_content = thought_signature.take();
+                items.push(ConversationItem::Reasoning(reasoning));
             }
             items.push(ConversationItem::Assistant(AssistantItem {
                 content: std::sync::Arc::<str>::from(content_acc),
@@ -398,6 +412,7 @@ mod tests {
             content: Some(text.to_string()),
             reasoning_content: None,
             reasoning: None,
+            extra_content: None,
             reasoning_details: Vec::new(),
             tool_calls: vec![],
             tool_call_id: None,
@@ -510,6 +525,7 @@ mod tests {
             content: None,
             reasoning_content: Some("thinking...".into()),
             reasoning: None,
+            extra_content: None,
             reasoning_details: Vec::new(),
             tool_calls: vec![],
             tool_call_id: None,
@@ -581,6 +597,7 @@ mod tests {
             content: None,
             reasoning_content: None,
             reasoning: Some("openrouter thinking".into()),
+            extra_content: None,
             reasoning_details: Vec::new(),
             tool_calls: vec![],
             tool_call_id: None,
@@ -642,6 +659,7 @@ mod tests {
                 content: None,
                 reasoning_content: None,
                 reasoning: Some(text.to_string()),
+                extra_content: None,
                 reasoning_details: Vec::new(),
                 tool_calls: vec![],
                 tool_call_id: None,
@@ -701,6 +719,7 @@ mod tests {
             content: None,
             reasoning_content: None,
             reasoning: None,
+            extra_content: None,
             reasoning_details: vec![OpenRouterReasoningDetail {
                 r#type: "reasoning.text".into(),
                 text: Some("details thinking".into()),
@@ -754,6 +773,7 @@ mod tests {
             content: None,
             reasoning_content: None,
             reasoning: Some("x".repeat(400)),
+            extra_content: None,
             reasoning_details: Vec::new(),
             tool_calls: vec![],
             tool_call_id: None,
@@ -766,6 +786,7 @@ mod tests {
             completion_tokens: 150,
             total_tokens: 250,
             prompt_tokens_details: None,
+            prompt_cache_hit_tokens: None,
             completion_tokens_details: None,
             cost_in_usd_ticks: None,
         });
@@ -829,6 +850,7 @@ mod tests {
             content: None,
             reasoning_content: None,
             reasoning: None,
+            extra_content: None,
             reasoning_details: Vec::new(),
             tool_calls: vec![ChunkToolCallDelta {
                 index: 0,
@@ -941,6 +963,7 @@ mod tests {
             content: None,
             reasoning_content: None,
             reasoning: None,
+            extra_content: None,
             reasoning_details: Vec::new(),
             tool_calls: vec![ChunkToolCallDelta {
                 index: 0,
@@ -959,6 +982,7 @@ mod tests {
             content: None,
             reasoning_content: None,
             reasoning: None,
+            extra_content: None,
             reasoning_details: Vec::new(),
             tool_calls: vec![ChunkToolCallDelta {
                 index: 0,
@@ -1113,6 +1137,7 @@ mod tests {
             completion_tokens: 50,
             total_tokens: 150,
             prompt_tokens_details: None,
+            prompt_cache_hit_tokens: None,
             completion_tokens_details: None,
             cost_in_usd_ticks: None,
         });
@@ -1153,6 +1178,7 @@ mod tests {
                 completion_tokens: 5,
                 total_tokens: 15,
                 prompt_tokens_details: None,
+                prompt_cache_hit_tokens: None,
                 completion_tokens_details: None,
                 cost_in_usd_ticks: wire,
             });
@@ -1186,6 +1212,7 @@ mod tests {
             completion_tokens: 5,
             total_tokens: 15,
             prompt_tokens_details: None,
+            prompt_cache_hit_tokens: None,
             completion_tokens_details: None,
             cost_in_usd_ticks: Some(99),
         });
@@ -1195,6 +1222,7 @@ mod tests {
             completion_tokens: 6,
             total_tokens: 18,
             prompt_tokens_details: None,
+            prompt_cache_hit_tokens: None,
             completion_tokens_details: None,
             cost_in_usd_ticks: Some(0),
         });
@@ -1231,6 +1259,7 @@ mod tests {
             content: None,
             reasoning_content: None,
             reasoning: None,
+            extra_content: None,
             reasoning_details: Vec::new(),
             tool_calls: vec![ChunkToolCallDelta {
                 index,

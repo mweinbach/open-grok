@@ -54,6 +54,7 @@ pub fn stream_google_ai_studio<'a>(
 
         let mut assistant_text = String::new();
         let mut thinking_text = String::new();
+        let mut thought_signature: Option<String> = None;
         let mut assistant_tool_calls: BTreeMap<u32, ToolCall> = BTreeMap::new();
         let mut next_tool_index: u32 = 0;
 
@@ -146,6 +147,9 @@ pub fn stream_google_ai_studio<'a>(
 
                 if let Some(content) = candidate.content {
                     for part in content.parts {
+                        if let Some(signature) = part.thought_signature.as_deref().filter(|value| !value.is_empty()) {
+                            thought_signature = Some(signature.to_owned());
+                        }
                         if part.thought == Some(true) {
                             if let Some(text) = part.text {
                                 thinking_text.push_str(&text);
@@ -218,17 +222,21 @@ pub fn stream_google_ai_studio<'a>(
         }
 
         let mut items = Vec::new();
-        if !thinking_text.is_empty() {
-            let summary = vec![rs::SummaryPart::SummaryText(
-                rs::SummaryTextContent {
-                    text: thinking_text,
-                },
-            )];
+        if !thinking_text.is_empty() || thought_signature.is_some() {
+            let summary = if thinking_text.is_empty() {
+                Vec::new()
+            } else {
+                vec![rs::SummaryPart::SummaryText(
+                    rs::SummaryTextContent {
+                        text: thinking_text,
+                    },
+                )]
+            };
             let reasoning = rs::ReasoningItem {
                 id: String::new(),
                 summary,
                 content: None,
-                encrypted_content: None,
+                encrypted_content: thought_signature,
                 status: None,
             };
             items.push(ConversationItem::Reasoning(reasoning));

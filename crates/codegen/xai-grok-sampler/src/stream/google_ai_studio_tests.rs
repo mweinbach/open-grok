@@ -58,6 +58,7 @@ async fn stream_text_and_thinking_tokens() {
                 candidates_token_count: Some(5),
                 total_token_count: Some(15),
                 cached_content_token_count: Some(2),
+                thoughts_token_count: None,
             }),
             model_version: Some("gemini-2.5-flash".to_string()),
         }),

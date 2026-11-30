@@ -2062,6 +2062,14 @@ impl SamplingClient {
                 message.reasoning = None;
             }
         }
+        if request.prompt_cache_key.is_none() {
+            request.prompt_cache_key = self.provider_adapter.prompt_cache_key(
+                request
+                    .x_grok_cache_affinity_id
+                    .as_deref()
+                    .or(request.x_grok_session_id.as_deref()),
+            );
+        }
         self.provider_adapter.sanitize_chat_request(&mut request);
         if let Some(reasoning_effort) = fireworks_reasoning_effort {
             request.reasoning_effort = Some(reasoning_effort);
@@ -2126,7 +2134,8 @@ impl SamplingClient {
         &self,
         request: ChatCompletionRequest,
     ) -> Result<ChatCompletionResponse> {
-        let payload = self.apply_defaults(request)?;
+        let mut payload = self.apply_defaults(request)?;
+        let extra_tool_entries = std::mem::take(&mut payload.extra_tool_entries);
         let _provider_request_permit = self.acquire_provider_request_permit().await;
         let x_grok_conv_id = &payload.x_grok_conv_id.clone().unwrap_or_default();
         let x_grok_req_id = &payload.x_grok_req_id.clone().unwrap_or_default();
@@ -2148,16 +2157,18 @@ impl SamplingClient {
             agent_id: payload.x_grok_agent_id.as_deref().unwrap_or_default(),
             deployment_id: payload.x_grok_deployment_id.as_deref(),
             user_id: payload.x_grok_user_id.as_deref(),
-            cache_affinity_id: None,
+            cache_affinity_id: payload.x_grok_cache_affinity_id.as_deref(),
         };
         let SentRequest {
             builder,
             sent_bearer,
         } = self.post(self.endpoint("chat/completions"));
+        let mut body = serde_json::to_value(&payload).map_err(SamplingError::Serialization)?;
+        splice_extra_tool_entries(&mut body, extra_tool_entries);
         let http_request = self
             .provider_adapter
             .apply_request_headers(builder, grok_headers)
-            .json(&payload);
+            .json(&body);
 
         let response = http_request.send().await.map_err(|e| {
             // Log at debug level; errors are surfaced to the caller.
@@ -2187,7 +2198,8 @@ impl SamplingClient {
         BoxStream<'static, Result<ChatCompletionChunk>>,
         Option<ResponseModelMetadata>,
     )> {
-        let payload = self.apply_defaults(request)?;
+        let mut payload = self.apply_defaults(request)?;
+        let extra_tool_entries = std::mem::take(&mut payload.extra_tool_entries);
         let provider_request_permit = self.acquire_provider_request_permit().await;
         let x_grok_conv_id = &payload.x_grok_conv_id.clone().unwrap_or_default();
         let x_grok_req_id = &payload.x_grok_req_id.clone().unwrap_or_default();
@@ -2214,17 +2226,20 @@ impl SamplingClient {
             agent_id: payload.x_grok_agent_id.as_deref().unwrap_or_default(),
             deployment_id: payload.x_grok_deployment_id.as_deref(),
             user_id: payload.x_grok_user_id.as_deref(),
-            cache_affinity_id: None,
+            cache_affinity_id: payload.x_grok_cache_affinity_id.as_deref(),
         };
         let SentRequest {
             builder,
             sent_bearer,
         } = self.post(self.endpoint("chat/completions"));
+        let mut body =
+            serde_json::to_value(&streaming_request).map_err(SamplingError::Serialization)?;
+        splice_extra_tool_entries(&mut body, extra_tool_entries);
         let http_request = self
             .provider_adapter
             .apply_request_headers(builder, grok_headers)
             .header(ACCEPT, HeaderValue::from_static("text/event-stream"))
-            .json(&streaming_request);
+            .json(&body);
 
         let built_request = http_request.build().map_err(|e| {
             tracing::error!("Failed to build HTTP request: {}", e);
@@ -2726,10 +2741,13 @@ impl SamplingClient {
             request.inner.store = Some(false);
         }
 
-        // Include encrypted reasoning content if not specified
-        let includes = request.inner.include.get_or_insert_with(Vec::new);
-        if !includes.contains(&rs::IncludeEnum::ReasoningEncryptedContent) {
-            includes.push(rs::IncludeEnum::ReasoningEncryptedContent);
+        // Encrypted CoT round-trips only on profiles that require it. Custom
+        // and DeepSeek must not be injected an `include` they cannot decrypt.
+        if self.provider_adapter.profile().requires_encrypted_reasoning {
+            let includes = request.inner.include.get_or_insert_with(Vec::new);
+            if !includes.contains(&rs::IncludeEnum::ReasoningEncryptedContent) {
+                includes.push(rs::IncludeEnum::ReasoningEncryptedContent);
+            }
         }
 
         // codex-rs keys HTTP prompt caching by the stable session ID. Keep
@@ -3754,6 +3772,21 @@ impl SamplingClient {
         Ok(())
     }
 
+    /// Reasoning models that require encrypted CoT cannot round-trip on Chat
+    /// Completions. Non-reasoning Chat Completions rows on the same profile
+    /// (if any remain) still go through.
+    fn reject_chat_completions_without_encrypted_reasoning(&self) -> Result<()> {
+        if self.provider_adapter.profile().requires_encrypted_reasoning
+            && (self.defaults.reasoning_effort.is_some()
+                || self.defaults.api_backend == ApiBackend::Responses)
+        {
+            return Err(SamplingError::InvalidConfiguration(
+                "this model requires encrypted reasoning, which Chat Completions cannot carry; use the Responses API",
+            ));
+        }
+        Ok(())
+    }
+
     /// Normalize native Responses Code Mode history before converting it to a
     /// function-only API. The provider is the explicit catalog-selected
     /// profile carried by this client, never inferred from model or URL.
@@ -3788,9 +3821,16 @@ impl SamplingClient {
     )> {
         self.apply_conversation_defaults(&mut request)?;
         self.project_function_backend_conversation(&mut request)?;
+        self.reject_chat_completions_without_encrypted_reasoning()?;
+        request.hosted_tools = xai_grok_sampling_types::hosted_tools_for_provider(
+            &request.hosted_tools,
+            self.defaults.provider,
+        );
 
+        let extra_tools = xai_grok_sampling_types::extra_tool_entries(&request.hosted_tools);
         let trace = request.trace.take();
         let mut chat_request: ChatCompletionRequest = request.into();
+        chat_request.extra_tool_entries = extra_tools;
         if let Some(trace) = trace {
             chat_request.trace = Some(trace);
         }
@@ -3807,9 +3847,16 @@ impl SamplingClient {
     ) -> Result<ChatCompletionResponse> {
         self.apply_conversation_defaults(&mut request)?;
         self.project_function_backend_conversation(&mut request)?;
+        self.reject_chat_completions_without_encrypted_reasoning()?;
+        request.hosted_tools = xai_grok_sampling_types::hosted_tools_for_provider(
+            &request.hosted_tools,
+            self.defaults.provider,
+        );
 
+        let extra_tools = xai_grok_sampling_types::extra_tool_entries(&request.hosted_tools);
         let trace = request.trace.take();
         let mut chat_request: ChatCompletionRequest = request.into();
+        chat_request.extra_tool_entries = extra_tools;
         if let Some(trace) = trace {
             chat_request.trace = Some(trace);
         }
@@ -3974,7 +4021,15 @@ impl SamplingClient {
         let x_grok_transient_retry = request.x_grok_transient_retry.clone();
         let x_grok_agent_id = request.x_grok_agent_id.clone();
 
-        let messages_request = build_messages_request(&request);
+        let mut messages_request = build_messages_request(&request);
+        if matches!(
+            self.provider_adapter.profile().cache_policy.mode,
+            xai_grok_sampling_types::CacheMode::Automatic
+                | xai_grok_sampling_types::CacheMode::ImplicitAndExplicit
+        ) {
+            messages_request.cache_control =
+                Some(xai_grok_sampling_types::messages::CacheControl::ephemeral_with_ttl("5m"));
+        }
 
         let mut wrapper = MessagesRequestWrapper::new(messages_request);
         wrapper.x_grok_conv_id = x_grok_conv_id;
@@ -4004,6 +4059,10 @@ impl SamplingClient {
     )> {
         self.apply_conversation_defaults(&mut request)?;
         self.project_function_backend_conversation(&mut request)?;
+        request.hosted_tools = xai_grok_sampling_types::hosted_tools_for_provider(
+            &request.hosted_tools,
+            self.defaults.provider,
+        );
         self.create_google_ai_studio_stream(request).await
     }
 
@@ -4025,7 +4084,15 @@ impl SamplingClient {
         let x_grok_transient_retry = request.x_grok_transient_retry.clone();
         let x_grok_agent_id = request.x_grok_agent_id.clone();
 
-        let messages_request = build_messages_request(&request);
+        let mut messages_request = build_messages_request(&request);
+        if matches!(
+            self.provider_adapter.profile().cache_policy.mode,
+            xai_grok_sampling_types::CacheMode::Automatic
+                | xai_grok_sampling_types::CacheMode::ImplicitAndExplicit
+        ) {
+            messages_request.cache_control =
+                Some(xai_grok_sampling_types::messages::CacheControl::ephemeral_with_ttl("5m"));
+        }
 
         let mut wrapper = MessagesRequestWrapper::new(messages_request);
         wrapper.x_grok_conv_id = x_grok_conv_id;
@@ -4806,14 +4873,19 @@ mod tests {
             reasoning: None,
             thinking: None,
             service_tier: None,
+            prompt_cache_key: None,
+            session_id: None,
+            tool_stream: None,
             x_grok_conv_id: None,
             x_grok_req_id: None,
             x_grok_session_id: None,
+            x_grok_cache_affinity_id: None,
             x_grok_turn_idx: None,
             x_grok_transient_retry: None,
             x_grok_agent_id: None,
             x_grok_deployment_id: None,
             x_grok_user_id: None,
+            extra_tool_entries: Vec::new(),
             trace: None,
         };
 
@@ -5425,6 +5497,63 @@ mod tests {
                 "empty session id must not synthesize affinity header {name}"
             );
         }
+    }
+
+    #[test]
+    fn session_affinity_headers_follow_each_provider_cache_policy() {
+        let headers = GrokRequestHeaders {
+            conv_id: "conv-1",
+            req_id: "req-1",
+            model_id: "model-1",
+            session_id: "session-1",
+            turn_idx: Some("7"),
+            transient_retry: Some("7"),
+            agent_id: "agent-1",
+            deployment_id: None,
+            user_id: None,
+            cache_affinity_id: Some("fork-affinity"),
+        };
+        let http = reqwest::Client::new();
+        let request = |provider| {
+            headers
+                .apply_for_provider(http.post("https://example.test"), provider)
+                .build()
+                .expect("request builds")
+        };
+
+        let go = request(ModelProvider::OpenCodeGo);
+        assert_eq!(
+            go.headers()
+                .get("x-opencode-session")
+                .and_then(|value| value.to_str().ok()),
+            Some("fork-affinity")
+        );
+        let fireworks = request(ModelProvider::Fireworks);
+        assert_eq!(
+            fireworks
+                .headers()
+                .get("x-session-affinity")
+                .and_then(|value| value.to_str().ok()),
+            Some("fork-affinity")
+        );
+        let runinfra = request(ModelProvider::Runinfra);
+        assert_eq!(
+            runinfra
+                .headers()
+                .get("x-session-id")
+                .and_then(|value| value.to_str().ok()),
+            Some("fork-affinity")
+        );
+        let xai = request(ModelProvider::Xai);
+        assert_eq!(
+            xai.headers()
+                .get("x-grok-conv-id")
+                .and_then(|value| value.to_str().ok()),
+            Some("fork-affinity")
+        );
+        assert!(go.headers().get("x-session-affinity").is_none());
+        assert!(fireworks.headers().get("x-opencode-session").is_none());
+        assert!(xai.headers().get("session-id").is_none());
     }
 
     #[test]
