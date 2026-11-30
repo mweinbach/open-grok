@@ -179,8 +179,9 @@ named profile hooks instead of copy-paste in `sanitize_chat_request`:
 
 ## Shared types that should grow (preview)
 
-See `guides/cross-cutting.md` (wave 0 output) for the executable version. The
-map-level intent:
+The executable shared-type brief lands in `guides/cross-cutting.md` when that
+slice is present. Until then, treat the following as intent only — not an
+implementation go-ahead:
 
 1. `CachePolicy` on `ProviderProfile` (implicit / explicit / automatic + wire keys, including Chat Completions and Messages).
 2. `ToolDiscovery` on `ProviderProfile` (all-tools / native tool-search / client deferred / none).
