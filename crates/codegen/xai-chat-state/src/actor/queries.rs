@@ -135,6 +135,10 @@ impl ChatStateActor {
         xai_grok_sampling_types::has_dangling_tool_calls(&self.state.conversation)
     }
 
+    pub(super) fn has_declared_tool_call(&self, call_id: &str) -> bool {
+        xai_grok_sampling_types::declares_tool_call(&self.state.conversation, call_id)
+    }
+
     /// Return the text content of the last assistant message with non-empty text.
     ///
     /// Walks the conversation backwards and returns the first `Assistant` item

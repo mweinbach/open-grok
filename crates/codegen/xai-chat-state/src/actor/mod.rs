@@ -451,6 +451,9 @@ impl ChatStateActor {
             ChatStateCommand::HasDanglingToolCalls { reply } => {
                 let _ = reply.send(self.has_dangling_tool_calls());
             }
+            ChatStateCommand::HasDeclaredToolCall { call_id, reply } => {
+                let _ = reply.send(self.has_declared_tool_call(&call_id));
+            }
             ChatStateCommand::GetLastAssistantText { reply } => {
                 let _ = reply.send(self.get_last_assistant_text());
             }

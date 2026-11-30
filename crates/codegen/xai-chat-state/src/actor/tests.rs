@@ -3021,6 +3021,56 @@ async fn has_dangling_tool_calls_reflects_unanswered_calls() {
 }
 
 #[tokio::test]
+async fn has_declared_tool_call_tracks_history() {
+    use xai_grok_sampling_types::ToolCall;
+    let h = TestHarness::new();
+    assert!(!h.handle.has_declared_tool_call("call_1").await);
+
+    h.handle
+        .push_assistant_response(ConversationItem::assistant_tool_calls(vec![ToolCall {
+            id: "call_1".into(),
+            name: "my_tool".to_string(),
+            arguments: "{}".into(),
+        }]));
+    assert!(h.handle.has_declared_tool_call("call_1").await);
+    assert!(!h.handle.has_declared_tool_call("exec-01a22bc9-18b4").await);
+}
+
+#[tokio::test]
+async fn integrity_repair_strips_orphaned_tool_result() {
+    use xai_grok_sampling_types::{CustomToolOutputItem, ToolCall};
+
+    let mut h = TestHarness::with_conversation(vec![
+        ConversationItem::user("run a command"),
+        ConversationItem::assistant_tool_calls(vec![ToolCall::custom(
+            "call_1", "ctc_1", "exec", "text(42)",
+        )]),
+        ConversationItem::custom_tool_output(CustomToolOutputItem::text("call_1", "done")),
+        ConversationItem::tool_result(
+            "exec-01a22bc9-18b4",
+            "Command was moved to the background because the user sent a new message.",
+        ),
+    ]);
+
+    let request = h
+        .handle
+        .build_request(vec![], None, false, None, "c".into(), "next".into())
+        .await
+        .unwrap();
+    assert!(matches!(
+        &request.items[..],
+        [ConversationItem::User(_), ConversationItem::Assistant(_), ConversationItem::CustomToolOutput(output)]
+            if output.call_id == "call_1"
+    ));
+    let expected = serde_json::to_value(&request.items).unwrap();
+    let persisted = h.drain_persistence();
+    assert!(persisted.iter().any(|record| matches!(
+        record,
+        PersistenceRecord::ReplaceHistory(items) if serde_json::to_value(items).unwrap() == expected
+    )));
+}
+
+#[tokio::test]
 async fn get_last_assistant_text_empty_conversation() {
     let h = TestHarness::new();
     assert!(h.handle.get_last_assistant_text().await.is_none());
