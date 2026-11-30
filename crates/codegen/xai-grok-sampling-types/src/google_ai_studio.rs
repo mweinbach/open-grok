@@ -25,6 +25,14 @@ pub struct GenerateContentRequest {
     pub generation_config: Option<GenerationConfig>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub safety_settings: Option<Vec<SafetySetting>>,
+    /// Explicit context cache resource name (`cachedContents/...`). Only valid
+    /// on Gemini 2.5 / 3.x; mutually exclusive with `system_instruction`,
+    /// `tools`, and `tool_config`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cached_content: Option<String>,
+    /// Priority/Flex service tier (`STANDARD`, `PRIORITY`, `FLEX`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_tier: Option<String>,
 }
 
 /// A single turn of conversation in Google AI Studio API.
@@ -74,6 +82,10 @@ pub struct Part {
     pub function_response: Option<FunctionResponse>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub thought: Option<bool>,
+    /// Opaque cryptographic thought signature returned by Gemini 2.5 / 3 / 4 on
+    /// function calls and text turns; MUST be echoed verbatim on replay.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thought_signature: Option<String>,
 }
 
 impl Part {
@@ -111,6 +123,7 @@ impl Part {
                 name: name.into(),
                 response,
                 id: None,
+                parts: None,
             }),
             ..Default::default()
         }
@@ -144,6 +157,10 @@ pub struct FunctionResponse {
     pub response: serde_json::Value,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
+    /// Multimodal parts (e.g. inline images) nested directly inside the
+    /// function response (supported by Gemini 3 & Gemini 4).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parts: Option<Vec<Part>>,
 }
 
 /// Tool definitions available to the model.
@@ -152,17 +169,31 @@ pub struct FunctionResponse {
 pub struct Tool {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub function_declarations: Option<Vec<FunctionDeclaration>>,
+    /// Native Google Search grounding tool (`{"googleSearch": {}}`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub google_search: Option<serde_json::Value>,
+    /// Native URL context grounding tool (`{"urlContext": {}}`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url_context: Option<serde_json::Value>,
+    /// Native server-side code execution tool (`{"codeExecution": {}}`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code_execution: Option<serde_json::Value>,
 }
 
 /// A single function declaration.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct FunctionDeclaration {
     pub name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
+    /// Legacy OpenAPI 3.0 subset schema; prefer `parameters_json_schema`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parameters: Option<serde_json::Value>,
+    /// Full JSON Schema Draft 2020-12 (`parametersJsonSchema`), supporting
+    /// `additionalProperties`, `$defs`, nullable unions, etc.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parameters_json_schema: Option<serde_json::Value>,
 }
 
 /// Configuration for tool calling.
@@ -190,6 +221,10 @@ pub enum FunctionCallingMode {
     Auto,
     Any,
     None,
+    /// Strict schema-validated function calling (required when combining
+    /// server-side `googleSearch`/`urlContext` with client functions on
+    /// Gemini 3/4).
+    Validated,
 }
 
 /// Generation parameters for Google AI Studio API.
@@ -210,16 +245,24 @@ pub struct GenerationConfig {
     pub response_mime_type: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub response_schema: Option<serde_json::Value>,
+    /// Full JSON Schema (`responseJsonSchema`) for structured output.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response_json_schema: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub thinking_config: Option<ThinkingConfig>,
 }
 
-/// Extended thinking/reasoning configuration for Gemini 2.0/2.5/3.0+.
+/// Extended thinking/reasoning configuration for Gemini 2.0/2.5/3.0/4.0+.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct ThinkingConfig {
+    /// Legacy token budget (Gemini 2.5 only; rejected with 400 on Gemini 4).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub thinking_budget: Option<i32>,
+    /// Discrete effort level (`MINIMAL`, `LOW`, `MEDIUM`, `HIGH`, `XHIGH`) for
+    /// Gemini 3 and Gemini 4 models.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking_level: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub include_thoughts: Option<bool>,
 }
@@ -236,6 +279,16 @@ pub struct SafetySetting {
 // Response Types
 // ============================================================================
 
+/// Prompt-level safety / block feedback returned by Google AI Studio.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PromptFeedback {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block_reason_message: Option<String>,
+}
+
 /// Output of generateContent or a chunk of streamGenerateContent.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -246,6 +299,8 @@ pub struct GenerateContentResponse {
     pub usage_metadata: Option<UsageMetadata>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_feedback: Option<PromptFeedback>,
 }
 
 /// Candidate completion for a prompt.
@@ -260,6 +315,8 @@ pub struct Candidate {
     pub finish_message: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub index: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grounding_metadata: Option<serde_json::Value>,
 }
 
 /// Reason why the model finished generating tokens.
@@ -294,4 +351,8 @@ pub struct UsageMetadata {
     pub total_token_count: Option<u32>,
     #[serde(default)]
     pub cached_content_token_count: Option<u32>,
+    #[serde(default)]
+    pub thoughts_token_count: Option<u32>,
+    #[serde(default)]
+    pub tool_use_prompt_token_count: Option<u32>,
 }

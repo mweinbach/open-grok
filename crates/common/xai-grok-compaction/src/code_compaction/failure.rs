@@ -30,6 +30,10 @@ pub fn is_context_length_error(message: &str) -> bool {
     let message = message.to_ascii_lowercase();
     message.contains("too long for this model")
         || message.contains("prompt is too long")
+        || message.contains("prompt too long")
+        || message.contains("input token length too long")
+        || message.contains("exceeded model token limit")
+        || (message.contains("total message size") && message.contains("exceeds limit"))
         || message.contains("maximum prompt length")
         || message.contains("maximum context length")
         || message.contains("maximum allowed number of bytes")
@@ -48,6 +52,8 @@ fn has_size_slug(message: &str) -> bool {
     [
         "context_length_exceeded",
         "exceed_context_size_error",
+        "model_context_window_exceeded",
+        "hosted_request_unprocessable",
         "payload_too_large",
     ]
     .iter()

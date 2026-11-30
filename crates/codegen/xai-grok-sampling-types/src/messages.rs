@@ -36,6 +36,12 @@ pub struct MessagesRequest {
     pub output_config: Option<OutputConfig>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub metadata: Option<Metadata>,
+    /// Top-level automatic prompt caching control (`{"type": "ephemeral", "ttl"?: "5m"|"1h"}`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_control: Option<CacheControl>,
+    /// Server-side context management / compaction configuration (e.g. `compact_20260112`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_management: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -88,21 +94,35 @@ pub struct TextBlock {
     pub cache_control: Option<CacheControl>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CacheControl {
     #[serde(rename = "type")]
     pub r#type: String, // "ephemeral"
+    /// Optional cache TTL (`"5m"` or `"1h"`). Omitted when `None` for backwards compatibility.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttl: Option<String>,
 }
 
 impl CacheControl {
     pub fn ephemeral() -> Self {
         Self {
             r#type: "ephemeral".to_owned(),
+            ttl: None,
+        }
+    }
+
+    pub fn ephemeral_with_ttl(ttl: impl Into<String>) -> Self {
+        Self {
+            r#type: "ephemeral".to_owned(),
+            ttl: Some(ttl.into()),
         }
     }
 }
 
-/// Content blocks used in both requests and responses
+/// Content blocks used in both requests and responses.
+/// Includes server-side tool / compaction variants and a forward-compatible
+/// `Unknown` catch-all so new Anthropic / gateway content blocks never abort
+/// an active SSE stream.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ContentBlock {
@@ -114,6 +134,11 @@ pub enum ContentBlock {
     Image {
         source: ImageSource,
         #[serde(skip_serializing_if = "Option::is_none")]
+        cache_control: Option<CacheControl>,
+    },
+    Document {
+        source: serde_json::Value,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         cache_control: Option<CacheControl>,
     },
     ToolUse {
@@ -134,12 +159,37 @@ pub enum ContentBlock {
         signature: String,
     },
     /// Encrypted reasoning the model chose to redact. Carries only an opaque
-    /// `data` blob (never plaintext). Added so a stream that includes one
-    /// deserializes instead of failing the whole event parse; behavior-preserving
-    /// for producers (never constructed by request-building or the sampler).
+    /// `data` blob (never plaintext).
     RedactedThinking {
         data: String,
     },
+    /// Server-executed tool invocation (e.g. `web_search`, `tool_search_tool_bm25`).
+    ServerToolUse {
+        id: String,
+        name: String,
+        #[serde(default)]
+        input: serde_json::Value,
+    },
+    /// Server-side web search result block.
+    WebSearchToolResult {
+        tool_use_id: String,
+        #[serde(default)]
+        content: serde_json::Value,
+    },
+    /// Server-side deferred tool search result block.
+    ToolSearchToolResult {
+        tool_use_id: String,
+        #[serde(default)]
+        content: serde_json::Value,
+    },
+    /// Server-side compaction summary block (`compact_20260112`).
+    Compaction {
+        #[serde(default)]
+        content: Option<String>,
+    },
+    /// Catch-all for future block types so SSE deserialization stays resilient.
+    #[serde(other)]
+    Unknown,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -156,13 +206,60 @@ pub enum ToolResultContent {
     Blocks(Vec<ContentBlock>),
 }
 
-/// Tool definition (Anthropic Messages API format)
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// Tool definition (Anthropic Messages API format).
+/// Supports both custom client tools (omitting `tool_type`, providing `input_schema`)
+/// and versioned Anthropic server tools (e.g. `web_search_20250305`,
+/// `tool_search_tool_bm25_20251119`) via `tool_type` + `extra`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ToolParam {
+    /// Optional versioned tool type for server tools (e.g. `"web_search_20250305"`,
+    /// `"tool_search_tool_bm25_20251119"`). `None` for standard client tools.
+    #[serde(rename = "type", default, skip_serializing_if = "Option::is_none")]
+    pub tool_type: Option<String>,
     pub name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
-    pub input_schema: serde_json::Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_schema: Option<serde_json::Value>,
+    /// Prompt-cache breakpoint on the last non-deferred tool definition.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_control: Option<CacheControl>,
+    /// Native Anthropic deferred tool loading flag (`defer_loading: true`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub defer_loading: Option<bool>,
+    /// Extra server-tool configuration keys (`allowed_domains`, `user_location`, `max_uses`, etc.).
+    #[serde(flatten, default, skip_serializing_if = "Option::is_none")]
+    pub extra: Option<serde_json::Map<String, serde_json::Value>>,
+}
+
+impl ToolParam {
+    pub fn client(
+        name: String,
+        description: Option<String>,
+        input_schema: serde_json::Value,
+    ) -> Self {
+        Self {
+            tool_type: None,
+            name,
+            description,
+            input_schema: Some(input_schema),
+            cache_control: None,
+            defer_loading: None,
+            extra: None,
+        }
+    }
+
+    pub fn server(tool_type: impl Into<String>, name: impl Into<String>) -> Self {
+        Self {
+            tool_type: Some(tool_type.into()),
+            name: name.into(),
+            description: None,
+            input_schema: None,
+            cache_control: None,
+            defer_loading: None,
+            extra: None,
+        }
+    }
 }
 
 /// Tool choice (Anthropic Messages API format)
@@ -171,6 +268,7 @@ pub struct ToolParam {
 pub enum ToolChoiceParam {
     Auto,
     Any,
+    None,
     Tool { name: String },
 }
 
@@ -261,6 +359,29 @@ impl StopReason {
     }
 }
 
+/// Per-TTL cache creation breakdown returned by Anthropic Messages.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct MessagesCacheCreationUsage {
+    #[serde(default)]
+    pub ephemeral_5m_input_tokens: u32,
+    #[serde(default)]
+    pub ephemeral_1h_input_tokens: u32,
+}
+
+/// Individual iteration usage entry emitted when server-side compaction or
+/// multi-step server tools run inside one Messages response.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct MessagesUsageIteration {
+    #[serde(default)]
+    pub input_tokens: u32,
+    #[serde(default)]
+    pub output_tokens: u32,
+    #[serde(default)]
+    pub cache_creation_input_tokens: u32,
+    #[serde(default)]
+    pub cache_read_input_tokens: u32,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct MessagesUsage {
     pub input_tokens: u32,
@@ -269,6 +390,10 @@ pub struct MessagesUsage {
     pub cache_creation_input_tokens: u32,
     #[serde(default)]
     pub cache_read_input_tokens: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_creation: Option<MessagesCacheCreationUsage>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub iterations: Vec<MessagesUsageIteration>,
 }
 
 // ============================================================================
@@ -302,6 +427,8 @@ pub enum MessageStreamEvent {
     Error {
         error: StreamError,
     },
+    #[serde(other)]
+    Unknown,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -342,16 +469,36 @@ pub struct MessageDeltaUsage {
     pub cache_read_input_tokens: Option<u32>,
     #[serde(default)]
     pub cache_creation_input_tokens: Option<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub iterations: Vec<MessagesUsageIteration>,
 }
 
 /// Content delta within a content_block_delta event
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum StreamDelta {
-    TextDelta { text: String },
-    InputJsonDelta { partial_json: String },
-    ThinkingDelta { thinking: String },
-    SignatureDelta { signature: String },
+    TextDelta {
+        text: String,
+    },
+    InputJsonDelta {
+        partial_json: String,
+    },
+    ThinkingDelta {
+        thinking: String,
+    },
+    SignatureDelta {
+        signature: String,
+    },
+    CitationsDelta {
+        #[serde(default)]
+        citation: serde_json::Value,
+    },
+    CompactionDelta {
+        #[serde(default)]
+        content: Option<String>,
+    },
+    #[serde(other)]
+    Unknown,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

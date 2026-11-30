@@ -76,6 +76,9 @@ pub struct ChatCompletionRequest {
     pub temperature: Option<f32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_tokens: Option<u32>,
+    /// Modern OpenAI / Kimi / Meta token-cap field (required by o-series / GPT-5+ / GPT-6+).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_completion_tokens: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub top_p: Option<f32>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -103,6 +106,39 @@ pub struct ChatCompletionRequest {
     pub thinking: Option<ChatThinkingMode>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub service_tier: Option<String>,
+    /// Sticky prompt-cache routing key (xAI, Kimi, Fireworks, RunInfra, Meta, opt-in OpenAI).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_cache_key: Option<String>,
+    /// Extended prompt-cache retention (`"in_memory"` | `"24h"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_cache_retention: Option<String>,
+    /// Structured prompt-cache options (e.g. Kimi `{"mode":"implicit","ttl":"5m"|"1h"}`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_cache_options: Option<serde_json::Value>,
+    /// Top-level prompt-cache breakpoint (OpenRouter automatic caching).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_control: Option<crate::messages::CacheControl>,
+    /// OpenRouter sticky-routing session id (<=256 chars).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    /// Fireworks reasoning history mode (`"disabled"` | `"interleaved"` | `"preserved"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_history: Option<String>,
+    /// Fireworks context overflow behavior (`"error"` vs `"truncate"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_length_exceeded_behavior: Option<String>,
+    /// Parallel tool-call opt-in/out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parallel_tool_calls: Option<bool>,
+    /// Z AI GLM incremental tool-call streaming flag (`tool_stream: true`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_stream: Option<bool>,
+    /// OpenRouter plugins array (e.g. disabling `context-compression` / enabling `web`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plugins: Option<Vec<serde_json::Value>>,
+    /// OpenRouter provider routing preferences (e.g. `{"require_parameters": true}`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<serde_json::Value>,
 
     /// custom headers
     #[serde(skip)]
@@ -121,6 +157,12 @@ pub struct ChatCompletionRequest {
     pub x_grok_deployment_id: Option<String>,
     #[serde(skip)]
     pub x_grok_user_id: Option<String>,
+    /// Prompt-cache session affinity override (verbatim forks inherit parent's).
+    #[serde(skip)]
+    pub x_grok_cache_affinity_id: Option<String>,
+    /// Parent session ID for subagent/side-call prefix cache affinity (`x-parent-session-id`).
+    #[serde(skip)]
+    pub x_grok_parent_session_id: Option<String>,
 
     /// Optional opaque tracing context (e.g., where to persist the finalized request payload).
     /// This is intentionally not serialized or deserialized.
@@ -136,6 +178,7 @@ impl ChatCompletionRequest {
             messages,
             temperature: None,
             max_tokens: None,
+            max_completion_tokens: None,
             top_p: None,
             frequency_penalty: None,
             presence_penalty: None,
@@ -148,6 +191,17 @@ impl ChatCompletionRequest {
             reasoning: None,
             thinking: None,
             service_tier: None,
+            prompt_cache_key: None,
+            prompt_cache_retention: None,
+            prompt_cache_options: None,
+            cache_control: None,
+            session_id: None,
+            reasoning_history: None,
+            context_length_exceeded_behavior: None,
+            parallel_tool_calls: None,
+            tool_stream: None,
+            plugins: None,
+            provider: None,
             x_grok_conv_id: None,
             x_grok_req_id: None,
             x_grok_session_id: None,
@@ -156,6 +210,8 @@ impl ChatCompletionRequest {
             x_grok_agent_id: None,
             x_grok_deployment_id: None,
             x_grok_user_id: None,
+            x_grok_cache_affinity_id: None,
+            x_grok_parent_session_id: None,
             trace: None,
         }
     }
@@ -226,6 +282,11 @@ pub struct ChatRequestMessage {
     /// Chat Completions providers, which keep `reasoning_content`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning: Option<String>,
+    /// OpenRouter structured `reasoning_details` replay array (preserves
+    /// signatures, encrypted blocks, and Gemini thought signatures through
+    /// OpenRouter). Cleared for all non-OpenRouter providers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_details: Option<Vec<serde_json::Value>>,
 }
 
 impl ChatRequestMessage {
@@ -239,6 +300,7 @@ impl ChatRequestMessage {
             model_id: None,
             reasoning_content: None,
             reasoning: None,
+            reasoning_details: None,
         }
     }
 
@@ -252,6 +314,7 @@ impl ChatRequestMessage {
             model_id: None,
             reasoning_content: None,
             reasoning: None,
+            reasoning_details: None,
         }
     }
 
@@ -269,6 +332,7 @@ impl ChatRequestMessage {
             model_id: Some(model_id.into()),
             reasoning_content,
             reasoning: None,
+            reasoning_details: None,
         }
     }
 
@@ -282,6 +346,7 @@ impl ChatRequestMessage {
             model_id: None,
             reasoning_content: None,
             reasoning: None,
+            reasoning_details: None,
         }
     }
 
@@ -363,6 +428,10 @@ pub struct ToolCallRequest {
     #[serde(rename = "type")]
     pub kind: ToolType,
     pub function: ToolCallFunction,
+    /// Provider-specific tool-call metadata (e.g. Gemini OpenAI-compat
+    /// `extra_content.google.thought_signature`). Stripped for all other providers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extra_content: Option<serde_json::Value>,
 }
 
 impl ToolCallRequest {
@@ -371,11 +440,17 @@ impl ToolCallRequest {
             id: None,
             kind: ToolType::Function,
             function: ToolCallFunction::new(name, arguments),
+            extra_content: None,
         }
     }
 
     pub fn with_id(mut self, id: impl Into<String>) -> Self {
         self.id = Some(id.into());
+        self
+    }
+
+    pub fn with_extra_content(mut self, extra_content: serde_json::Value) -> Self {
+        self.extra_content = Some(extra_content);
         self
     }
 }
@@ -401,7 +476,7 @@ pub struct ChatChoice {
     pub finish_reason: Option<FinishReason>,
 }
 
-#[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq)]
+#[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum FinishReason {
     Stop,
@@ -409,6 +484,21 @@ pub enum FinishReason {
     ToolCalls,
     ContentFilter,
     FunctionCall,
+    /// OpenRouter mid-stream / terminal error finish reason.
+    Error,
+    /// Z AI safety / sensitive content finish reason.
+    Sensitive,
+    /// Z AI / Anthropic-compat context-window overflow finish reason.
+    ModelContextWindowExceeded,
+    /// Z AI upstream network drop finish reason.
+    NetworkError,
+    /// DeepSeek resource exhaustion finish reason.
+    InsufficientSystemResource,
+    /// DeepSeek server-aborted generation finish reason.
+    Aborted,
+    /// Forward-compatible catch-all for any future provider finish reason.
+    #[serde(other)]
+    Unknown,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -419,6 +509,8 @@ pub struct ChatResponseMessage {
     pub content: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reasoning_content: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reasoning_details: Vec<OpenRouterReasoningDetail>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tool_calls: Vec<ToolCallResponse>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -438,6 +530,8 @@ struct ChatResponseMessageWire {
     reasoning_content: Option<String>,
     reasoning: Option<String>,
     #[serde(default)]
+    reasoning_details: Vec<OpenRouterReasoningDetail>,
+    #[serde(default)]
     tool_calls: Vec<ToolCallResponse>,
     tool_call_id: Option<String>,
     citations: Option<Vec<String>>,
@@ -452,6 +546,7 @@ impl From<ChatResponseMessageWire> for ChatResponseMessage {
                 .reasoning_content
                 .filter(|text| !text.is_empty())
                 .or(message.reasoning),
+            reasoning_details: message.reasoning_details,
             tool_calls: message.tool_calls,
             tool_call_id: message.tool_call_id,
             citations: message.citations,
@@ -465,6 +560,10 @@ pub struct ToolCallResponse {
     #[serde(rename = "type")]
     pub kind: String,
     pub function: ToolCallFunction,
+    /// Provider-specific tool-call metadata (e.g. Gemini OpenAI-compat
+    /// `extra_content.google.thought_signature`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extra_content: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -482,20 +581,80 @@ impl ToolCallFunction {
     }
 }
 
-#[derive(Debug, Serialize, Deserialize, Clone)]
+/// RunInfra-specific usage block (`usage.runinfra`).
+#[derive(Debug, Serialize, Deserialize, Clone, Default)]
+pub struct RuninfraUsage {
+    #[serde(default)]
+    pub cost_microcents: Option<i64>,
+    #[serde(default)]
+    pub cached_input_tokens: Option<u32>,
+}
+
+/// RunInfra-specific choice status block (`choices[].runinfra`).
+#[derive(Debug, Serialize, Deserialize, Clone, Default)]
+pub struct RuninfraChoiceMeta {
+    #[serde(default)]
+    pub output_status: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, Default)]
 pub struct Usage {
+    #[serde(default)]
     pub prompt_tokens: u32,
+    #[serde(default)]
     pub completion_tokens: u32,
+    #[serde(default)]
     pub total_tokens: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt_tokens_details: Option<PromptTokensDetails>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub completion_tokens_details: Option<CompletionTokensDetails>,
+    /// Fireworks fallback alias for `completion_tokens_details`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_tokens_details: Option<CompletionTokensDetails>,
+    /// DeepSeek / Moonshot / Wafer top-level disk KV cache hit count fallback.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_cache_hit_tokens: Option<u32>,
+    /// DeepSeek / Moonshot top-level cache miss count.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_cache_miss_tokens: Option<u32>,
     /// xAI extension: request price in USD ticks (1 USD = 1e10 ticks).
     /// The REST mapper backfills `0` for unbilled requests; capture sites
     /// normalize `0` to "unreported" (see `stream/chat_completions.rs`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cost_in_usd_ticks: Option<i64>,
+    /// OpenRouter / RunInfra USD floating-point request cost.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost: Option<f64>,
+    /// RunInfra nested usage block (`cost_microcents`, `cached_input_tokens`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runinfra: Option<RuninfraUsage>,
+}
+
+impl Usage {
+    /// Resolve reported request cost into xAI USD ticks (`1 USD = 1e10 ticks`),
+    /// preferring `cost_in_usd_ticks`, then `runinfra.cost_microcents` (`* 100`),
+    /// then floating-point USD `cost` (`* 1e10`).
+    pub fn resolved_cost_usd_ticks(&self) -> Option<i64> {
+        if let Some(ticks) = crate::reported_cost_ticks(self.cost_in_usd_ticks) {
+            return Some(ticks);
+        }
+        if let Some(microcents) = self
+            .runinfra
+            .as_ref()
+            .and_then(|r| r.cost_microcents)
+            .filter(|&c| c > 0)
+        {
+            return microcents.checked_mul(100);
+        }
+        if let Some(usd) = self.cost.filter(|c| c.is_finite() && *c > 0.0) {
+            let ticks = (usd * 1e10_f64).round();
+            if ticks >= 1.0 && ticks < (i64::MAX as f64) {
+                return Some(ticks as i64);
+            }
+        }
+        None
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone, Default)]
@@ -504,6 +663,9 @@ pub struct PromptTokensDetails {
     pub cached_tokens: u32,
     #[serde(default)]
     pub audio_tokens: u32,
+    /// Prompt tokens written to cache (Kimi / OpenRouter / OpenAI GPT-5.6+).
+    #[serde(default)]
+    pub cache_write_tokens: u32,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone, Default)]
@@ -546,6 +708,8 @@ pub struct ChatChunkChoice {
     pub delta: ChatChunkDelta,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub finish_reason: Option<FinishReason>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runinfra: Option<RuninfraChoiceMeta>,
 }
 
 /// Streaming delta for a tool call.
@@ -570,6 +734,10 @@ pub struct ToolCallDelta {
     /// The function name and/or argument fragment.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub function: Option<ToolCallFunctionDelta>,
+    /// Provider-specific delta metadata (e.g. Gemini OpenAI-compat
+    /// `extra_content.google.thought_signature`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extra_content: Option<serde_json::Value>,
 }
 
 /// Streaming delta for function name/arguments within a tool call.
@@ -920,7 +1088,8 @@ impl ReasoningEffort {
             Self::Low => Some("low"),
             Self::Medium => Some("medium"),
             Self::High => Some("high"),
-            Self::Xhigh | Self::Max | Self::Ultra => Some("max"),
+            Self::Xhigh => Some("xhigh"),
+            Self::Max | Self::Ultra => Some("max"),
         }
     }
 }
@@ -1373,7 +1542,9 @@ pub fn service_tier_to_responses_api(tier: &str) -> Option<crate::rs::ServiceTie
 }
 
 /// Which API backend to use for model inference.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum ApiBackend {
     /// Use the Chat Completions API (/v1/chat/completions)
@@ -1450,16 +1621,23 @@ pub enum ModelProvider {
 pub enum ResponsesDialect {
     Xai,
     Codex,
-    /// DeepSeek's native OpenAI-compatible Responses API (V4 Flash and later).
+    /// DeepSeek's native OpenAI-compatible Responses API (Flash & V4 Pro).
     /// Stateless (`store: false`), with DeepSeek-owned reasoning-effort mapping.
     DeepSeek,
-    /// Meta Model API's OpenAI-compatible, stateless Responses contract.
+    /// Meta Model API's OpenAI-compatible, stateless Responses contract
+    /// (Muse Wonder / Muse Spark / Muse Ember).
     Meta,
+    /// Kimi / Moonshot AI's stateless Responses API (Platform & Kimi Code).
+    Kimi,
+    /// OpenCode Go's stateless OpenAI Responses route (`/openai/v1/responses`).
+    OpenCodeGo,
+    /// OpenRouter's stateless OpenAI Responses route (`/api/v1/responses`).
+    OpenRouter,
     /// Vanilla OpenAI Responses contract, used by user-supplied endpoints that
     /// speak it (`https://api.openai.com/v1` and OpenAI-compatible gateways).
     /// Stateless like DeepSeek/Meta: the full input is replayed every turn, no
-    /// provider-side continuity or cache-routing metadata is sent, and no
-    /// opaque provider-native history carriers are replayed.
+    /// provider-side continuity or cache-routing metadata is sent unless opted
+    /// in, and no opaque provider-native history carriers are replayed.
     OpenAi,
 }
 
@@ -1506,13 +1684,123 @@ impl ProviderBackends {
 /// Hosted-tool schema accepted by the selected provider.
 ///
 /// `OpenAi` is intentionally broader than the built-in Codex provider: a
-/// future provider may share OpenAI's hosted-tool wire contract without using
+/// provider may share OpenAI's hosted-tool wire contract without using
 /// the Codex Responses dialect or Codex session authentication.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum HostedToolDialect {
     Xai,
     OpenAi,
+    /// Google AI Studio native tools (`googleSearch`, `urlContext`, `codeExecution`).
+    Google,
+    /// Anthropic Messages server tools (`web_search_20250305`, `tool_search_tool_*`).
+    Anthropic,
+    /// OpenRouter server tools (`openrouter:web_search`, `openrouter:tool_search`).
+    OpenRouter,
+}
+
+/// How a provider routes or tags requests for prompt-cache affinity.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PromptCacheKeyMode {
+    /// Do not inject `prompt_cache_key` or `session_id` into request bodies.
+    #[default]
+    None,
+    /// Emit `prompt_cache_key` on Responses requests only.
+    ResponsesOnly,
+    /// Emit `prompt_cache_key` on both Responses and Chat Completions requests.
+    ResponsesAndChat,
+    /// Emit OpenRouter `session_id` on Chat Completions (and `prompt_cache_key` on Responses).
+    ChatSessionIdAndResponses,
+}
+
+/// Standardized prompt-caching policy for a provider profile.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct PromptCachePolicy {
+    /// Automatic/implicit server-side prefix caching is active.
+    pub implicit_prefix_cache: bool,
+    /// Whether Anthropic-style `cache_control` breakpoints should be injected on Messages.
+    pub explicit_messages_cache_control: bool,
+    /// Whether top-level `cache_control` is supported on Chat Completions (OpenRouter).
+    pub explicit_chat_cache_control: bool,
+    /// Where body-level cache keys (`prompt_cache_key` / `session_id`) are emitted.
+    pub cache_key_mode: PromptCacheKeyMode,
+    /// Whether the provider reads HTTP session-affinity headers (`session-id`, `x-session-affinity`,
+    /// `x-opencode-session`, `x-session-id`, `x-grok-conv-id`).
+    pub uses_session_affinity_headers: bool,
+    /// Whether the provider accepts `prompt_cache_retention: "24h"` on Responses.
+    pub supports_cache_retention_24h: bool,
+}
+
+/// Whether the provider natively supports deferred tool discovery (`tool_search` + `defer_loading`)
+/// or relies on Open Grok's client-side `search_tool`/`use_tool`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolSearchCapability {
+    #[default]
+    ClientSideOnly,
+    /// OpenAI / Codex / Meta / DeepSeek Flash Responses native `tool_search` + `defer_loading`.
+    OpenAiResponsesToolSearch,
+    /// Anthropic Messages `tool_search_tool_bm25_20251119` / `regex` + `defer_loading`.
+    AnthropicMessagesToolSearch,
+    /// OpenRouter `openrouter:tool_search` + `defer_loading`.
+    OpenRouterToolSearch,
+}
+
+/// Native server-side compaction endpoint / mechanism supported by a provider.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RemoteCompactionKind {
+    #[default]
+    None,
+    /// ChatGPT Codex streaming V2 + `/responses/compact` with local fallback.
+    CodexResponses,
+    /// xAI `POST /v1/responses/compact` (`type: "compaction"` items).
+    XaiResponsesCompact,
+    /// Vanilla OpenAI `POST /v1/responses/compact` / `context_management` (opt-in on Custom).
+    OpenAiResponsesCompact,
+    /// Anthropic Messages `context_management` (`compact_20260112`, opt-in on Custom).
+    AnthropicCompact,
+}
+
+/// Per-model fail-closed wire capability overrides (especially for `Custom` / BYOK
+/// endpoints and discovered provider metadata). All fields default to `None`/empty
+/// so unknown servers never receive undocumented vendor parameters.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ModelWireCapabilities {
+    /// Emit `max_completion_tokens` instead of legacy `max_tokens` on Chat Completions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub use_max_completion_tokens: Option<bool>,
+    /// Whether streaming Chat Completions accepts `stream_options: { include_usage: true }`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supports_stream_options: Option<bool>,
+    /// Whether Responses accepts `include: ["reasoning.encrypted_content"]`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supports_encrypted_reasoning: Option<bool>,
+    /// Whether the model accepts `temperature` / `top_p` parameters (`Some(false)` strips them).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supports_temperature: Option<bool>,
+    /// Whether the model supports native `response_format: { type: "json_schema" }`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supports_structured_outputs: Option<bool>,
+    /// Opt-in prompt-cache key forwarding on Custom endpoints.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supports_prompt_cache_key: Option<bool>,
+    /// Opt-in cache TTL (`"5m"`, `"1h"`, `"24h"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_cache_ttl: Option<String>,
+    /// Opt-in native tool search capability override.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_search: Option<ToolSearchCapability>,
+    /// Opt-in remote compaction kind override.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_compaction: Option<RemoteCompactionKind>,
+    /// Canonical upstream model ID (e.g. `"anthropic/claude-haiku-5-5"` on OpenCode Go).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub canonical_model_id: Option<String>,
+    /// Discovered input modalities (e.g. `["text", "image", "pdf"]`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub input_modalities: Vec<String>,
 }
 
 /// Policy for provider-private request metadata and identity headers.
@@ -1595,13 +1883,34 @@ pub struct ProviderProfile {
     /// value and [`ModelProvider::name`] for its display name.
     pub provider: ModelProvider,
     pub backends: ProviderBackends,
+    /// Preferred default wire backend for newly discovered catalog entries.
+    #[serde(default)]
+    pub preferred_backend: ApiBackend,
     /// Provider-native wire representation for Code Mode's `exec` transport.
     pub code_mode_transport: CodeModeTransport,
+    /// Whether this provider's Responses wire permits a single native freeform
+    /// `type: "custom", name: "apply_patch"` tool even when Code Mode `exec`
+    /// uses `FunctionEnvelope` (e.g. DeepSeek, Kimi, Meta, Codex).
+    #[serde(default)]
+    pub allows_custom_apply_patch: bool,
     /// `None` means the provider accepts no hosted tools.
     pub hosted_tool_dialect: Option<HostedToolDialect>,
     /// Whether this provider supplies its own model-facing web search.
     /// Client-side fallback search must only be declared when this is false.
     pub native_web_search: bool,
+    /// Standardized prompt-caching policy for this provider.
+    #[serde(default)]
+    pub prompt_cache: PromptCachePolicy,
+    /// Native deferred tool search capability for this provider.
+    #[serde(default)]
+    pub tool_search: ToolSearchCapability,
+    /// Native server-side compaction capability for this provider.
+    #[serde(default)]
+    pub remote_compaction: RemoteCompactionKind,
+    /// Whether remote HTTP image URLs / SVGs must be materialized into inline
+    /// raster data URLs before sending to this provider (Codex, Kimi).
+    #[serde(default)]
+    pub requires_inline_data_url_images: bool,
     pub request_metadata: RequestMetadataPolicy,
     pub session_auth: BuiltInSessionAuthKind,
     pub xai_services: XaiServicePolicy,
@@ -1616,9 +1925,22 @@ impl ProviderProfile {
             messages: true,
             google_ai_studio: false,
         },
+        preferred_backend: ApiBackend::Responses,
         code_mode_transport: CodeModeTransport::FunctionEnvelope,
+        allows_custom_apply_patch: false,
         hosted_tool_dialect: Some(HostedToolDialect::Xai),
         native_web_search: true,
+        prompt_cache: PromptCachePolicy {
+            implicit_prefix_cache: true,
+            explicit_messages_cache_control: false,
+            explicit_chat_cache_control: false,
+            cache_key_mode: PromptCacheKeyMode::ResponsesAndChat,
+            uses_session_affinity_headers: true,
+            supports_cache_retention_24h: false,
+        },
+        tool_search: ToolSearchCapability::ClientSideOnly,
+        remote_compaction: RemoteCompactionKind::XaiResponsesCompact,
+        requires_inline_data_url_images: false,
         request_metadata: RequestMetadataPolicy::XGrokHeaders,
         session_auth: BuiltInSessionAuthKind::XaiSession,
         xai_services: XaiServicePolicy::Allowed,
@@ -1632,113 +1954,192 @@ impl ProviderProfile {
             messages: false,
             google_ai_studio: false,
         },
+        preferred_backend: ApiBackend::Responses,
         code_mode_transport: CodeModeTransport::NativeCustomGrammar,
+        allows_custom_apply_patch: true,
         hosted_tool_dialect: Some(HostedToolDialect::OpenAi),
         native_web_search: true,
+        prompt_cache: PromptCachePolicy {
+            implicit_prefix_cache: true,
+            explicit_messages_cache_control: false,
+            explicit_chat_cache_control: false,
+            cache_key_mode: PromptCacheKeyMode::ResponsesOnly,
+            uses_session_affinity_headers: true,
+            supports_cache_retention_24h: false,
+        },
+        tool_search: ToolSearchCapability::OpenAiResponsesToolSearch,
+        remote_compaction: RemoteCompactionKind::CodexResponses,
+        requires_inline_data_url_images: true,
         request_metadata: RequestMetadataPolicy::StandardHeadersOnly,
         session_auth: BuiltInSessionAuthKind::CodexOAuth,
         xai_services: XaiServicePolicy::Denied,
     };
 
-    /// Moonshot AI's OpenAI-compatible API. Kimi uses ordinary client-side
-    /// function tools over Chat Completions; it does not claim xAI or OpenAI
-    /// hosted-tool schemas that the platform does not provide.
+    /// Moonshot AI / Kimi (Platform & Kimi Code). Supports Chat Completions,
+    /// stateless Responses (with native `web_search` and freeform `apply_patch`),
+    /// and Anthropic-compatible Messages, with `prompt_cache_key` routing and
+    /// implicit TTL caching.
     pub const KIMI: Self = Self {
         provider: ModelProvider::Kimi,
         backends: ProviderBackends {
             chat_completions: true,
-            responses: None,
-            messages: false,
+            responses: Some(ResponsesDialect::Kimi),
+            messages: true,
             google_ai_studio: false,
         },
-        code_mode_transport: CodeModeTransport::Unsupported,
-        hosted_tool_dialect: None,
+        preferred_backend: ApiBackend::ChatCompletions,
+        code_mode_transport: CodeModeTransport::FunctionEnvelope,
+        allows_custom_apply_patch: true,
+        hosted_tool_dialect: Some(HostedToolDialect::OpenAi),
         native_web_search: false,
+        prompt_cache: PromptCachePolicy {
+            implicit_prefix_cache: true,
+            explicit_messages_cache_control: true,
+            explicit_chat_cache_control: false,
+            cache_key_mode: PromptCacheKeyMode::ResponsesAndChat,
+            uses_session_affinity_headers: false,
+            supports_cache_retention_24h: false,
+        },
+        tool_search: ToolSearchCapability::ClientSideOnly,
+        remote_compaction: RemoteCompactionKind::None,
+        requires_inline_data_url_images: true,
         request_metadata: RequestMetadataPolicy::StandardHeadersOnly,
         session_auth: BuiltInSessionAuthKind::ApiKeyOnly,
         xai_services: XaiServicePolicy::Denied,
     };
 
-    /// Fireworks AI's OpenAI-compatible inference API. Like Kimi, Fireworks
-    /// uses ordinary client-side function tools over Chat Completions and has
-    /// no application-managed login; models authenticate with a provider API
-    /// key only.
+    /// Fireworks AI inference API. Chat Completions with replica-local prompt
+    /// caching via `x-session-affinity` and `prompt_cache_key`.
     pub const FIREWORKS: Self = Self {
         provider: ModelProvider::Fireworks,
-        backends: ProviderBackends {
-            chat_completions: true,
-            responses: None,
-            messages: false,
-            google_ai_studio: false,
-        },
-        code_mode_transport: CodeModeTransport::Unsupported,
-        hosted_tool_dialect: None,
-        native_web_search: false,
-        request_metadata: RequestMetadataPolicy::StandardHeadersOnly,
-        session_auth: BuiltInSessionAuthKind::ApiKeyOnly,
-        xai_services: XaiServicePolicy::Denied,
-    };
-
-    /// DeepSeek's direct OpenAI-compatible inference API. V4 Flash supports
-    /// both Chat Completions and the stateless Responses API, including
-    /// OpenAI-shaped hosted web search. Authentication remains isolated to a
-    /// provider-owned API key.
-    pub const DEEPSEEK: Self = Self {
-        provider: ModelProvider::DeepSeek,
-        backends: ProviderBackends {
-            chat_completions: true,
-            responses: Some(ResponsesDialect::DeepSeek),
-            messages: false,
-            google_ai_studio: false,
-        },
-        code_mode_transport: CodeModeTransport::FunctionEnvelope,
-        hosted_tool_dialect: Some(HostedToolDialect::OpenAi),
-        native_web_search: true,
-        request_metadata: RequestMetadataPolicy::StandardHeadersOnly,
-        session_auth: BuiltInSessionAuthKind::ApiKeyOnly,
-        xai_services: XaiServicePolicy::Denied,
-    };
-
-    /// Meta's OpenAI-compatible Responses API. Muse Spark models use standard
-    /// function calls and OpenAI-shaped hosted web search with provider-local
-    /// API-key authentication.
-    pub const META: Self = Self {
-        provider: ModelProvider::Meta,
-        backends: ProviderBackends {
-            chat_completions: false,
-            responses: Some(ResponsesDialect::Meta),
-            messages: false,
-            google_ai_studio: false,
-        },
-        code_mode_transport: CodeModeTransport::FunctionEnvelope,
-        hosted_tool_dialect: Some(HostedToolDialect::OpenAi),
-        native_web_search: true,
-        request_metadata: RequestMetadataPolicy::StandardHeadersOnly,
-        session_auth: BuiltInSessionAuthKind::ApiKeyOnly,
-        xai_services: XaiServicePolicy::Denied,
-    };
-
-    /// OpenCode Go routes individual models over either OpenAI-compatible Chat
-    /// Completions or Anthropic Messages while sharing one provider API key.
-    pub const OPEN_CODE_GO: Self = Self {
-        provider: ModelProvider::OpenCodeGo,
         backends: ProviderBackends {
             chat_completions: true,
             responses: None,
             messages: true,
             google_ai_studio: false,
         },
+        preferred_backend: ApiBackend::ChatCompletions,
         code_mode_transport: CodeModeTransport::Unsupported,
+        allows_custom_apply_patch: false,
         hosted_tool_dialect: None,
         native_web_search: false,
+        prompt_cache: PromptCachePolicy {
+            implicit_prefix_cache: true,
+            explicit_messages_cache_control: false,
+            explicit_chat_cache_control: false,
+            cache_key_mode: PromptCacheKeyMode::ResponsesAndChat,
+            uses_session_affinity_headers: true,
+            supports_cache_retention_24h: false,
+        },
+        tool_search: ToolSearchCapability::ClientSideOnly,
+        remote_compaction: RemoteCompactionKind::None,
+        requires_inline_data_url_images: false,
         request_metadata: RequestMetadataPolicy::StandardHeadersOnly,
         session_auth: BuiltInSessionAuthKind::ApiKeyOnly,
         xai_services: XaiServicePolicy::Denied,
     };
 
-    /// Wafer AI's OpenAI-compatible Chat Completions API. Wafer supports
-    /// ordinary client-side function tools but does not provide hosted tools,
-    /// web search, Responses, or provider-managed OAuth authentication.
+    /// DeepSeek's direct inference API. Both `deepseek-flash` and
+    /// `deepseek-v4-pro` support stateless Responses (with freeform
+    /// `apply_patch`), disk KV prefix caching, and OpenAI-shaped hosted
+    /// `web_search` on `deepseek-v4-pro`.
+    pub const DEEPSEEK: Self = Self {
+        provider: ModelProvider::DeepSeek,
+        backends: ProviderBackends {
+            chat_completions: true,
+            responses: Some(ResponsesDialect::DeepSeek),
+            messages: true,
+            google_ai_studio: false,
+        },
+        preferred_backend: ApiBackend::Responses,
+        code_mode_transport: CodeModeTransport::FunctionEnvelope,
+        allows_custom_apply_patch: true,
+        hosted_tool_dialect: Some(HostedToolDialect::OpenAi),
+        native_web_search: true,
+        prompt_cache: PromptCachePolicy {
+            implicit_prefix_cache: true,
+            explicit_messages_cache_control: false,
+            explicit_chat_cache_control: false,
+            cache_key_mode: PromptCacheKeyMode::None,
+            uses_session_affinity_headers: false,
+            supports_cache_retention_24h: false,
+        },
+        tool_search: ToolSearchCapability::OpenAiResponsesToolSearch,
+        remote_compaction: RemoteCompactionKind::None,
+        requires_inline_data_url_images: false,
+        request_metadata: RequestMetadataPolicy::StandardHeadersOnly,
+        session_auth: BuiltInSessionAuthKind::ApiKeyOnly,
+        xai_services: XaiServicePolicy::Denied,
+    };
+
+    /// Meta Model API (Muse Wonder / Muse Spark / Muse Ember). Stateless
+    /// Responses (recommended) plus Chat Completions & Messages, with encrypted
+    /// reasoning replay, `prompt_cache_key`, `24h` retention, native
+    /// `web_search`, and native `tool_search`.
+    pub const META: Self = Self {
+        provider: ModelProvider::Meta,
+        backends: ProviderBackends {
+            chat_completions: true,
+            responses: Some(ResponsesDialect::Meta),
+            messages: true,
+            google_ai_studio: false,
+        },
+        preferred_backend: ApiBackend::Responses,
+        code_mode_transport: CodeModeTransport::FunctionEnvelope,
+        allows_custom_apply_patch: true,
+        hosted_tool_dialect: Some(HostedToolDialect::OpenAi),
+        native_web_search: true,
+        prompt_cache: PromptCachePolicy {
+            implicit_prefix_cache: true,
+            explicit_messages_cache_control: true,
+            explicit_chat_cache_control: false,
+            cache_key_mode: PromptCacheKeyMode::ResponsesAndChat,
+            uses_session_affinity_headers: false,
+            supports_cache_retention_24h: true,
+        },
+        tool_search: ToolSearchCapability::OpenAiResponsesToolSearch,
+        remote_compaction: RemoteCompactionKind::None,
+        requires_inline_data_url_images: false,
+        request_metadata: RequestMetadataPolicy::StandardHeadersOnly,
+        session_auth: BuiltInSessionAuthKind::ApiKeyOnly,
+        xai_services: XaiServicePolicy::Denied,
+    };
+
+    /// OpenCode Go routes individual models over protocol-partitioned
+    /// Chat Completions, OpenAI Responses, Anthropic Messages, or Google AI
+    /// Studio endpoints while sharing one provider API key and requiring
+    /// `x-opencode-session`.
+    pub const OPEN_CODE_GO: Self = Self {
+        provider: ModelProvider::OpenCodeGo,
+        backends: ProviderBackends {
+            chat_completions: true,
+            responses: Some(ResponsesDialect::OpenCodeGo),
+            messages: true,
+            google_ai_studio: true,
+        },
+        preferred_backend: ApiBackend::ChatCompletions,
+        code_mode_transport: CodeModeTransport::FunctionEnvelope,
+        allows_custom_apply_patch: false,
+        hosted_tool_dialect: None,
+        native_web_search: false,
+        prompt_cache: PromptCachePolicy {
+            implicit_prefix_cache: true,
+            explicit_messages_cache_control: true,
+            explicit_chat_cache_control: false,
+            cache_key_mode: PromptCacheKeyMode::ResponsesOnly,
+            uses_session_affinity_headers: true,
+            supports_cache_retention_24h: false,
+        },
+        tool_search: ToolSearchCapability::AnthropicMessagesToolSearch,
+        remote_compaction: RemoteCompactionKind::None,
+        requires_inline_data_url_images: false,
+        request_metadata: RequestMetadataPolicy::StandardHeadersOnly,
+        session_auth: BuiltInSessionAuthKind::ApiKeyOnly,
+        xai_services: XaiServicePolicy::Denied,
+    };
+
+    /// Wafer AI's OpenAI-compatible Chat Completions API with automatic GPU
+    /// prefix caching and zero data retention by default.
     pub const WAFER: Self = Self {
         provider: ModelProvider::Wafer,
         backends: ProviderBackends {
@@ -1747,18 +2148,30 @@ impl ProviderProfile {
             messages: false,
             google_ai_studio: false,
         },
+        preferred_backend: ApiBackend::ChatCompletions,
         code_mode_transport: CodeModeTransport::Unsupported,
+        allows_custom_apply_patch: false,
         hosted_tool_dialect: None,
         native_web_search: false,
+        prompt_cache: PromptCachePolicy {
+            implicit_prefix_cache: true,
+            explicit_messages_cache_control: false,
+            explicit_chat_cache_control: false,
+            cache_key_mode: PromptCacheKeyMode::None,
+            uses_session_affinity_headers: false,
+            supports_cache_retention_24h: false,
+        },
+        tool_search: ToolSearchCapability::ClientSideOnly,
+        remote_compaction: RemoteCompactionKind::None,
+        requires_inline_data_url_images: false,
         request_metadata: RequestMetadataPolicy::StandardHeadersOnly,
         session_auth: BuiltInSessionAuthKind::ApiKeyOnly,
         xai_services: XaiServicePolicy::Denied,
     };
 
     /// Z AI's OpenAI-compatible Chat Completions API (GLM Coding Plan
-    /// endpoint by default). Z AI supports ordinary client-side function
-    /// tools and per-model reasoning ("thinking mode"), but does not provide
-    /// hosted tools, web search, Responses, or provider-managed OAuth.
+    /// endpoint by default) with automatic prefix caching, preserved thinking
+    /// (`clear_thinking: false`), and `tool_stream: true`.
     pub const ZAI: Self = Self {
         provider: ModelProvider::Zai,
         backends: ProviderBackends {
@@ -1767,39 +2180,63 @@ impl ProviderProfile {
             messages: false,
             google_ai_studio: false,
         },
+        preferred_backend: ApiBackend::ChatCompletions,
         code_mode_transport: CodeModeTransport::Unsupported,
+        allows_custom_apply_patch: false,
         hosted_tool_dialect: None,
         native_web_search: false,
+        prompt_cache: PromptCachePolicy {
+            implicit_prefix_cache: true,
+            explicit_messages_cache_control: false,
+            explicit_chat_cache_control: false,
+            cache_key_mode: PromptCacheKeyMode::None,
+            uses_session_affinity_headers: false,
+            supports_cache_retention_24h: false,
+        },
+        tool_search: ToolSearchCapability::ClientSideOnly,
+        remote_compaction: RemoteCompactionKind::None,
+        requires_inline_data_url_images: false,
         request_metadata: RequestMetadataPolicy::StandardHeadersOnly,
         session_auth: BuiltInSessionAuthKind::ApiKeyOnly,
         xai_services: XaiServicePolicy::Denied,
     };
 
-    /// RunInfra's OpenAI-compatible Chat Completions API. Hosted models
-    /// reason by default and accept ordinary client-side function tools.
-    /// RunInfra's `/v1/responses` route is a chat-completions compatibility
-    /// adapter, not a first-class Responses dialect, so this profile stays
-    /// Chat-only. No hosted tools, native web search, or OAuth.
+    /// RunInfra / RightNow AI OpenAI-compatible Chat Completions (+ optional
+    /// Anthropic Messages) with GPU + host_ram prefix caching routed via
+    /// `x-session-id` / `x-parent-session-id` / `prompt_cache_key`.
     pub const RUNINFRA: Self = Self {
         provider: ModelProvider::Runinfra,
         backends: ProviderBackends {
             chat_completions: true,
             responses: None,
-            messages: false,
+            messages: true,
             google_ai_studio: false,
         },
+        preferred_backend: ApiBackend::ChatCompletions,
         code_mode_transport: CodeModeTransport::Unsupported,
+        allows_custom_apply_patch: false,
         hosted_tool_dialect: None,
         native_web_search: false,
+        prompt_cache: PromptCachePolicy {
+            implicit_prefix_cache: true,
+            explicit_messages_cache_control: false,
+            explicit_chat_cache_control: false,
+            cache_key_mode: PromptCacheKeyMode::ResponsesAndChat,
+            uses_session_affinity_headers: true,
+            supports_cache_retention_24h: false,
+        },
+        tool_search: ToolSearchCapability::ClientSideOnly,
+        remote_compaction: RemoteCompactionKind::None,
+        requires_inline_data_url_images: false,
         request_metadata: RequestMetadataPolicy::StandardHeadersOnly,
         session_auth: BuiltInSessionAuthKind::ApiKeyOnly,
         xai_services: XaiServicePolicy::Denied,
     };
 
-    /// Google Gemini API / AI Studio OpenAI-compatible Chat Completions and
-    /// native Google AI Studio API. Gemini 3 models reason by default and
-    /// accept ordinary client-side function tools. No hosted tools, native
-    /// web search, or OAuth.
+    /// Google Gemini API / AI Studio native REST (`GoogleAiStudio`, preferred)
+    /// and OpenAI-compatible Chat Completions. Supports implicit prefix caching,
+    /// `thoughtSignature` replay, `thinkingLevel`, and native `googleSearch` /
+    /// `urlContext` grounding on `GoogleAiStudio`.
     pub const GEMINI: Self = Self {
         provider: ModelProvider::Gemini,
         backends: ProviderBackends {
@@ -1808,29 +2245,55 @@ impl ProviderProfile {
             messages: false,
             google_ai_studio: true,
         },
+        preferred_backend: ApiBackend::GoogleAiStudio,
         code_mode_transport: CodeModeTransport::Unsupported,
-        hosted_tool_dialect: None,
-        native_web_search: false,
+        allows_custom_apply_patch: false,
+        hosted_tool_dialect: Some(HostedToolDialect::Google),
+        native_web_search: true,
+        prompt_cache: PromptCachePolicy {
+            implicit_prefix_cache: true,
+            explicit_messages_cache_control: false,
+            explicit_chat_cache_control: false,
+            cache_key_mode: PromptCacheKeyMode::None,
+            uses_session_affinity_headers: false,
+            supports_cache_retention_24h: false,
+        },
+        tool_search: ToolSearchCapability::ClientSideOnly,
+        remote_compaction: RemoteCompactionKind::None,
+        requires_inline_data_url_images: false,
         request_metadata: RequestMetadataPolicy::StandardHeadersOnly,
         session_auth: BuiltInSessionAuthKind::ApiKeyOnly,
         xai_services: XaiServicePolicy::Denied,
     };
 
-    /// OpenRouter's OpenAI-compatible Chat Completions gateway. Models are
-    /// discovered live from `GET /models`, including per-model reasoning
-    /// efforts. The transport is Chat-only with client function tools. No
-    /// hosted tools, native web search, or OAuth.
+    /// OpenRouter gateway: Chat Completions, stateless Responses (`/api/v1/responses`),
+    /// and Anthropic Messages, with sticky session routing (`session_id` +
+    /// `x-session-id`), top-level automatic `cache_control`, `reasoning_details`
+    /// round-tripping, and native `openrouter:web_search` / `openrouter:tool_search`.
     pub const OPENROUTER: Self = Self {
         provider: ModelProvider::OpenRouter,
         backends: ProviderBackends {
             chat_completions: true,
-            responses: None,
-            messages: false,
+            responses: Some(ResponsesDialect::OpenRouter),
+            messages: true,
             google_ai_studio: false,
         },
-        code_mode_transport: CodeModeTransport::Unsupported,
-        hosted_tool_dialect: None,
+        preferred_backend: ApiBackend::ChatCompletions,
+        code_mode_transport: CodeModeTransport::FunctionEnvelope,
+        allows_custom_apply_patch: false,
+        hosted_tool_dialect: Some(HostedToolDialect::OpenRouter),
         native_web_search: false,
+        prompt_cache: PromptCachePolicy {
+            implicit_prefix_cache: true,
+            explicit_messages_cache_control: true,
+            explicit_chat_cache_control: true,
+            cache_key_mode: PromptCacheKeyMode::ChatSessionIdAndResponses,
+            uses_session_affinity_headers: true,
+            supports_cache_retention_24h: false,
+        },
+        tool_search: ToolSearchCapability::OpenRouterToolSearch,
+        remote_compaction: RemoteCompactionKind::None,
+        requires_inline_data_url_images: false,
         request_metadata: RequestMetadataPolicy::StandardHeadersOnly,
         session_auth: BuiltInSessionAuthKind::ApiKeyOnly,
         xai_services: XaiServicePolicy::Denied,
@@ -1838,11 +2301,9 @@ impl ProviderProfile {
 
     /// A user-supplied server address reached with the model's own API key.
     ///
-    /// This is the only profile whose endpoint comes from the user rather than
-    /// from a first-party catalog, so it is deliberately fail-closed: every
-    /// hosted-tool dialect, native web search, Code Mode transport, built-in
-    /// session credential, and xAI service path is off. A BYO endpoint gets
-    /// the plain wire protocol it asked for and nothing else.
+    /// Fail-closed by default: no first-party credentials, no `x-grok-*`
+    /// metadata, no redirects, and vendor extensions are strictly opt-in via
+    /// per-model [`ModelWireCapabilities`].
     pub const CUSTOM: Self = Self {
         provider: ModelProvider::Custom,
         backends: ProviderBackends {
@@ -1851,9 +2312,22 @@ impl ProviderProfile {
             messages: true,
             google_ai_studio: true,
         },
+        preferred_backend: ApiBackend::ChatCompletions,
         code_mode_transport: CodeModeTransport::Unsupported,
+        allows_custom_apply_patch: false,
         hosted_tool_dialect: None,
         native_web_search: false,
+        prompt_cache: PromptCachePolicy {
+            implicit_prefix_cache: false,
+            explicit_messages_cache_control: true,
+            explicit_chat_cache_control: false,
+            cache_key_mode: PromptCacheKeyMode::None,
+            uses_session_affinity_headers: false,
+            supports_cache_retention_24h: false,
+        },
+        tool_search: ToolSearchCapability::ClientSideOnly,
+        remote_compaction: RemoteCompactionKind::None,
+        requires_inline_data_url_images: false,
         request_metadata: RequestMetadataPolicy::StandardHeadersOnly,
         session_auth: BuiltInSessionAuthKind::ApiKeyOnly,
         xai_services: XaiServicePolicy::Denied,
@@ -1934,6 +2408,55 @@ impl ProviderProfile {
     pub const fn responses_dialect(self) -> Option<ResponsesDialect> {
         self.backends.responses
     }
+
+    /// Whether this provider + backend supports native JSON Schema structured
+    /// output alongside tools without returning HTTP 400.
+    ///
+    /// DeepSeek Chat Completions and Z AI Chat Completions only support
+    /// `json_object`, not `json_schema`, so callers must fall back to the
+    /// `StructuredOutput` tool there (while DeepSeek Responses and Google AI
+    /// Studio support native JSON schemas).
+    pub const fn supports_native_json_schema(self, backend: &ApiBackend) -> bool {
+        match backend {
+            ApiBackend::Messages => false,
+            ApiBackend::Responses | ApiBackend::GoogleAiStudio => true,
+            ApiBackend::ChatCompletions => {
+                !matches!(self.provider, ModelProvider::DeepSeek | ModelProvider::Zai)
+            }
+        }
+    }
+
+    /// Whether `ConversationRequest::prompt_cache_key` reaches the wire on
+    /// this `(provider, backend)` route.
+    pub const fn forwards_prompt_cache_key(self, backend: &ApiBackend) -> bool {
+        match (self.prompt_cache.cache_key_mode, backend) {
+            (PromptCacheKeyMode::ResponsesOnly, ApiBackend::Responses) => true,
+            (
+                PromptCacheKeyMode::ResponsesAndChat
+                | PromptCacheKeyMode::ChatSessionIdAndResponses,
+                ApiBackend::Responses | ApiBackend::ChatCompletions,
+            ) => true,
+            _ => false,
+        }
+    }
+
+    /// Provider-aware request-body byte cap when a model sets no explicit
+    /// `max_request_bytes`.
+    pub const fn default_max_request_bytes(self, backend: &ApiBackend) -> NonZeroU64 {
+        match (self.provider, backend) {
+            (_, ApiBackend::GoogleAiStudio) => NonZeroU64::new(20 * 1024 * 1024).unwrap(),
+            (_, ApiBackend::Messages) => NonZeroU64::new(30_000_000).unwrap(),
+            (ModelProvider::DeepSeek, _) => NonZeroU64::new(48 * 1024 * 1024).unwrap(),
+            (ModelProvider::Runinfra, _) => NonZeroU64::new(33_488_896).unwrap(),
+            _ => backend.default_max_request_bytes(),
+        }
+    }
+
+    /// Whether this provider's Responses stream parser should ignore unknown
+    /// future top-level `response.*` SSE events rather than aborting the turn.
+    pub const fn tolerates_unknown_response_events(self) -> bool {
+        self.backends.responses.is_some()
+    }
 }
 
 impl ModelProvider {
@@ -1982,7 +2505,7 @@ impl ModelProvider {
     /// Whether this provider's Responses dialect accepts the xAI-only
     /// `stream_tool_calls: true` request field.
     ///
-    /// Codex, DeepSeek, and Meta already stream
+    /// Codex, DeepSeek, Meta, Kimi, OpenCode Go, and OpenRouter already stream
     /// `function_call_arguments.delta` without a flag. Chat Completions and
     /// Messages stream argument fragments as part of their native protocols.
     /// Injecting the xAI field on those hosts can 400.
@@ -2078,31 +2601,34 @@ pub enum ToolMode {
 
 impl ApiBackend {
     /// Whether the backend enforces a response JSON schema natively alongside
-    /// tool calls. The Messages API does not (a schema there blocks tool use),
-    /// so structured output there goes through the StructuredOutput tool.
+    /// tool calls. Prefer [`ProviderProfile::supports_native_json_schema`] when
+    /// the active provider is known (DeepSeek and Z AI Chat Completions do not
+    /// accept `json_schema`).
     pub fn supports_native_schema(&self) -> bool {
-        matches!(self, Self::ChatCompletions | Self::Responses)
+        matches!(
+            self,
+            Self::ChatCompletions | Self::Responses | Self::GoogleAiStudio
+        )
     }
 
     pub fn requires_reasoning_strip(&self) -> bool {
         matches!(self, Self::Messages)
     }
 
-    /// Whether [`ConversationRequest::prompt_cache_key`] reaches the wire. Only the Responses mapping sends it, so a key set elsewhere is inert.
-    ///
-    /// [`ConversationRequest::prompt_cache_key`]: crate::conversation::ConversationRequest::prompt_cache_key
+    /// Whether [`ConversationRequest::prompt_cache_key`] reaches the wire at
+    /// the protocol level (Chat Completions & Responses both carry the field,
+    /// gated by each provider's [`PromptCachePolicy`]).
     pub fn forwards_prompt_cache_key(&self) -> bool {
-        matches!(self, Self::Responses)
+        matches!(self, Self::Responses | Self::ChatCompletions)
     }
 
     /// Request-body cap the hosts speaking this protocol enforce; the budget when a model sets no `max_request_bytes`.
-    /// The xAI inference proxy rejects bodies over 50 MiB (nginx `proxy-body-size`); Messages API hosts reject bodies over 30 MB.
+    /// The xAI inference proxy rejects bodies over 50 MiB (nginx `proxy-body-size`); Messages API hosts reject bodies over 30 MB; Google AI Studio rejects inline payloads over 20 MB.
     pub const fn default_max_request_bytes(&self) -> NonZeroU64 {
         match self {
-            Self::ChatCompletions | Self::Responses | Self::GoogleAiStudio => {
-                NonZeroU64::new(50 * 1024 * 1024).unwrap()
-            }
+            Self::ChatCompletions | Self::Responses => NonZeroU64::new(50 * 1024 * 1024).unwrap(),
             Self::Messages => NonZeroU64::new(30_000_000).unwrap(),
+            Self::GoogleAiStudio => NonZeroU64::new(20 * 1024 * 1024).unwrap(),
         }
     }
 }
@@ -2190,15 +2716,18 @@ pub struct CreateResponseWrapper {
 
     /// Prompt-cache identity override (see
     /// `ConversationRequest::x_grok_cache_affinity_id`). Used for
-    /// `prompt_cache_key` and Codex session-affinity headers instead of
+    /// `prompt_cache_key` and session-affinity headers instead of
     /// `x_grok_session_id` when set.
     pub x_grok_cache_affinity_id: Option<String>,
+
+    /// Optional parent session ID for subagent/side-call cache affinity.
+    pub x_grok_parent_session_id: Option<String>,
 
     /// Optional tracing context (e.g., where to persist the finalized request payload).
     pub trace: Option<Box<dyn TraceContext>>,
 
-    /// xAI-specific tool definitions that can't be expressed via
-    /// `async_openai`'s `rs::Tool` enum (e.g., `x_search`). Injected
+    /// Provider-specific tool definitions that can't be expressed via
+    /// `async_openai`'s `rs::Tool` enum (e.g., `x_search`, `tool_search`). Injected
     /// as raw JSON into the serialized request body's `tools` array.
     pub extra_tool_entries: Vec<serde_json::Value>,
 
@@ -2212,10 +2741,10 @@ pub struct CreateResponseWrapper {
     /// content positions after typed request serialization.
     pub original_detail_custom_output_images: Vec<crate::OriginalDetailCustomOutputImageOccurrence>,
 
-    /// Provider-native Codex replacement-history items returned by
-    /// `/responses/compact`. The typed request carries placeholders at these
-    /// positions; the Codex transport restores the exact raw items after
-    /// serialization.
+    /// Provider-native replacement-history items (Codex/xAI compaction,
+    /// `x_search_call`, assistant `phase` patches). The typed request carries
+    /// placeholders at these positions; the transport restores the exact raw
+    /// items after serialization for the matching provider only.
     pub raw_input_replacements: Vec<crate::RawInputItemReplacement>,
 }
 
@@ -2234,6 +2763,7 @@ impl CreateResponseWrapper {
             x_grok_deployment_id: None,
             x_grok_user_id: None,
             x_grok_cache_affinity_id: None,
+            x_grok_parent_session_id: None,
             trace: None,
             extra_tool_entries: vec![],
             named_custom_tool_outputs: vec![],
@@ -2252,7 +2782,8 @@ impl From<crate::rs::CreateResponse> for CreateResponseWrapper {
 // ============ Messages API wrapper ============
 
 /// Wrapper around `MessagesRequest` that adds custom header fields for xAI
-/// request tracking, analogous to `CreateResponseWrapper`.
+/// request tracking and provider session-affinity routing, analogous to
+/// `CreateResponseWrapper`.
 #[derive(Debug, Clone, Default)]
 pub struct MessagesRequestWrapper {
     /// The inner Messages API request.
@@ -2270,6 +2801,10 @@ pub struct MessagesRequestWrapper {
     pub x_grok_agent_id: Option<String>,
     pub x_grok_deployment_id: Option<String>,
     pub x_grok_user_id: Option<String>,
+    /// Prompt-cache session affinity override (e.g. `x-opencode-session`, `x-session-affinity`).
+    pub x_grok_cache_affinity_id: Option<String>,
+    /// Optional parent session ID for subagent/side-call cache affinity.
+    pub x_grok_parent_session_id: Option<String>,
 
     /// Optional tracing context (e.g., where to persist the finalized request payload).
     pub trace: Option<Box<dyn TraceContext>>,
@@ -2288,6 +2823,8 @@ impl MessagesRequestWrapper {
             x_grok_agent_id: None,
             x_grok_deployment_id: None,
             x_grok_user_id: None,
+            x_grok_cache_affinity_id: None,
+            x_grok_parent_session_id: None,
             trace: None,
         }
     }
@@ -2360,12 +2897,12 @@ mod tests {
                 name: "Kimi",
                 backends: ProviderBackends {
                     chat_completions: true,
-                    responses: None,
-                    messages: false,
+                    responses: Some(ResponsesDialect::Kimi),
+                    messages: true,
                     google_ai_studio: false,
                 },
-                code_mode_transport: CodeModeTransport::Unsupported,
-                hosted_tools: None,
+                code_mode_transport: CodeModeTransport::FunctionEnvelope,
+                hosted_tools: Some(HostedToolDialect::OpenAi),
                 native_web_search: false,
                 request_metadata: RequestMetadataPolicy::StandardHeadersOnly,
                 session_auth: BuiltInSessionAuthKind::ApiKeyOnly,
@@ -2378,7 +2915,7 @@ mod tests {
                 backends: ProviderBackends {
                     chat_completions: true,
                     responses: None,
-                    messages: false,
+                    messages: true,
                     google_ai_studio: false,
                 },
                 code_mode_transport: CodeModeTransport::Unsupported,
@@ -2395,7 +2932,7 @@ mod tests {
                 backends: ProviderBackends {
                     chat_completions: true,
                     responses: Some(ResponsesDialect::DeepSeek),
-                    messages: false,
+                    messages: true,
                     google_ai_studio: false,
                 },
                 code_mode_transport: CodeModeTransport::FunctionEnvelope,
@@ -2410,9 +2947,9 @@ mod tests {
                 id: "meta",
                 name: "Meta API",
                 backends: ProviderBackends {
-                    chat_completions: false,
+                    chat_completions: true,
                     responses: Some(ResponsesDialect::Meta),
-                    messages: false,
+                    messages: true,
                     google_ai_studio: false,
                 },
                 code_mode_transport: CodeModeTransport::FunctionEnvelope,
@@ -2428,11 +2965,11 @@ mod tests {
                 name: "OpenCode Go",
                 backends: ProviderBackends {
                     chat_completions: true,
-                    responses: None,
+                    responses: Some(ResponsesDialect::OpenCodeGo),
                     messages: true,
-                    google_ai_studio: false,
+                    google_ai_studio: true,
                 },
-                code_mode_transport: CodeModeTransport::Unsupported,
+                code_mode_transport: CodeModeTransport::FunctionEnvelope,
                 hosted_tools: None,
                 native_web_search: false,
                 request_metadata: RequestMetadataPolicy::StandardHeadersOnly,
@@ -2480,7 +3017,7 @@ mod tests {
                 backends: ProviderBackends {
                     chat_completions: true,
                     responses: None,
-                    messages: false,
+                    messages: true,
                     google_ai_studio: false,
                 },
                 code_mode_transport: CodeModeTransport::Unsupported,
@@ -2501,8 +3038,8 @@ mod tests {
                     google_ai_studio: true,
                 },
                 code_mode_transport: CodeModeTransport::Unsupported,
-                hosted_tools: None,
-                native_web_search: false,
+                hosted_tools: Some(HostedToolDialect::Google),
+                native_web_search: true,
                 request_metadata: RequestMetadataPolicy::StandardHeadersOnly,
                 session_auth: BuiltInSessionAuthKind::ApiKeyOnly,
                 xai_services: XaiServicePolicy::Denied,
@@ -2513,12 +3050,12 @@ mod tests {
                 name: "OpenRouter",
                 backends: ProviderBackends {
                     chat_completions: true,
-                    responses: None,
-                    messages: false,
+                    responses: Some(ResponsesDialect::OpenRouter),
+                    messages: true,
                     google_ai_studio: false,
                 },
-                code_mode_transport: CodeModeTransport::Unsupported,
-                hosted_tools: None,
+                code_mode_transport: CodeModeTransport::FunctionEnvelope,
+                hosted_tools: Some(HostedToolDialect::OpenRouter),
                 native_web_search: false,
                 request_metadata: RequestMetadataPolicy::StandardHeadersOnly,
                 session_auth: BuiltInSessionAuthKind::ApiKeyOnly,
@@ -2564,6 +3101,7 @@ mod tests {
             assert_eq!(profile.is_kimi(), case.provider.is_kimi());
             assert_eq!(profile.is_fireworks(), case.provider.is_fireworks());
             assert_eq!(profile.is_deepseek(), case.provider.is_deepseek());
+            assert_eq!(profile.is_meta(), case.provider.is_meta());
             assert_eq!(profile.is_open_code_go(), case.provider.is_open_code_go());
             assert_eq!(profile.is_wafer(), case.provider.is_wafer());
             assert_eq!(profile.is_zai(), case.provider.is_zai());
@@ -2572,6 +3110,7 @@ mod tests {
             assert_eq!(profile.is_open_router(), case.provider.is_open_router());
             assert_eq!(profile.is_custom(), case.provider.is_custom());
             assert_eq!(profile.allows_xai_services(), case.xai_services.allows());
+            assert!(profile.supports_backend(&profile.preferred_backend));
             for backend in [
                 ApiBackend::ChatCompletions,
                 ApiBackend::Responses,
@@ -2589,6 +3128,125 @@ mod tests {
             let round_trip: ProviderProfile = serde_json::from_value(serialized).unwrap();
             assert_eq!(round_trip, profile);
         }
+    }
+
+    #[test]
+    fn provider_profile_native_schema_cache_key_and_request_caps() {
+        assert!(
+            !ModelProvider::DeepSeek
+                .profile()
+                .supports_native_json_schema(&ApiBackend::ChatCompletions)
+        );
+        assert!(
+            ModelProvider::DeepSeek
+                .profile()
+                .supports_native_json_schema(&ApiBackend::Responses)
+        );
+        assert!(
+            !ModelProvider::Zai
+                .profile()
+                .supports_native_json_schema(&ApiBackend::ChatCompletions)
+        );
+        assert!(
+            ModelProvider::Gemini
+                .profile()
+                .supports_native_json_schema(&ApiBackend::GoogleAiStudio)
+        );
+
+        assert!(
+            ModelProvider::Xai
+                .profile()
+                .forwards_prompt_cache_key(&ApiBackend::Responses)
+        );
+        assert!(
+            ModelProvider::Kimi
+                .profile()
+                .forwards_prompt_cache_key(&ApiBackend::ChatCompletions)
+        );
+        assert!(
+            ModelProvider::Fireworks
+                .profile()
+                .forwards_prompt_cache_key(&ApiBackend::ChatCompletions)
+        );
+        assert!(
+            ModelProvider::Runinfra
+                .profile()
+                .forwards_prompt_cache_key(&ApiBackend::ChatCompletions)
+        );
+        assert!(
+            ModelProvider::OpenRouter
+                .profile()
+                .forwards_prompt_cache_key(&ApiBackend::ChatCompletions)
+        );
+        assert!(
+            !ModelProvider::Zai
+                .profile()
+                .forwards_prompt_cache_key(&ApiBackend::ChatCompletions)
+        );
+        assert!(
+            !ModelProvider::Custom
+                .profile()
+                .forwards_prompt_cache_key(&ApiBackend::ChatCompletions)
+        );
+
+        assert_eq!(
+            ModelProvider::Runinfra
+                .profile()
+                .default_max_request_bytes(&ApiBackend::ChatCompletions)
+                .get(),
+            33_488_896
+        );
+        assert_eq!(
+            ModelProvider::DeepSeek
+                .profile()
+                .default_max_request_bytes(&ApiBackend::ChatCompletions)
+                .get(),
+            48 * 1024 * 1024
+        );
+        assert_eq!(
+            ModelProvider::Gemini
+                .profile()
+                .default_max_request_bytes(&ApiBackend::GoogleAiStudio)
+                .get(),
+            20 * 1024 * 1024
+        );
+    }
+
+    #[test]
+    fn usage_resolved_cost_and_finish_reason_unknown() {
+        let mut usage = Usage {
+            cost: Some(0.0125),
+            ..Default::default()
+        };
+        assert_eq!(usage.resolved_cost_usd_ticks(), Some(125_000_000));
+
+        usage.cost = None;
+        usage.runinfra = Some(RuninfraUsage {
+            cost_microcents: Some(500),
+            cached_input_tokens: Some(1200),
+        });
+        // 1 microcent = 1e-8 USD = 100 ticks (1e-10 USD)
+        assert_eq!(usage.resolved_cost_usd_ticks(), Some(50_000));
+
+        usage.cost_in_usd_ticks = Some(999);
+        assert_eq!(usage.resolved_cost_usd_ticks(), Some(999));
+
+        assert_eq!(
+            serde_json::from_str::<FinishReason>("\"error\"").unwrap(),
+            FinishReason::Error
+        );
+        assert_eq!(
+            serde_json::from_str::<FinishReason>("\"sensitive\"").unwrap(),
+            FinishReason::Sensitive
+        );
+        assert_eq!(
+            serde_json::from_str::<FinishReason>("\"model_context_window_exceeded\"").unwrap(),
+            FinishReason::ModelContextWindowExceeded
+        );
+        assert_eq!(
+            serde_json::from_str::<FinishReason>("\"future_provider_reason\"").unwrap(),
+            FinishReason::Unknown
+        );
     }
 
     #[test]

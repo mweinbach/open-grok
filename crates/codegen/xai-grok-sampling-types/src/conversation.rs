@@ -387,6 +387,8 @@ impl BackendToolCallItem {
             BackendToolKind::XSearch(ct) => ct.id.as_str(),
             BackendToolKind::CodeInterpreter(ci) => ci.id.as_str(),
             BackendToolKind::CodexRawInput(item) => item.id.as_str(),
+            BackendToolKind::ProviderRawInput(item) => item.id.as_str(),
+            BackendToolKind::ProviderTurnMeta(meta) => meta.id.as_str(),
         }
     }
 
@@ -429,6 +431,8 @@ impl BackendToolCallItem {
                 format!("[backend code_interpreter] {code_preview}")
             }
             BackendToolKind::CodexRawInput(item) => item.text_summary(),
+            BackendToolKind::ProviderRawInput(item) => item.text_summary(),
+            BackendToolKind::ProviderTurnMeta(_) => String::new(),
         }
     }
 
@@ -446,6 +450,13 @@ impl BackendToolCallItem {
                     .map(str::len)
                     .unwrap_or(0),
             ),
+            BackendToolKind::ProviderRawInput(item) => item.estimated_model_visible_len().max(
+                item.cross_provider_fallback
+                    .as_deref()
+                    .map(str::len)
+                    .unwrap_or(0),
+            ),
+            BackendToolKind::ProviderTurnMeta(_) => 0,
             _ => self.text_summary().len(),
         }
     }
@@ -538,6 +549,143 @@ impl CodexRawInputItem {
     }
 }
 
+/// Provider-scoped opaque input item (generalized sibling of [`CodexRawInputItem`]).
+///
+/// Used for xAI `/v1/responses/compact` replacement items, Anthropic
+/// `compaction` blocks, or server-tool replay items that must only be replayed
+/// verbatim to the exact originating [`crate::ModelProvider`]. When the session
+/// switches to another provider, `cross_provider_fallback` (or a safe bounded
+/// summary) is sent instead of the opaque JSON.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ProviderRawInputItem {
+    pub id: String,
+    pub provider: crate::ModelProvider,
+    pub raw: serde_json::Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cross_provider_fallback: Option<String>,
+}
+
+impl ProviderRawInputItem {
+    fn estimated_model_visible_len(&self) -> usize {
+        let item_type = self.raw.get("type").and_then(serde_json::Value::as_str);
+        if matches!(
+            item_type,
+            Some("compaction" | "context_compaction" | "reasoning")
+        ) && let Some(encoded) = self
+            .raw
+            .get("encrypted_content")
+            .and_then(serde_json::Value::as_str)
+        {
+            return (encoded.len().saturating_mul(3) / 4).saturating_sub(650);
+        }
+        self.raw.to_string().len()
+    }
+
+    fn placeholder_role(&self) -> Role {
+        match self.raw.get("role").and_then(serde_json::Value::as_str) {
+            Some("user") => Role::User,
+            Some("system" | "developer") => Role::System,
+            _ => Role::Assistant,
+        }
+    }
+
+    fn responses_placeholder_role(&self) -> rs::Role {
+        match self.placeholder_role() {
+            Role::User => rs::Role::User,
+            Role::System => rs::Role::System,
+            _ => rs::Role::Assistant,
+        }
+    }
+
+    fn text_summary(&self) -> String {
+        let item_type = self
+            .raw
+            .get("type")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("item");
+        if item_type == "message" {
+            let role = self
+                .raw
+                .get("role")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("context");
+            let text = compact_message_text(&self.raw);
+            if !text.is_empty() {
+                return format!("[{} retained {role} context] {text}", self.provider.name());
+            }
+        }
+        if item_type == "compaction" || item_type == "context_compaction" {
+            return self
+                .cross_provider_fallback
+                .clone()
+                .or_else(|| {
+                    self.raw
+                        .get("content")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_owned)
+                })
+                .unwrap_or_else(|| format!("[{} compacted context]", self.provider.name()));
+        }
+        self.cross_provider_fallback
+            .clone()
+            .unwrap_or_else(|| format!("[{} retained {item_type} context]", self.provider.name()))
+    }
+}
+
+/// OpenAI Responses assistant message phase (`commentary` vs `final_answer`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AssistantMessagePhase {
+    Commentary,
+    FinalAnswer,
+}
+
+impl AssistantMessagePhase {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Commentary => "commentary",
+            Self::FinalAnswer => "final_answer",
+        }
+    }
+}
+
+/// Cryptographic Gemini `thoughtSignature` tied to a specific function call or
+/// response part in an assistant turn.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ThoughtSignatureEntry {
+    /// Tool call ID this signature belongs to, if attached to a `functionCall` part.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub call_id: Option<String>,
+    /// Positional part index when not tied to a tool call (e.g. final text part).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub part_index: Option<usize>,
+    /// Exact opaque base64 signature token from the model response.
+    pub signature: String,
+}
+
+/// Invisible provider-scoped metadata belonging to the immediately following
+/// [`ConversationItem::Assistant`] item.
+///
+/// Stored as a sibling [`BackendToolKind::ProviderTurnMeta`] so adding
+/// provider-specific replay fields (Codex `phase`, Gemini `thoughtSignature`,
+/// OpenRouter `reasoning_details`, citations/annotations) requires zero changes
+/// to [`AssistantItem`] or [`ToolCall`] struct layouts. Builders fold this onto
+/// the following assistant turn ONLY when targeting the originating provider
+/// and never emit a synthetic text message for it.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ProviderTurnMetaItem {
+    pub id: String,
+    pub provider: crate::ModelProvider,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phase: Option<AssistantMessagePhase>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub thought_signatures: Vec<ThoughtSignatureEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reasoning_details: Vec<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub annotations: Vec<serde_json::Value>,
+}
+
 fn compact_message_text(value: &serde_json::Value) -> String {
     match value.get("content") {
         Some(serde_json::Value::String(text)) => text.clone(),
@@ -586,6 +734,9 @@ pub fn codex_cross_provider_fallback(items: &[ConversationItem], max_chars: usiz
             ConversationItem::ToolResult(_) | ConversationItem::CustomToolOutput(_) => "Tool",
             ConversationItem::BackendToolCall(BackendToolCallItem {
                 kind: BackendToolKind::CodexRawInput(raw),
+            }) if raw.cross_provider_fallback.is_some() => "Prior compacted context",
+            ConversationItem::BackendToolCall(BackendToolCallItem {
+                kind: BackendToolKind::ProviderRawInput(raw),
             }) if raw.cross_provider_fallback.is_some() => "Prior compacted context",
             ConversationItem::BackendToolCall(_) => continue,
         };
@@ -641,6 +792,14 @@ pub enum BackendToolKind {
     /// is used because it already persists invisible provider-native Responses
     /// items in exact conversation order.
     CodexRawInput(CodexRawInputItem),
+    /// Provider-scoped opaque input item (xAI compaction, Anthropic compaction,
+    /// provider server-tool results) replayed verbatim only to its originating
+    /// provider.
+    ProviderRawInput(ProviderRawInputItem),
+    /// Invisible provider-scoped turn metadata (Codex `phase`, Gemini
+    /// `thoughtSignature`, OpenRouter `reasoning_details`) folded onto the
+    /// immediately following `Assistant` item for its originating provider.
+    ProviderTurnMeta(ProviderTurnMetaItem),
 }
 
 // ============================================================================
@@ -757,6 +916,101 @@ impl ReasoningContent {
     pub fn is_empty(&self) -> bool {
         self.text.is_none() && self.encrypted.is_none()
     }
+}
+
+/// Prefix used to carry `(ModelProvider, ApiBackend)` provenance inside
+/// `rs::ReasoningItem.id` without changing its persisted JSON schema.
+///
+/// Format: `__og_origin__:<provider_id>:<backend_id>:<raw_id>`
+/// Wire builders MUST strip this prefix before serializing `id` and gate
+/// provider-private `encrypted_content` / Anthropic `signature` replay on a
+/// matching origin. Legacy items without the prefix decode as `(None, None, id)`.
+const REASONING_ORIGIN_ID_PREFIX: &str = "__og_origin__:";
+
+fn parse_provider_origin(token: &str) -> Option<crate::ModelProvider> {
+    match token {
+        "xai" => Some(crate::ModelProvider::Xai),
+        "codex" => Some(crate::ModelProvider::Codex),
+        "kimi" => Some(crate::ModelProvider::Kimi),
+        "fireworks" => Some(crate::ModelProvider::Fireworks),
+        "deepseek" => Some(crate::ModelProvider::DeepSeek),
+        "meta" => Some(crate::ModelProvider::Meta),
+        "opencode_go" => Some(crate::ModelProvider::OpenCodeGo),
+        "wafer" => Some(crate::ModelProvider::Wafer),
+        "zai" => Some(crate::ModelProvider::Zai),
+        "runinfra" => Some(crate::ModelProvider::Runinfra),
+        "gemini" => Some(crate::ModelProvider::Gemini),
+        "openrouter" => Some(crate::ModelProvider::OpenRouter),
+        "custom" => Some(crate::ModelProvider::Custom),
+        _ => None,
+    }
+}
+
+fn backend_origin_token(backend: crate::ApiBackend) -> &'static str {
+    match backend {
+        crate::ApiBackend::ChatCompletions => "chat_completions",
+        crate::ApiBackend::Responses => "responses",
+        crate::ApiBackend::Messages => "messages",
+        crate::ApiBackend::GoogleAiStudio => "google_ai_studio",
+    }
+}
+
+fn parse_backend_origin(token: &str) -> Option<crate::ApiBackend> {
+    match token {
+        "chat_completions" => Some(crate::ApiBackend::ChatCompletions),
+        "responses" => Some(crate::ApiBackend::Responses),
+        "messages" => Some(crate::ApiBackend::Messages),
+        "google_ai_studio" => Some(crate::ApiBackend::GoogleAiStudio),
+        _ => None,
+    }
+}
+
+/// Stamp `(provider, backend)` provenance onto a reasoning item's `id`.
+/// Idempotent: re-encoding an already-stamped ID preserves its raw ID.
+pub fn encode_reasoning_origin_id(
+    provider: crate::ModelProvider,
+    backend: crate::ApiBackend,
+    raw_id: &str,
+) -> String {
+    let (_, _, raw) = decode_reasoning_origin_id(raw_id);
+    format!(
+        "{REASONING_ORIGIN_ID_PREFIX}{}:{}:{raw}",
+        provider.as_str(),
+        backend_origin_token(backend)
+    )
+}
+
+/// Decode `(provider, backend, raw_id)` from a reasoning item's `id`.
+/// Legacy IDs without the origin prefix return `(None, None, id)`.
+pub fn decode_reasoning_origin_id(
+    id: &str,
+) -> (
+    Option<crate::ModelProvider>,
+    Option<crate::ApiBackend>,
+    &str,
+) {
+    let Some(rest) = id.strip_prefix(REASONING_ORIGIN_ID_PREFIX) else {
+        return (None, None, id);
+    };
+    let Some((provider_tok, after_provider)) = rest.split_once(':') else {
+        return (None, None, id);
+    };
+    let Some((backend_tok, raw_id)) = after_provider.split_once(':') else {
+        return (None, None, id);
+    };
+    match (
+        parse_provider_origin(provider_tok),
+        parse_backend_origin(backend_tok),
+    ) {
+        (Some(provider), Some(backend)) => (Some(provider), Some(backend), raw_id),
+        _ => (None, None, id),
+    }
+}
+
+/// Strip the internal origin prefix from a reasoning item's `id`, returning the
+/// original wire ID (which may be empty for Chat Completions / Messages items).
+pub fn strip_reasoning_origin_id(id: &str) -> &str {
+    decode_reasoning_origin_id(id).2
 }
 
 // ============================================================================
@@ -946,6 +1200,14 @@ pub enum HostedTool {
     /// This is xAI-specific — not part of the OpenAI Responses API, so it's
     /// injected as raw JSON into the request body by the sampler client.
     XSearch { options: Option<XSearchOptions> },
+    /// Native server-side deferred tool discovery (`{"type": "tool_search"}` on
+    /// Responses, `tool_search_tool_bm25_20251119` on Anthropic Messages,
+    /// `openrouter:tool_search` on OpenRouter).
+    ToolSearch { variant: Option<String> },
+    /// Server-side URL grounding (`urlContext` on Google AI Studio).
+    UrlContext,
+    /// Server-side code execution (`codeExecution` on Google AI Studio).
+    CodeExecution,
     /// Compatibility storage for a client-executed native Responses custom
     /// tool. Use [`ConversationRequest::add_client_tool`] rather than pushing
     /// this variant directly. It lives here so adding custom tools does not
@@ -972,6 +1234,9 @@ impl HostedTool {
         match self {
             HostedTool::WebSearch { .. } => "web_search",
             HostedTool::XSearch { .. } => "x_search",
+            HostedTool::ToolSearch { .. } => "tool_search",
+            HostedTool::UrlContext => "url_context",
+            HostedTool::CodeExecution => "code_execution",
             HostedTool::ClientCustom(tool) => &tool.name,
         }
     }
@@ -980,16 +1245,44 @@ impl HostedTool {
 impl crate::HostedToolDialect {
     /// Normalize hosted tools for this wire dialect before serialization.
     ///
-    /// In particular, `x_search` is never valid in the OpenAI schema, so it is
-    /// dropped for the OpenAI dialect.
+    /// Provider-private server tools are strictly filtered so e.g. xAI's
+    /// `x_search` never leaks into OpenAI/Google/Anthropic/OpenRouter payloads.
     pub fn hosted_tools(self, hosted_tools: &[HostedTool]) -> Vec<HostedTool> {
         hosted_tools
             .iter()
             .filter_map(|tool| match (self, tool) {
-                (Self::Xai, tool) => Some(tool.clone()),
-                (Self::OpenAi, HostedTool::XSearch { .. }) => None,
-                (Self::OpenAi, HostedTool::WebSearch { .. }) => Some(tool.clone()),
-                (Self::OpenAi, HostedTool::ClientCustom(_)) => Some(tool.clone()),
+                (
+                    Self::Xai,
+                    HostedTool::WebSearch { .. }
+                    | HostedTool::XSearch { .. }
+                    | HostedTool::ClientCustom(_),
+                ) => Some(tool.clone()),
+                (Self::Xai, _) => None,
+                (
+                    Self::OpenAi,
+                    HostedTool::WebSearch { .. }
+                    | HostedTool::ToolSearch { .. }
+                    | HostedTool::ClientCustom(_),
+                ) => Some(tool.clone()),
+                (Self::OpenAi, _) => None,
+                (
+                    Self::Google,
+                    HostedTool::WebSearch { .. }
+                    | HostedTool::UrlContext
+                    | HostedTool::CodeExecution,
+                ) => Some(tool.clone()),
+                (Self::Google, _) => None,
+                (Self::Anthropic, HostedTool::WebSearch { .. } | HostedTool::ToolSearch { .. }) => {
+                    Some(tool.clone())
+                }
+                (Self::Anthropic, _) => None,
+                (
+                    Self::OpenRouter,
+                    HostedTool::WebSearch { .. }
+                    | HostedTool::ToolSearch { .. }
+                    | HostedTool::ClientCustom(_),
+                ) => Some(tool.clone()),
+                (Self::OpenRouter, _) => None,
             })
             .collect()
     }
@@ -1043,9 +1336,12 @@ pub fn apply_tool_overrides(
                 }
                 applied.web_search = drop_empty(options.clone(), WebSearchOptions::is_empty);
             }
-            // Fork code-mode client tools carry their own spec; hosted-tool
-            // overrides never apply to them.
-            HostedTool::ClientCustom(_) => {}
+            // Fork code-mode client tools and non-search server tools carry
+            // their own spec; search overrides never apply to them.
+            HostedTool::ToolSearch { .. }
+            | HostedTool::UrlContext
+            | HostedTool::CodeExecution
+            | HostedTool::ClientCustom(_) => {}
         }
     }
     applied
@@ -1442,7 +1738,11 @@ impl ConversationRequest {
             .iter()
             .filter_map(|tool| match tool {
                 HostedTool::ClientCustom(tool) => Some(tool.name.clone()),
-                HostedTool::WebSearch { .. } | HostedTool::XSearch { .. } => None,
+                HostedTool::WebSearch { .. }
+                | HostedTool::XSearch { .. }
+                | HostedTool::ToolSearch { .. }
+                | HostedTool::UrlContext
+                | HostedTool::CodeExecution => None,
             })
             .collect()
     }
@@ -1521,7 +1821,11 @@ impl ConversationRequest {
 
         let custom_declarations = self.hosted_tools.iter().filter_map(|tool| match tool {
             HostedTool::ClientCustom(tool) => Some(tool),
-            HostedTool::WebSearch { .. } | HostedTool::XSearch { .. } => None,
+            HostedTool::WebSearch { .. }
+            | HostedTool::XSearch { .. }
+            | HostedTool::ToolSearch { .. }
+            | HostedTool::UrlContext
+            | HostedTool::CodeExecution => None,
         });
         let has_custom_declarations = custom_declarations.clone().next().is_some();
         let has_custom_history = self.items.iter().any(|item| match item {
@@ -1625,7 +1929,11 @@ impl ConversationRequest {
                 });
                 false
             }
-            HostedTool::WebSearch { .. } | HostedTool::XSearch { .. } => true,
+            HostedTool::WebSearch { .. }
+            | HostedTool::XSearch { .. }
+            | HostedTool::ToolSearch { .. }
+            | HostedTool::UrlContext
+            | HostedTool::CodeExecution => true,
         });
         if let Some(exec) = projected_exec
             && !self.tools.iter().any(|tool| tool.name == exec.name)
@@ -1748,49 +2056,84 @@ impl ConversationRequest {
         let dialect = provider.profile().responses_dialect();
         let mut replacements = Vec::new();
         let mut input_item_index = 0usize;
+        let mut pending_turn_meta: Option<&ProviderTurnMetaItem> = None;
         for item in &self.items {
-            if dialect == Some(crate::ResponsesDialect::Codex)
-                && let ConversationItem::Assistant(assistant) = item
-            {
+            if let ConversationItem::Assistant(assistant) = item {
                 let flattened = conversation_item_to_input_items(item);
-                for (offset, call) in assistant.tool_calls.iter().enumerate() {
-                    if let Some(value) = xai_grok_tools::implementations::codex::multi_agent_wire::restore_function_call(
-                        &call.id, &call.name, &call.arguments,
-                    ) {
+                if let Some(meta) = pending_turn_meta.take()
+                    && meta.provider == provider
+                    && let Some(phase) = meta.phase
+                    && !assistant.content.is_empty()
+                {
+                    replacements.push(RawInputItemReplacement {
+                        input_item_index,
+                        value: serde_json::json!({
+                            "type": "message",
+                            "role": "assistant",
+                            "phase": phase.as_str(),
+                            "content": [{
+                                "type": "output_text",
+                                "text": assistant.content.as_ref(),
+                            }],
+                        }),
+                    });
+                }
+                if dialect == Some(crate::ResponsesDialect::Codex) {
+                    for (offset, call) in assistant.tool_calls.iter().enumerate() {
+                        if let Some(value) = xai_grok_tools::implementations::codex::multi_agent_wire::restore_function_call(
+                            &call.id, &call.name, &call.arguments,
+                        ) {
+                            replacements.push(RawInputItemReplacement {
+                                input_item_index: input_item_index + flattened.len() - assistant.tool_calls.len() + offset,
+                                value,
+                            });
+                        }
+                    }
+                }
+            } else if !matches!(
+                item,
+                ConversationItem::Reasoning(_) | ConversationItem::BackendToolCall(_)
+            ) {
+                pending_turn_meta = None;
+            }
+            if let ConversationItem::BackendToolCall(backend) = item {
+                if let BackendToolKind::ProviderTurnMeta(meta) = &backend.kind {
+                    pending_turn_meta = Some(meta);
+                } else {
+                    let value = match (dialect, &backend.kind) {
+                        (
+                            Some(crate::ResponsesDialect::Codex),
+                            BackendToolKind::CodexRawInput(raw),
+                        ) => Some(raw.raw.clone()),
+                        (Some(_), BackendToolKind::ProviderRawInput(raw))
+                            if raw.provider == provider =>
+                        {
+                            Some(raw.raw.clone())
+                        }
+                        (Some(crate::ResponsesDialect::Xai), BackendToolKind::XSearch(call)) => {
+                            Some(x_search_call_wire_value(call))
+                        }
+                        // Other Responses dialects fail closed unless they carry
+                        // a matching `ProviderRawInput` item above.
+                        (
+                            Some(
+                                crate::ResponsesDialect::DeepSeek
+                                | crate::ResponsesDialect::Meta
+                                | crate::ResponsesDialect::Kimi
+                                | crate::ResponsesDialect::OpenCodeGo
+                                | crate::ResponsesDialect::OpenRouter
+                                | crate::ResponsesDialect::OpenAi,
+                            ),
+                            _,
+                        ) => None,
+                        _ => None,
+                    };
+                    if let Some(value) = value {
                         replacements.push(RawInputItemReplacement {
-                            input_item_index: input_item_index + flattened.len() - assistant.tool_calls.len() + offset,
+                            input_item_index,
                             value,
                         });
                     }
-                }
-            }
-            if let ConversationItem::BackendToolCall(backend) = item {
-                let value = match (dialect, &backend.kind) {
-                    (Some(crate::ResponsesDialect::Codex), BackendToolKind::CodexRawInput(raw)) => {
-                        Some(raw.raw.clone())
-                    }
-                    (Some(crate::ResponsesDialect::Xai), BackendToolKind::XSearch(call)) => {
-                        Some(x_search_call_wire_value(call))
-                    }
-                    // DeepSeek, Meta, and user-supplied vanilla Responses
-                    // endpoints have no opaque provider-native history
-                    // carriers; keep the match explicit so new dialects
-                    // fail closed until their replay contract is defined.
-                    (
-                        Some(
-                            crate::ResponsesDialect::DeepSeek
-                            | crate::ResponsesDialect::Meta
-                            | crate::ResponsesDialect::OpenAi,
-                        ),
-                        _,
-                    ) => None,
-                    _ => None,
-                };
-                if let Some(value) = value {
-                    replacements.push(RawInputItemReplacement {
-                        input_item_index,
-                        value,
-                    });
                 }
             }
             input_item_index =
@@ -2236,9 +2579,14 @@ impl From<FinishReason> for StopReason {
     fn from(fr: FinishReason) -> Self {
         match fr {
             FinishReason::Stop => StopReason::Stop,
-            FinishReason::Length => StopReason::Length,
+            FinishReason::Length | FinishReason::ModelContextWindowExceeded => StopReason::Length,
             FinishReason::ToolCalls | FinishReason::FunctionCall => StopReason::ToolCalls,
-            FinishReason::ContentFilter => StopReason::ContentFilter,
+            FinishReason::ContentFilter | FinishReason::Sensitive => StopReason::ContentFilter,
+            FinishReason::Error
+            | FinishReason::NetworkError
+            | FinishReason::InsufficientSystemResource
+            | FinishReason::Aborted
+            | FinishReason::Unknown => StopReason::Stop,
         }
     }
 }
@@ -2260,28 +2608,48 @@ pub struct TokenUsage {
     #[serde(default)]
     pub cached_prompt_tokens: u32,
     /// Prompt tokens written to cache this call (Messages `cache_creation_input_tokens`,
-    /// billed at ~1.25x). Part of `prompt_tokens` but distinct from cache reads; 0 on
-    /// backends without a cache-write signal.
+    /// OpenRouter/Kimi `prompt_tokens_details.cache_write_tokens`, Codex
+    /// `input_tokens_details.cache_write_tokens`). Part of `prompt_tokens` but
+    /// distinct from cache reads; 0 on backends without a cache-write signal.
     #[serde(default)]
     pub cache_creation_prompt_tokens: u32,
 }
 
 impl From<Usage> for TokenUsage {
     fn from(u: Usage) -> Self {
-        let cached_prompt_tokens = u
+        let cached_from_details = u
             .prompt_tokens_details
             .as_ref()
             .map_or(0, |d| d.cached_tokens);
+        let cached_prompt_tokens = if cached_from_details > 0 {
+            cached_from_details
+        } else if let Some(hit) = u.prompt_cache_hit_tokens {
+            hit
+        } else {
+            u.runinfra
+                .as_ref()
+                .and_then(|r| r.cached_input_tokens)
+                .unwrap_or(0)
+        };
+        let cache_creation_prompt_tokens = u
+            .prompt_tokens_details
+            .as_ref()
+            .map(|d| d.cache_write_tokens)
+            .unwrap_or(0);
+        let reasoning_tokens = u
+            .completion_tokens_details
+            .as_ref()
+            .map(|d| d.reasoning_tokens)
+            .filter(|&n| n > 0)
+            .or_else(|| u.output_tokens_details.as_ref().map(|d| d.reasoning_tokens))
+            .unwrap_or(0);
         Self {
             prompt_tokens: u.prompt_tokens,
             completion_tokens: u.completion_tokens,
             total_tokens: u.total_tokens,
-            reasoning_tokens: u
-                .completion_tokens_details
-                .as_ref()
-                .map_or(0, |d| d.reasoning_tokens),
+            reasoning_tokens,
             cached_prompt_tokens,
-            cache_creation_prompt_tokens: 0,
+            cache_creation_prompt_tokens,
         }
     }
 }
@@ -2840,6 +3208,7 @@ impl ConversationItem {
             Self::CustomToolOutput(_) => Role::Tool,
             Self::BackendToolCall(item) => match &item.kind {
                 BackendToolKind::CodexRawInput(raw) => raw.placeholder_role(),
+                BackendToolKind::ProviderRawInput(raw) => raw.placeholder_role(),
                 _ => Role::Assistant,
             },
             // Reasoning is semantically part of the assistant's turn.
@@ -3505,6 +3874,7 @@ pub fn conversation_item_to_chat_message(item: ConversationItem) -> ChatRequestM
                 model_id: None,
                 reasoning_content: None,
                 reasoning: None,
+                reasoning_details: None,
             }
         }
         ConversationItem::Assistant(a) => {
@@ -3532,6 +3902,7 @@ pub fn conversation_item_to_chat_message(item: ConversationItem) -> ChatRequestM
                 model_id: a.model_id,
                 reasoning_content: None,
                 reasoning: None,
+                reasoning_details: None,
             }
         }
         ConversationItem::ToolResult(t) => {
@@ -3559,6 +3930,7 @@ pub fn conversation_item_to_chat_message(item: ConversationItem) -> ChatRequestM
                     model_id: None,
                     reasoning_content: None,
                     reasoning: None,
+                    reasoning_details: None,
                 }
             } else if t.images.is_empty() {
                 ChatRequestMessage::tool(t.tool_call_id, t.content.as_ref().to_owned())
@@ -3584,6 +3956,7 @@ pub fn conversation_item_to_chat_message(item: ConversationItem) -> ChatRequestM
                     model_id: None,
                     reasoning_content: None,
                     reasoning: None,
+                    reasoning_details: None,
                 }
             }
         }
@@ -3628,6 +4001,7 @@ pub fn conversation_item_to_chat_message(item: ConversationItem) -> ChatRequestM
                 model_id: None,
                 reasoning_content: None,
                 reasoning: None,
+                reasoning_details: None,
             }
         }
         // Backend tool calls have no Chat Completions equivalent.
@@ -3636,6 +4010,7 @@ pub fn conversation_item_to_chat_message(item: ConversationItem) -> ChatRequestM
         ConversationItem::BackendToolCall(b) => ChatRequestMessage {
             role: match &b.kind {
                 BackendToolKind::CodexRawInput(raw) => raw.placeholder_role(),
+                BackendToolKind::ProviderRawInput(raw) => raw.placeholder_role(),
                 _ => Role::Assistant,
             },
             content: MessageContent::Text(b.text_summary()),
@@ -3645,6 +4020,7 @@ pub fn conversation_item_to_chat_message(item: ConversationItem) -> ChatRequestM
             model_id: None,
             reasoning_content: None,
             reasoning: None,
+            reasoning_details: None,
         },
         // Unreachable: `conversation_to_chat_messages` (the only caller)
         // folds `Reasoning` siblings into the following assistant and
@@ -3664,6 +4040,13 @@ pub fn conversation_item_to_chat_message(item: ConversationItem) -> ChatRequestM
 /// `[Reasoning, BackendToolCall, Assistant]` turn keeps its reasoning; any
 /// other intervening item (user / tool result) clears it.
 ///
+/// `BackendToolKind::ProviderTurnMeta` siblings are invisible metadata and are
+/// never emitted as synthetic messages; instead their `reasoning_details`
+/// (OpenRouter) and `thought_signatures` (Gemini OpenAI-compat) fold onto the
+/// immediately following `Assistant` message (and are stripped by
+/// `ProviderAdapter::sanitize_chat_request` for providers that do not consume
+/// them).
+///
 /// `Reasoning` items not followed by an `Assistant` (e.g. trailing
 /// reasoning from a canceled response, or reasoning orphaned by an
 /// intervening user turn) are dropped. This is the canonical
@@ -3674,6 +4057,7 @@ pub fn conversation_item_to_chat_message(item: ConversationItem) -> ChatRequestM
 pub fn conversation_to_chat_messages(items: Vec<ConversationItem>) -> Vec<ChatRequestMessage> {
     let mut out: Vec<ChatRequestMessage> = Vec::with_capacity(items.len());
     let mut pending_reasoning: Vec<String> = Vec::new();
+    let mut pending_meta: Option<ProviderTurnMetaItem> = None;
 
     for item in items {
         match item {
@@ -3689,7 +4073,35 @@ pub fn conversation_to_chat_messages(items: Vec<ConversationItem>) -> Vec<ChatRe
                     msg.reasoning_content = Some(pending_reasoning.join("\n\n"));
                     pending_reasoning.clear();
                 }
+                if let Some(meta) = pending_meta.take() {
+                    if !meta.reasoning_details.is_empty() {
+                        msg.reasoning_details = Some(meta.reasoning_details);
+                    }
+                    if !meta.thought_signatures.is_empty() && !msg.tool_calls.is_empty() {
+                        for entry in &meta.thought_signatures {
+                            let target = if let Some(cid) = entry.call_id.as_deref() {
+                                msg.tool_calls
+                                    .iter_mut()
+                                    .find(|tc| tc.id.as_deref() == Some(cid))
+                            } else {
+                                msg.tool_calls.first_mut()
+                            };
+                            if let Some(tc) = target {
+                                tc.extra_content = Some(serde_json::json!({
+                                    "google": {
+                                        "thought_signature": entry.signature
+                                    }
+                                }));
+                            }
+                        }
+                    }
+                }
                 out.push(msg);
+            }
+            ConversationItem::BackendToolCall(BackendToolCallItem {
+                kind: BackendToolKind::ProviderTurnMeta(meta),
+            }) => {
+                pending_meta = Some(meta);
             }
             ConversationItem::BackendToolCall(_) => {
                 // A backend tool call sits between the reasoning and the
@@ -3707,6 +4119,7 @@ pub fn conversation_to_chat_messages(items: Vec<ConversationItem>) -> Vec<ChatRe
                 // pre-refactor behavior where reasoning lived on the
                 // immediately-following assistant turn only.
                 pending_reasoning.clear();
+                pending_meta = None;
                 out.push(conversation_item_to_chat_message(other));
             }
         }
@@ -3977,6 +4390,57 @@ pub fn codex_compact_output_to_conversation_items(
     Ok(retained)
 }
 
+/// Provider-scoped sibling of [`codex_compact_output_to_conversation_items`] for
+/// non-Codex remote compaction endpoints (e.g. xAI `POST /v1/responses/compact`).
+pub fn provider_compact_output_to_conversation_items(
+    provider: crate::ModelProvider,
+    output: Vec<serde_json::Value>,
+) -> std::result::Result<Vec<ConversationItem>, String> {
+    if provider == crate::ModelProvider::Codex {
+        return codex_compact_output_to_conversation_items(output);
+    }
+    let mut retained = Vec::new();
+    for (index, raw) in output.into_iter().enumerate() {
+        let object = raw
+            .as_object()
+            .ok_or_else(|| format!("compact output item {index} is not an object"))?;
+        let item_type = object
+            .get("type")
+            .and_then(serde_json::Value::as_str)
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| format!("compact output item {index} has no type"))?;
+        let keep = match item_type {
+            "message" => matches!(
+                object.get("role").and_then(serde_json::Value::as_str),
+                Some("user" | "assistant")
+            ),
+            "agent_message" | "compaction" | "context_compaction" => true,
+            _ => false,
+        };
+        if !keep {
+            continue;
+        }
+        let provider_id = object
+            .get("id")
+            .and_then(serde_json::Value::as_str)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("{}_compact_{index}_{item_type}", provider.as_str()));
+        retained.push(ConversationItem::BackendToolCall(BackendToolCallItem {
+            kind: BackendToolKind::ProviderRawInput(ProviderRawInputItem {
+                id: provider_id,
+                provider,
+                raw,
+                cross_provider_fallback: None,
+            }),
+        }));
+    }
+    if retained.is_empty() {
+        return Err("compact output contained no supported replacement history".to_owned());
+    }
+    Ok(retained)
+}
+
 // ============================================================================
 // Conversion: ConversationRequest -> ChatCompletionRequest
 // ============================================================================
@@ -4032,6 +4496,7 @@ impl From<ConversationRequest> for ChatCompletionRequest {
             messages,
             temperature: req.temperature,
             max_tokens: req.max_output_tokens,
+            max_completion_tokens: None,
             top_p: req.top_p,
             frequency_penalty: None,
             presence_penalty: None,
@@ -4044,6 +4509,17 @@ impl From<ConversationRequest> for ChatCompletionRequest {
             reasoning: None,
             thinking: None,
             service_tier: req.service_tier,
+            prompt_cache_key: req.prompt_cache_key,
+            prompt_cache_retention: None,
+            prompt_cache_options: None,
+            cache_control: None,
+            session_id: None,
+            reasoning_history: None,
+            context_length_exceeded_behavior: None,
+            parallel_tool_calls: None,
+            tool_stream: None,
+            plugins: None,
+            provider: None,
             x_grok_conv_id: req.x_grok_conv_id,
             x_grok_req_id: req.x_grok_req_id,
             x_grok_session_id: req.x_grok_session_id,
@@ -4052,6 +4528,8 @@ impl From<ConversationRequest> for ChatCompletionRequest {
             x_grok_agent_id: req.x_grok_agent_id,
             x_grok_deployment_id: req.x_grok_deployment_id,
             x_grok_user_id: req.x_grok_user_id,
+            x_grok_cache_affinity_id: req.x_grok_cache_affinity_id,
+            x_grok_parent_session_id: None,
             trace: None,
         }
     }
@@ -4272,10 +4750,11 @@ fn conversation_item_to_input_items(item: &ConversationItem) -> Vec<rs::InputIte
         ConversationItem::Reasoning(r) => {
             // Reasoning items round-trip back to the Responses API in their
             // native typed form. `status` is output-only (the API rejects it
-            // on input), so strip it before emission; everything else
-            // (summary, content, encrypted_content, id) passes through.
+            // on input), and internal `__og_origin__` prefixes must be stripped
+            // before emission.
             let mut r = r.clone();
             r.status = None;
+            r.id = strip_reasoning_origin_id(&r.id).to_owned();
             vec![rs::InputItem::Item(rs::Item::Reasoning(r))]
         }
         ConversationItem::Assistant(a) => {
@@ -4421,6 +4900,12 @@ fn conversation_item_to_input_items(item: &ConversationItem) -> Vec<rs::InputIte
             ))]
         }
         ConversationItem::BackendToolCall(b) => {
+            // Invisible provider-scoped metadata produces no wire item itself;
+            // `raw_responses_input_replacements` folds `phase` onto the next
+            // assistant message when the provider matches.
+            if matches!(b.kind, BackendToolKind::ProviderTurnMeta(_)) {
+                return Vec::new();
+            }
             // Round-trip backend tool calls back to the Responses API as
             // their native item types, preserving full context continuity.
             vec![match &b.kind {
@@ -4460,8 +4945,79 @@ fn conversation_item_to_input_items(item: &ConversationItem) -> Vec<rs::InputIte
                         content: rs::EasyInputContent::Text(raw.text_summary()),
                     })
                 }
+                BackendToolKind::ProviderRawInput(raw) => {
+                    rs::InputItem::EasyMessage(rs::EasyInputMessage {
+                        r#type: rs::MessageType::Message,
+                        role: raw.responses_placeholder_role(),
+                        content: rs::EasyInputContent::Text(raw.text_summary()),
+                    })
+                }
+                BackendToolKind::ProviderTurnMeta(_) => unreachable!(),
             }]
         }
+    }
+}
+
+impl ConversationRequest {
+    /// Sanitize provider-private history before serializing to the Responses API
+    /// for `provider`.
+    ///
+    /// Runs BEFORE `rs::CreateResponse::from(&req)` and
+    /// `raw_responses_input_replacements(provider)` so all flattened input
+    /// indexes stay exact:
+    /// - Strips foreign `encrypted_content` (and drops empty reasoning shells)
+    ///   when a `ConversationItem::Reasoning` originated from another provider
+    ///   or non-Responses backend (or carries a legacy xAI `tco_*` id on a
+    ///   non-xAI host).
+    /// - Converts Codex-only sentinel `web_search_call` items (or `web_search`
+    ///   items targeting a host without native web search) into safe
+    ///   provider-neutral assistant text summaries.
+    pub fn sanitize_for_responses_provider(&mut self, provider: crate::ModelProvider) {
+        let supports_web_search = provider.profile().has_native_web_search();
+        let mut sanitized = Vec::with_capacity(self.items.len());
+        for item in std::mem::take(&mut self.items) {
+            match item {
+                ConversationItem::Reasoning(mut r) => {
+                    let (origin_provider, origin_backend, raw_id) =
+                        decode_reasoning_origin_id(&r.id);
+                    let foreign_provider = origin_provider.is_some_and(|p| p != provider);
+                    let foreign_backend =
+                        origin_backend.is_some_and(|b| b != crate::ApiBackend::Responses);
+                    let legacy_xai_tco = origin_provider.is_none()
+                        && raw_id.starts_with("tco_")
+                        && provider != crate::ModelProvider::Xai;
+                    if foreign_provider || foreign_backend || legacy_xai_tco {
+                        r.encrypted_content = None;
+                        r.id = String::new();
+                        let has_visible = !r.summary.is_empty()
+                            || r.content.as_ref().is_some_and(|c| !c.is_empty());
+                        if !has_visible {
+                            continue;
+                        }
+                    }
+                    sanitized.push(ConversationItem::Reasoning(r));
+                }
+                ConversationItem::BackendToolCall(ref b) => match &b.kind {
+                    BackendToolKind::WebSearch(ws)
+                        if !supports_web_search
+                            || (provider != crate::ModelProvider::Codex
+                                && is_sentinel_web_search_action(&ws.action)) =>
+                    {
+                        sanitized.push(ConversationItem::BackendToolCall(BackendToolCallItem {
+                            kind: BackendToolKind::ProviderRawInput(ProviderRawInputItem {
+                                id: ws.id.clone(),
+                                provider: crate::ModelProvider::Codex,
+                                raw: serde_json::json!({ "type": "web_search_call" }),
+                                cross_provider_fallback: Some(b.text_summary()),
+                            }),
+                        }));
+                    }
+                    _ => sanitized.push(item),
+                },
+                other => sanitized.push(other),
+            }
+        }
+        self.items = sanitized;
     }
 }
 
@@ -4494,8 +5050,8 @@ fn content_parts_to_easy_input_content(parts: &[ContentPart]) -> rs::EasyInputCo
 /// A function tool whose name collides with a backend-hosted tool is dropped,
 /// because sending both is rejected as a duplicate, so the hosted tool wins.
 ///
-/// `web_search` and `x_search` are not emitted here. Both ride the raw-JSON
-/// [`extra_tool_entries`] channel instead.
+/// `web_search`, `x_search`, and `tool_search` are not emitted here. They ride
+/// the raw-JSON [`extra_tool_entries`] channel instead.
 fn build_responses_tools(req: &ConversationRequest) -> Vec<rs::Tool> {
     let mut tools: Vec<rs::Tool> = req
         .tools
@@ -4522,9 +5078,14 @@ fn build_responses_tools(req: &ConversationRequest) -> Vec<rs::Tool> {
 
     for hosted in &req.hosted_tools {
         match hosted {
-            // web_search and x_search ride the raw-JSON `extra_tool_entries` channel — see
-            // that function for why neither may also be emitted as a typed `rs::Tool`.
-            HostedTool::WebSearch { .. } | HostedTool::XSearch { .. } => {}
+            // web_search, x_search, and tool_search ride the raw-JSON
+            // `extra_tool_entries` channel — see that function for why none
+            // may also be emitted as a typed `rs::Tool`.
+            HostedTool::WebSearch { .. }
+            | HostedTool::XSearch { .. }
+            | HostedTool::ToolSearch { .. }
+            | HostedTool::UrlContext
+            | HostedTool::CodeExecution => {}
             HostedTool::ClientCustom(tool) => {
                 tools.push(rs::Tool::Custom(rs::CustomToolParam {
                     name: tool.name.clone(),
@@ -4541,13 +5102,14 @@ fn build_responses_tools(req: &ConversationRequest) -> Vec<rs::Tool> {
 /// Every hosted tool that cannot ship as a typed `rs::Tool`, as a raw JSON
 /// entry which the sampler client splices into the serialized `tools` array.
 ///
-/// `x_search` rides this channel because it has no `rs::Tool` variant, and
-/// `web_search` rides it because async_openai's `rs::WebSearchToolFilters`
-/// models only `allowed_domains` and cannot carry `excluded_domains`. Emitting
-/// either as a typed `rs::Tool` as well would send it twice, which the API
-/// rejects as a duplicate; the JSON built here is byte-identical to the native
-/// `rs::Tool::WebSearch` for the no-filter and allowlist-only cases.
-/// `client_custom` is skipped because it ships as a typed `rs::Tool::Custom`.
+/// `x_search` and `tool_search` ride this channel because they have no
+/// `rs::Tool` variant, and `web_search` rides it because async_openai's
+/// `rs::WebSearchToolFilters` models only `allowed_domains` and cannot carry
+/// `excluded_domains`. Emitting either as a typed `rs::Tool` as well would
+/// send it twice, which the API rejects as a duplicate; the JSON built here is
+/// byte-identical to the native `rs::Tool::WebSearch` for the no-filter and
+/// allowlist-only cases. `client_custom` is skipped because it ships as a
+/// typed `rs::Tool::Custom`.
 pub fn extra_tool_entries(hosted_tools: &[HostedTool]) -> Vec<serde_json::Value> {
     let mut entries = Vec::new();
     for tool in hosted_tools {
@@ -4564,7 +5126,11 @@ pub fn extra_tool_entries(hosted_tools: &[HostedTool]) -> Vec<serde_json::Value>
                     None => XSearchOptions::default().to_tool_entry(),
                 });
             }
-            HostedTool::ClientCustom(_) => {}
+            HostedTool::ToolSearch { variant } => {
+                let tool_type = variant.as_deref().unwrap_or("tool_search");
+                entries.push(serde_json::json!({ "type": tool_type }));
+            }
+            HostedTool::UrlContext | HostedTool::CodeExecution | HostedTool::ClientCustom(_) => {}
         }
     }
     entries
@@ -5208,8 +5774,15 @@ fn mark_message_cache_breakpoint(msg: &mut crate::messages::Message) -> bool {
                     ContentBlock::Text { cache_control, .. }
                     | ContentBlock::ToolResult { cache_control, .. }
                     | ContentBlock::Image { cache_control, .. }
+                    | ContentBlock::Document { cache_control, .. }
                     | ContentBlock::ToolUse { cache_control, .. } => cache_control,
-                    ContentBlock::Thinking { .. } | ContentBlock::RedactedThinking { .. } => {
+                    ContentBlock::Thinking { .. }
+                    | ContentBlock::RedactedThinking { .. }
+                    | ContentBlock::ServerToolUse { .. }
+                    | ContentBlock::WebSearchToolResult { .. }
+                    | ContentBlock::ToolSearchToolResult { .. }
+                    | ContentBlock::Compaction { .. }
+                    | ContentBlock::Unknown => {
                         continue;
                     }
                 };
@@ -5508,20 +6081,38 @@ pub fn build_messages_request(req: &ConversationRequest) -> crate::messages::Mes
                     cache_control: None,
                 });
             }
-            // Anthropic Messages API has no native backend-tool-call concept.
-            // Emit a synthetic assistant text block so the model retains
-            // context about what was searched.
+            // Invisible provider-scoped metadata produces no assistant block.
+            ConversationItem::BackendToolCall(BackendToolCallItem {
+                kind: BackendToolKind::ProviderTurnMeta(_),
+            }) => {}
+            // Anthropic Messages API has no native backend-tool-call concept
+            // (except compaction blocks stored in ProviderRawInput). Emit a
+            // synthetic assistant text block for search history.
             ConversationItem::BackendToolCall(b) => {
                 flush_tool_results(&mut pending_tool_results, &mut messages);
-                pending_assistant.push(ContentBlock::Text {
-                    text: b.text_summary(),
-                    cache_control: None,
-                });
+                if let BackendToolKind::ProviderRawInput(raw) = &b.kind
+                    && raw.raw.get("type").and_then(|v| v.as_str()) == Some("compaction")
+                    && let Some(content) = raw.raw.get("content").and_then(|v| v.as_str())
+                {
+                    pending_assistant.push(ContentBlock::Compaction {
+                        content: Some(content.to_owned()),
+                    });
+                } else {
+                    pending_assistant.push(ContentBlock::Text {
+                        text: b.text_summary(),
+                        cache_control: None,
+                    });
+                }
             }
             // Reasoning sibling — emit as Anthropic `thinking` block on the
-            // pending assistant turn. `tco_*` encrypted blobs only set
-            // `signature`; real model reasoning sets `thinking`.
+            // pending assistant turn. Skip reasoning explicitly stamped as
+            // originating from a non-Messages backend so foreign encrypted
+            // blobs never arrive as invalid Anthropic thinking signatures.
             ConversationItem::Reasoning(r) => {
+                let (_, origin_backend, _) = decode_reasoning_origin_id(&r.id);
+                if origin_backend.is_some_and(|b| b != crate::ApiBackend::Messages) {
+                    continue;
+                }
                 flush_tool_results(&mut pending_tool_results, &mut messages);
                 let thinking = reasoning_item_text(r);
                 let signature = r
@@ -5562,10 +6153,8 @@ pub fn build_messages_request(req: &ConversationRequest) -> crate::messages::Mes
         Some(
             req.tools
                 .iter()
-                .map(|t| ToolParam {
-                    name: t.name.clone(),
-                    description: t.description.clone(),
-                    input_schema: t.parameters.clone(),
+                .map(|t| {
+                    ToolParam::client(t.name.clone(), t.description.clone(), t.parameters.clone())
                 })
                 .collect(),
         )
@@ -5578,7 +6167,7 @@ pub fn build_messages_request(req: &ConversationRequest) -> crate::messages::Mes
         ConversationToolChoice::Function(name) => {
             Some(ToolChoiceParam::Tool { name: name.clone() })
         }
-        ConversationToolChoice::None => Some(ToolChoiceParam::Auto), // default
+        ConversationToolChoice::None => Some(ToolChoiceParam::None),
         // Anthropic Messages has no native custom/free-form tool shape.
         ConversationToolChoice::Custom(_) => None,
     });
@@ -5592,7 +6181,7 @@ pub fn build_messages_request(req: &ConversationRequest) -> crate::messages::Mes
     // output without tools. The grok-shell agent does NOT use this path — a
     // wire schema here suppresses tool calls, so it routes Messages-backend
     // structured output through the StructuredOutput tool instead (see
-    // `ApiBackend::supports_native_schema`).
+    // `ProviderProfile::supports_native_json_schema`).
     let format = req
         .json_schema
         .as_ref()
@@ -5613,6 +6202,13 @@ pub fn build_messages_request(req: &ConversationRequest) -> crate::messages::Mes
         None
     };
 
+    // Anthropic rejects `temperature` and `top_p` whenever `thinking` is enabled.
+    let (temperature, top_p) = if thinking.is_some() {
+        (None, None)
+    } else {
+        (req.temperature, req.top_p)
+    };
+
     MessagesRequest {
         model: req.model.clone().unwrap_or_default(),
         messages,
@@ -5620,14 +6216,16 @@ pub fn build_messages_request(req: &ConversationRequest) -> crate::messages::Mes
         system,
         tools,
         tool_choice,
-        temperature: req.temperature,
-        top_p: req.top_p,
+        temperature,
+        top_p,
         top_k: None,
         stream: None, // Set by caller
         stop_sequences: None,
         thinking,
         output_config,
         metadata: None,
+        cache_control: None,
+        context_management: None,
     }
 }
 
@@ -5680,11 +6278,36 @@ impl From<crate::messages::MessagesResponse> for ConversationItem {
     }
 }
 
+fn gemini_model_uses_thinking_level(model: Option<&str>) -> bool {
+    let Some(raw) = model else {
+        return false;
+    };
+    let lower = raw
+        .trim()
+        .strip_prefix("models/")
+        .unwrap_or(raw.trim())
+        .to_ascii_lowercase();
+    lower.starts_with("gemini-3") || lower.starts_with("gemini-4")
+}
+
+fn parse_inline_image_blob(url: &str) -> Option<crate::google_ai_studio::Blob> {
+    let rest = url.strip_prefix("data:")?;
+    let (header, data) = rest.split_once(',')?;
+    let mime_type = header
+        .strip_suffix(";base64")
+        .unwrap_or("image/png")
+        .to_string();
+    Some(crate::google_ai_studio::Blob {
+        mime_type,
+        data: data.to_string(),
+    })
+}
+
 pub fn build_google_ai_studio_request(
     req: &ConversationRequest,
 ) -> crate::google_ai_studio::GenerateContentRequest {
     use crate::google_ai_studio::{
-        Blob, Content, FunctionCallingConfig, FunctionCallingMode, FunctionDeclaration,
+        Content, FunctionCallingConfig, FunctionCallingMode, FunctionDeclaration,
         GenerateContentRequest, GenerationConfig, Part, ThinkingConfig, Tool, ToolConfig,
     };
     use std::collections::HashMap;
@@ -5699,22 +6322,13 @@ pub fn build_google_ai_studio_request(
             .map(|part| match part {
                 ContentPart::Text { text } => Part::text(text.as_ref().to_owned()),
                 ContentPart::Image { url } => {
-                    if let Some(rest) = url.strip_prefix("data:") {
-                        if let Some((header, data)) = rest.split_once(',') {
-                            let mime_type = header
-                                .strip_suffix(";base64")
-                                .unwrap_or("image/png")
-                                .to_string();
-                            Part {
-                                inline_data: Some(Blob {
-                                    mime_type,
-                                    data: data.to_string(),
-                                }),
-                                ..Default::default()
-                            }
-                        } else {
-                            Part::text(format!("[invalid image: {url}]"))
+                    if let Some(blob) = parse_inline_image_blob(url) {
+                        Part {
+                            inline_data: Some(blob),
+                            ..Default::default()
                         }
+                    } else if url.starts_with("data:") {
+                        Part::text(format!("[invalid image: {url}]"))
                     } else {
                         Part::text(format!("[image: {url}]"))
                     }
@@ -5723,11 +6337,22 @@ pub fn build_google_ai_studio_request(
             .collect()
     };
 
+    // Merge consecutive same-role turns (`model`: Reasoning + Assistant +
+    // BackendToolCall; `user`: ToolResult + User) so Gemini receives strictly
+    // alternating `user`/`model` turns with thought + functionCall parts in the
+    // same `model` turn.
     let mut pending_user_parts: Vec<Part> = Vec::new();
+    let mut pending_model_parts: Vec<Part> = Vec::new();
+    let mut pending_turn_meta: Option<&ProviderTurnMetaItem> = None;
 
     let flush_user_parts = |pending: &mut Vec<Part>, contents: &mut Vec<Content>| {
         if !pending.is_empty() {
             contents.push(Content::user(std::mem::take(pending)));
+        }
+    };
+    let flush_model_parts = |pending: &mut Vec<Part>, contents: &mut Vec<Content>| {
+        if !pending.is_empty() {
+            contents.push(Content::model(std::mem::take(pending)));
         }
     };
 
@@ -5737,107 +6362,167 @@ pub fn build_google_ai_studio_request(
                 system_parts.push(Part::text(s.content.as_ref().to_owned()));
             }
             ConversationItem::User(u) => {
-                flush_user_parts(&mut pending_user_parts, &mut contents);
+                flush_model_parts(&mut pending_model_parts, &mut contents);
+                pending_turn_meta = None;
                 let parts = content_parts_to_ai_studio_parts(&u.content);
-                contents.push(Content::user(parts));
+                pending_user_parts.extend(parts);
             }
             ConversationItem::Assistant(a) => {
                 flush_user_parts(&mut pending_user_parts, &mut contents);
-                let mut parts = Vec::new();
-                if !a.content.is_empty() {
-                    parts.push(Part::text(a.content.as_ref().to_owned()));
+                let turn_meta = pending_turn_meta.take();
+                let mut text_signature: Option<String> = None;
+                if let Some(meta) = turn_meta {
+                    for entry in &meta.thought_signatures {
+                        if entry.call_id.is_none() {
+                            text_signature = Some(entry.signature.clone());
+                        }
+                    }
                 }
-                for tc in &a.tool_calls {
+                if !a.content.is_empty() {
+                    pending_model_parts.push(Part {
+                        text: Some(a.content.as_ref().to_owned()),
+                        thought_signature: text_signature.take(),
+                        ..Default::default()
+                    });
+                }
+                for (tc_idx, tc) in a.tool_calls.iter().enumerate() {
                     tool_call_names.insert(tc.id.to_string(), tc.name.clone());
                     let args = serde_json::from_str(&tc.arguments).unwrap_or(serde_json::json!({}));
-                    parts.push(Part {
+                    let call_signature = turn_meta.and_then(|meta| {
+                        meta.thought_signatures
+                            .iter()
+                            .find(|e| e.call_id.as_deref() == Some(tc.id.as_ref()))
+                            .or_else(|| {
+                                (tc_idx == 0)
+                                    .then(|| {
+                                        meta.thought_signatures.iter().find(|e| e.call_id.is_none())
+                                    })
+                                    .flatten()
+                            })
+                            .map(|e| e.signature.clone())
+                    });
+                    pending_model_parts.push(Part {
                         function_call: Some(crate::google_ai_studio::FunctionCall {
                             name: tc.name.clone(),
                             args,
                             id: Some(tc.id.to_string()),
                         }),
+                        thought_signature: call_signature,
                         ..Default::default()
                     });
                 }
-                if !parts.is_empty() {
-                    contents.push(Content::model(parts));
-                }
             }
             ConversationItem::ToolResult(t) => {
+                flush_model_parts(&mut pending_model_parts, &mut contents);
+                pending_turn_meta = None;
                 let name = tool_call_names
                     .get(&t.tool_call_id)
                     .cloned()
                     .unwrap_or_else(|| t.tool_call_id.clone());
-                let response = match serde_json::from_str::<serde_json::Value>(&t.content) {
+                let mut nested_parts: Vec<Part> = Vec::new();
+                let text_body = if !t.ordered_content.is_empty() {
+                    let mut text_chunks = Vec::new();
+                    for part in &t.ordered_content {
+                        match part {
+                            CustomToolOutputContent::Text { text } => {
+                                text_chunks.push(text.as_ref());
+                            }
+                            CustomToolOutputContent::Image { url, .. } => {
+                                if let Some(blob) = parse_inline_image_blob(url) {
+                                    nested_parts.push(Part {
+                                        inline_data: Some(blob),
+                                        ..Default::default()
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    text_chunks.join("\n")
+                } else {
+                    for img in &t.images {
+                        if let ContentPart::Image { url } = img
+                            && let Some(blob) = parse_inline_image_blob(url)
+                        {
+                            nested_parts.push(Part {
+                                inline_data: Some(blob),
+                                ..Default::default()
+                            });
+                        }
+                    }
+                    t.content.as_ref().to_owned()
+                };
+                let response = match serde_json::from_str::<serde_json::Value>(&text_body) {
                     Ok(val @ serde_json::Value::Object(_)) => val,
-                    _ => serde_json::json!({ "output": t.content.as_ref() }),
+                    _ => serde_json::json!({ "output": text_body }),
                 };
                 pending_user_parts.push(Part {
                     function_response: Some(crate::google_ai_studio::FunctionResponse {
                         name,
                         response,
                         id: Some(t.tool_call_id.clone()),
+                        parts: (!nested_parts.is_empty()).then_some(nested_parts),
                     }),
                     ..Default::default()
                 });
-                for img in &t.images {
-                    if let ContentPart::Image { url } = img {
-                        if let Some(rest) = url.strip_prefix("data:") {
-                            if let Some((header, data)) = rest.split_once(',') {
-                                let mime_type = header
-                                    .strip_suffix(";base64")
-                                    .unwrap_or("image/png")
-                                    .to_string();
-                                pending_user_parts.push(Part {
-                                    inline_data: Some(Blob {
-                                        mime_type,
-                                        data: data.to_string(),
-                                    }),
-                                    ..Default::default()
-                                });
-                            }
-                        }
-                    }
-                }
             }
             ConversationItem::CustomToolOutput(output) => {
+                flush_model_parts(&mut pending_model_parts, &mut contents);
+                pending_turn_meta = None;
                 let name = output.name.clone().unwrap_or_else(|| {
                     tool_call_names
                         .get(&output.call_id)
                         .cloned()
                         .unwrap_or_else(|| output.call_id.clone())
                 });
+                let mut nested_parts: Vec<Part> = Vec::new();
+                for part in &output.content {
+                    if let CustomToolOutputContent::Image { url, .. } = part
+                        && let Some(blob) = parse_inline_image_blob(url)
+                    {
+                        nested_parts.push(Part {
+                            inline_data: Some(blob),
+                            ..Default::default()
+                        });
+                    }
+                }
                 let response = serde_json::json!({ "output": output.text_content() });
                 pending_user_parts.push(Part {
                     function_response: Some(crate::google_ai_studio::FunctionResponse {
                         name,
                         response,
                         id: Some(output.call_id.clone()),
+                        parts: (!nested_parts.is_empty()).then_some(nested_parts),
                     }),
                     ..Default::default()
                 });
             }
+            ConversationItem::BackendToolCall(BackendToolCallItem {
+                kind: BackendToolKind::ProviderTurnMeta(meta),
+            }) => {
+                pending_turn_meta = Some(meta);
+            }
             ConversationItem::BackendToolCall(b) => {
                 flush_user_parts(&mut pending_user_parts, &mut contents);
-                contents.push(Content::model(vec![Part::text(b.text_summary())]));
+                let summary = b.text_summary();
+                if !summary.is_empty() {
+                    pending_model_parts.push(Part::text(summary));
+                }
             }
             ConversationItem::Reasoning(r) => {
                 flush_user_parts(&mut pending_user_parts, &mut contents);
                 let text = reasoning_item_text(r);
                 if !text.is_empty() {
-                    contents.push(Content {
-                        role: Some("model".to_string()),
-                        parts: vec![Part {
-                            thought: Some(true),
-                            text: Some(text),
-                            ..Default::default()
-                        }],
+                    pending_model_parts.push(Part {
+                        thought: Some(true),
+                        text: Some(text),
+                        ..Default::default()
                     });
                 }
             }
         }
     }
 
+    flush_model_parts(&mut pending_model_parts, &mut contents);
     flush_user_parts(&mut pending_user_parts, &mut contents);
 
     let system_instruction = if system_parts.is_empty() {
@@ -5849,27 +6534,63 @@ pub fn build_google_ai_studio_request(
         })
     };
 
-    let tools = if req.tools.is_empty() {
-        None
-    } else {
-        Some(vec![Tool {
+    let mut tool_entries: Vec<Tool> = Vec::new();
+    let has_function_declarations = !req.tools.is_empty();
+    if has_function_declarations {
+        tool_entries.push(Tool {
             function_declarations: Some(
                 req.tools
                     .iter()
                     .map(|t| FunctionDeclaration {
                         name: t.name.clone(),
                         description: t.description.clone(),
-                        parameters: Some(t.parameters.clone()),
+                        parameters: None,
+                        parameters_json_schema: Some(t.parameters.clone()),
                     })
                     .collect(),
             ),
-        }])
-    };
+            ..Default::default()
+        });
+    }
+    let mut has_server_grounding_tools = false;
+    for hosted in &req.hosted_tools {
+        match hosted {
+            HostedTool::WebSearch { .. } => {
+                has_server_grounding_tools = true;
+                tool_entries.push(Tool {
+                    google_search: Some(serde_json::json!({})),
+                    ..Default::default()
+                });
+            }
+            HostedTool::UrlContext => {
+                has_server_grounding_tools = true;
+                tool_entries.push(Tool {
+                    url_context: Some(serde_json::json!({})),
+                    ..Default::default()
+                });
+            }
+            HostedTool::CodeExecution => {
+                has_server_grounding_tools = true;
+                tool_entries.push(Tool {
+                    code_execution: Some(serde_json::json!({})),
+                    ..Default::default()
+                });
+            }
+            HostedTool::XSearch { .. }
+            | HostedTool::ToolSearch { .. }
+            | HostedTool::ClientCustom(_) => {}
+        }
+    }
+    let tools = (!tool_entries.is_empty()).then_some(tool_entries);
 
     let tool_config = req.tool_choice.as_ref().map(|tc| ToolConfig {
         function_calling_config: Some(match tc {
             ConversationToolChoice::Auto => FunctionCallingConfig {
-                mode: Some(FunctionCallingMode::Auto),
+                mode: Some(if has_function_declarations && has_server_grounding_tools {
+                    FunctionCallingMode::Validated
+                } else {
+                    FunctionCallingMode::Auto
+                }),
                 allowed_function_names: None,
             },
             ConversationToolChoice::Required => FunctionCallingConfig {
@@ -5891,32 +6612,60 @@ pub fn build_google_ai_studio_request(
         }),
     });
 
-    let thinking_config = req.reasoning_effort.map(|effort| {
-        let budget = match effort {
-            crate::ReasoningEffort::None => Some(0),
-            crate::ReasoningEffort::Minimal => Some(1024),
-            crate::ReasoningEffort::Low => Some(2048),
-            crate::ReasoningEffort::Medium => Some(8192),
-            crate::ReasoningEffort::High
-            | crate::ReasoningEffort::Xhigh
-            | crate::ReasoningEffort::Max
-            | crate::ReasoningEffort::Ultra => Some(16384),
-        };
-        ThinkingConfig {
-            thinking_budget: budget,
-            include_thoughts: Some(true),
+    let uses_level = gemini_model_uses_thinking_level(req.model.as_deref());
+    let thinking_config = req.reasoning_effort.and_then(|effort| {
+        if uses_level {
+            let level = match effort {
+                crate::ReasoningEffort::None => return None,
+                crate::ReasoningEffort::Minimal => "MINIMAL",
+                crate::ReasoningEffort::Low => "LOW",
+                crate::ReasoningEffort::Medium => "MEDIUM",
+                crate::ReasoningEffort::High => "HIGH",
+                crate::ReasoningEffort::Xhigh
+                | crate::ReasoningEffort::Max
+                | crate::ReasoningEffort::Ultra => "XHIGH",
+            };
+            Some(ThinkingConfig {
+                thinking_budget: None,
+                thinking_level: Some(level.to_string()),
+                include_thoughts: Some(true),
+            })
+        } else {
+            let budget = match effort {
+                crate::ReasoningEffort::None => Some(0),
+                crate::ReasoningEffort::Minimal => Some(1024),
+                crate::ReasoningEffort::Low => Some(2048),
+                crate::ReasoningEffort::Medium => Some(8192),
+                crate::ReasoningEffort::High
+                | crate::ReasoningEffort::Xhigh
+                | crate::ReasoningEffort::Max
+                | crate::ReasoningEffort::Ultra => Some(16384),
+            };
+            Some(ThinkingConfig {
+                thinking_budget: budget,
+                thinking_level: None,
+                include_thoughts: Some(true),
+            })
         }
     });
+
+    let (response_mime_type, response_json_schema) = match &req.json_schema {
+        Some(schema) => (Some("application/json".to_string()), Some(schema.clone())),
+        None => (None, None),
+    };
 
     let generation_config = if req.temperature.is_some()
         || req.top_p.is_some()
         || req.max_output_tokens.is_some()
         || thinking_config.is_some()
+        || response_json_schema.is_some()
     {
         Some(GenerationConfig {
             temperature: req.temperature,
             top_p: req.top_p,
             max_output_tokens: req.max_output_tokens,
+            response_mime_type,
+            response_json_schema,
             thinking_config,
             ..Default::default()
         })
@@ -5931,6 +6680,8 @@ pub fn build_google_ai_studio_request(
         tool_config,
         generation_config,
         safety_settings: None,
+        cached_content: None,
+        service_tier: req.service_tier.clone(),
     }
 }
 
@@ -5984,7 +6735,7 @@ impl From<crate::google_ai_studio::GenerateContentResponse> for ConversationResp
             prompt_tokens: u.prompt_token_count.unwrap_or(0),
             completion_tokens: u.candidates_token_count.unwrap_or(0),
             total_tokens: u.total_token_count.unwrap_or(0),
-            reasoning_tokens: 0,
+            reasoning_tokens: u.thoughts_token_count.unwrap_or(0),
             cached_prompt_tokens: u.cached_content_token_count.unwrap_or(0),
             cache_creation_prompt_tokens: 0,
         });
@@ -6148,6 +6899,8 @@ mod google_ai_studio_tests {
         let decls = tools[0].function_declarations.as_ref().unwrap();
         assert_eq!(decls.len(), 1);
         assert_eq!(decls[0].name, "bash");
+        assert!(decls[0].parameters.is_none());
+        assert!(decls[0].parameters_json_schema.is_some());
 
         // Tool config
         let tool_config = mapped.tool_config.expect("tool_config present");
@@ -6184,14 +6937,18 @@ mod google_ai_studio_tests {
                 finish_reason: Some(FinishReason::Stop),
                 finish_message: None,
                 index: Some(0),
+                grounding_metadata: None,
             }],
             usage_metadata: Some(UsageMetadata {
                 prompt_token_count: Some(15),
                 candidates_token_count: Some(25),
                 total_token_count: Some(40),
                 cached_content_token_count: Some(5),
+                thoughts_token_count: Some(7),
+                tool_use_prompt_token_count: None,
             }),
             model_version: Some("gemini-2.5-flash".to_string()),
+            prompt_feedback: None,
         };
 
         let resp = ConversationResponse::from(wire);
@@ -6206,7 +6963,98 @@ mod google_ai_studio_tests {
         assert_eq!(usage.prompt_tokens, 15);
         assert_eq!(usage.completion_tokens, 25);
         assert_eq!(usage.total_tokens, 40);
+        assert_eq!(usage.reasoning_tokens, 7);
         assert_eq!(usage.cached_prompt_tokens, 5);
+    }
+
+    #[test]
+    fn build_request_merges_turns_and_round_trips_thought_signature_and_thinking_level() {
+        let mut request = ConversationRequest {
+            model: Some("gemini-4-neon".to_string()),
+            items: vec![
+                ConversationItem::user("Inspect the image"),
+                ConversationItem::Reasoning(synthesized_reasoning_item("thinking first")),
+                ConversationItem::BackendToolCall(BackendToolCallItem {
+                    kind: BackendToolKind::ProviderTurnMeta(ProviderTurnMetaItem {
+                        id: "meta_1".to_string(),
+                        provider: crate::ModelProvider::Gemini,
+                        phase: None,
+                        thought_signatures: vec![ThoughtSignatureEntry {
+                            call_id: Some("call_1".to_string()),
+                            part_index: None,
+                            signature: "sig_abc123".to_string(),
+                        }],
+                        reasoning_details: Vec::new(),
+                        annotations: Vec::new(),
+                    }),
+                }),
+                ConversationItem::Assistant(AssistantItem {
+                    content: Arc::<str>::from(""),
+                    tool_calls: vec![ToolCall {
+                        id: Arc::<str>::from("call_1"),
+                        name: "read_file".to_string(),
+                        arguments: Arc::<str>::from(r#"{"path":"a.rs"}"#),
+                    }],
+                    model_id: Some("gemini-4-neon".to_string()),
+                    model_fingerprint: None,
+                    reasoning_effort: None,
+                }),
+                ConversationItem::tool_result("call_1", r#"{"ok":true}"#),
+                ConversationItem::user("And also check b.rs"),
+            ],
+            tools: vec![ToolSpec {
+                name: "read_file".to_string(),
+                description: Some("Read file".to_string()),
+                parameters: serde_json::json!({
+                    "type": "object",
+                    "additionalProperties": false
+                }),
+            }],
+            hosted_tools: vec![HostedTool::web_search(None), HostedTool::UrlContext],
+            tool_choice: Some(ConversationToolChoice::Auto),
+            reasoning_effort: Some(ReasoningEffort::Xhigh),
+            json_schema: Some(serde_json::json!({ "type": "object" })),
+            ..Default::default()
+        };
+        request.service_tier = Some("PRIORITY".to_string());
+
+        let mapped = build_google_ai_studio_request(&request);
+        // Consecutive Reasoning + Assistant merged into 1 model turn;
+        // consecutive ToolResult + User merged into 1 user turn.
+        assert_eq!(mapped.contents.len(), 3);
+        assert_eq!(mapped.contents[1].role.as_deref(), Some("model"));
+        assert_eq!(mapped.contents[1].parts.len(), 2);
+        assert_eq!(mapped.contents[1].parts[0].thought, Some(true));
+        assert_eq!(
+            mapped.contents[1].parts[1].thought_signature.as_deref(),
+            Some("sig_abc123")
+        );
+        assert_eq!(mapped.contents[2].role.as_deref(), Some("user"));
+        assert_eq!(mapped.contents[2].parts.len(), 2);
+
+        let tools = mapped.tools.expect("tools present");
+        assert_eq!(tools.len(), 3);
+        assert!(tools[1].google_search.is_some());
+        assert!(tools[2].url_context.is_some());
+        assert_eq!(
+            mapped
+                .tool_config
+                .unwrap()
+                .function_calling_config
+                .unwrap()
+                .mode,
+            Some(FunctionCallingMode::Validated)
+        );
+        let gen_cfg = mapped.generation_config.unwrap();
+        assert_eq!(
+            gen_cfg.response_mime_type.as_deref(),
+            Some("application/json")
+        );
+        assert!(gen_cfg.response_json_schema.is_some());
+        let thinking = gen_cfg.thinking_config.unwrap();
+        assert_eq!(thinking.thinking_level.as_deref(), Some("XHIGH"));
+        assert!(thinking.thinking_budget.is_none());
+        assert_eq!(mapped.service_tier.as_deref(), Some("PRIORITY"));
     }
 }
 
@@ -7799,6 +8647,7 @@ mod tests {
             role: Role::Assistant,
             content: Some("Hello, world!".to_string()),
             reasoning_content: None,
+            reasoning_details: Vec::new(),
             tool_calls: vec![],
             tool_call_id: None,
             citations: None,
@@ -7813,6 +8662,7 @@ mod tests {
             role: Role::Assistant,
             content: Some("The answer is 42.".to_string()),
             reasoning_content: Some("Let me think step by step...".to_string()),
+            reasoning_details: Vec::new(),
             tool_calls: vec![],
             tool_call_id: None,
             citations: None,
@@ -7833,6 +8683,7 @@ mod tests {
             role: Role::Assistant,
             content: None,
             reasoning_content: None,
+            reasoning_details: Vec::new(),
             tool_calls: vec![ToolCallResponse {
                 id: "call_123".to_string(),
                 kind: "function".to_string(),
@@ -7840,6 +8691,7 @@ mod tests {
                     name: "read_file".to_string(),
                     arguments: r#"{"path": "/foo.txt"}"#.to_string(),
                 },
+                extra_content: None,
             }],
             tool_call_id: None,
             citations: None,
@@ -9127,7 +9979,7 @@ mod tests {
             (crate::ReasoningEffort::Low, "low"),
             (crate::ReasoningEffort::Medium, "medium"),
             (crate::ReasoningEffort::High, "high"),
-            (crate::ReasoningEffort::Xhigh, "max"),
+            (crate::ReasoningEffort::Xhigh, "xhigh"),
             (crate::ReasoningEffort::Max, "max"),
             (crate::ReasoningEffort::Ultra, "max"),
         ] {
@@ -9146,6 +9998,95 @@ mod tests {
                 "{variant:?} should auto-pair thinking.type=adaptive; got: {json:#}",
             );
         }
+    }
+
+    #[test]
+    fn reasoning_origin_encoding_and_cross_provider_sanitization() {
+        let stamped = encode_reasoning_origin_id(
+            crate::ModelProvider::Codex,
+            crate::ApiBackend::Responses,
+            "rs_abc",
+        );
+        assert_eq!(
+            decode_reasoning_origin_id(&stamped),
+            (
+                Some(crate::ModelProvider::Codex),
+                Some(crate::ApiBackend::Responses),
+                "rs_abc"
+            )
+        );
+        // Re-encoding is idempotent.
+        assert_eq!(
+            encode_reasoning_origin_id(
+                crate::ModelProvider::Codex,
+                crate::ApiBackend::Responses,
+                &stamped
+            ),
+            stamped
+        );
+        assert_eq!(strip_reasoning_origin_id(&stamped), "rs_abc");
+        // Legacy ID without prefix decodes as unknown origin.
+        assert_eq!(
+            decode_reasoning_origin_id("rs_legacy"),
+            (None, None, "rs_legacy")
+        );
+
+        // Cross-provider Responses sanitization drops foreign encrypted_content.
+        let mut req = ConversationRequest::from_items(vec![
+            ConversationItem::user("hello"),
+            ConversationItem::Reasoning(rs::ReasoningItem {
+                id: stamped.clone(),
+                summary: Vec::new(),
+                content: None,
+                encrypted_content: Some("enc_codex_blob".to_string()),
+                status: None,
+            }),
+            ConversationItem::BackendToolCall(BackendToolCallItem {
+                kind: BackendToolKind::ProviderTurnMeta(ProviderTurnMetaItem {
+                    id: "meta_codex".to_string(),
+                    provider: crate::ModelProvider::Codex,
+                    phase: Some(AssistantMessagePhase::Commentary),
+                    thought_signatures: Vec::new(),
+                    reasoning_details: vec![
+                        serde_json::json!({"type": "reasoning.text", "text": "t"}),
+                    ],
+                    annotations: Vec::new(),
+                }),
+            }),
+            ConversationItem::assistant("working on it"),
+        ]);
+
+        // For Codex, encrypted_content and phase survive.
+        let mut for_codex = req.clone();
+        for_codex.sanitize_for_responses_provider(crate::ModelProvider::Codex);
+        let codex_wire = rs::CreateResponse::from(&for_codex);
+        let rs::InputParam::Items(items) = codex_wire.input else {
+            panic!("expected items");
+        };
+        assert_eq!(items.len(), 3); // user, reasoning (with stripped raw id), assistant
+        let replacements = for_codex.raw_responses_input_replacements(crate::ModelProvider::Codex);
+        assert_eq!(replacements.len(), 1);
+        assert_eq!(replacements[0].input_item_index, 2);
+        assert_eq!(replacements[0].value["phase"], "commentary");
+
+        // For xAI, foreign Codex encrypted-only reasoning is dropped completely
+        // and Codex phase is not injected.
+        req.sanitize_for_responses_provider(crate::ModelProvider::Xai);
+        assert!(
+            req.items
+                .iter()
+                .all(|i| !matches!(i, ConversationItem::Reasoning(_)))
+        );
+        assert!(
+            req.raw_responses_input_replacements(crate::ModelProvider::Xai)
+                .is_empty()
+        );
+
+        // Messages builder skips Responses-origin reasoning too.
+        let msgs_req = build_messages_request(&for_codex);
+        let msgs_json = serde_json::to_value(&msgs_req).unwrap();
+        let blocks = msgs_json["messages"][1]["content"].as_array().unwrap();
+        assert!(blocks.iter().all(|b| b["type"] != "thinking"));
     }
 
     #[test]

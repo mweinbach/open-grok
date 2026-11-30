@@ -235,6 +235,9 @@ pub fn is_size_overflow_error_code(code: &str) -> bool {
     is_byte_size_overflow_error_code(code)
         || code.eq_ignore_ascii_case("exceed_context_size_error")
         || code.eq_ignore_ascii_case("context_length_exceeded")
+        || code.eq_ignore_ascii_case("model_context_window_exceeded")
+        || code.eq_ignore_ascii_case("hosted_request_unprocessable")
+        || code == "1261"
 }
 
 /// 413-style subset of [`is_size_overflow_error_code`]: byte-or-count caps where stripping inline images may shrink the request under the limit.
@@ -243,6 +246,31 @@ fn is_byte_size_overflow_error_code(code: &str) -> bool {
     code.parse::<u16>() == Ok(StatusCode::PAYLOAD_TOO_LARGE.as_u16())
         || code.eq_ignore_ascii_case("payload_too_large")
         || code.eq_ignore_ascii_case("request_too_large")
+}
+
+/// Deterministic provider quota / billing / paused-model error codes that must
+/// fail fast rather than burning retry backoff.
+pub fn is_non_retryable_quota_or_pause_code(code: &str) -> bool {
+    code.eq_ignore_ascii_case("exceeded_current_quota_error")
+        || code.eq_ignore_ascii_case("hosted_model_paused")
+        || matches!(
+            code,
+            "1113"
+                | "1308"
+                | "1309"
+                | "1310"
+                | "1311"
+                | "1312"
+                | "1313"
+                | "1314"
+                | "1315"
+                | "1316"
+                | "1317"
+                | "1318"
+                | "1319"
+                | "1320"
+                | "1321"
+        )
 }
 
 /// A wire `error.code`, parsed once at the boundary so classification compares variants instead of strings.
@@ -263,6 +291,7 @@ impl ApiErrorCode {
     pub fn parse(code: &str) -> Self {
         match code {
             INVALID_IMAGE_ERROR_CODE => Self::InvalidImage,
+            c if c.eq_ignore_ascii_case("invalid_image_url") => Self::InvalidImage,
             c if is_size_overflow_error_code(c) => Self::ContextOverflow(c.to_string()),
             _ => Self::Other(code.to_string()),
         }
@@ -272,6 +301,14 @@ impl ApiErrorCode {
         match self {
             Self::InvalidImage => INVALID_IMAGE_ERROR_CODE,
             Self::ContextOverflow(code) | Self::Other(code) => code,
+        }
+    }
+
+    /// `true` for deterministic quota/billing/paused-model wire codes.
+    pub fn is_non_retryable_quota_or_pause(&self) -> bool {
+        match self {
+            Self::Other(code) => is_non_retryable_quota_or_pause_code(code),
+            Self::InvalidImage | Self::ContextOverflow(_) => false,
         }
     }
 
@@ -443,6 +480,9 @@ impl SamplingError {
             } if matches!(status.as_u16(), 400 | 500) => {
                 *error_code == Some(ApiErrorCode::InvalidImage)
                     || message.contains("Could not process image")
+                    || message
+                        .to_ascii_lowercase()
+                        .contains("unsupported image url")
                     || is_codex_invalid_image_url_error(message)
                     || message.contains(IMAGE_CONTENT_PATH_MARKER)
             }
@@ -468,9 +508,37 @@ impl SamplingError {
             SamplingError::InvalidConfiguration(_) => false,
             SamplingError::Http(err) => is_retryable_reqwest(err),
             SamplingError::Serialization(_) => false,
-            SamplingError::Api { status, .. } => is_retryable_api_status(*status),
+            SamplingError::Api {
+                status,
+                message,
+                error_code,
+                retry_after_secs,
+                ..
+            } => {
+                if error_code
+                    .as_ref()
+                    .is_some_and(ApiErrorCode::is_non_retryable_quota_or_pause)
+                {
+                    return false;
+                }
+                // OpenCode Go reports transient upstream pool outages as 403
+                // "Upstream request failed: Endpoint is unavailable.".
+                if *status == StatusCode::FORBIDDEN
+                    && message.contains("Upstream request failed: Endpoint is unavailable.")
+                {
+                    return true;
+                }
+                // OpenRouter returns HTTP 402 with Retry-After for temporary
+                // in-flight budget contention.
+                if *status == StatusCode::PAYMENT_REQUIRED && retry_after_secs.is_some() {
+                    return true;
+                }
+                is_retryable_api_status(*status)
+            }
             SamplingError::EventStreamError(_) => true,
-            SamplingError::StreamError { .. } => true,
+            SamplingError::StreamError { code, .. } => !code
+                .as_ref()
+                .is_some_and(ApiErrorCode::is_non_retryable_quota_or_pause),
             SamplingError::IdleTimeout { .. } => false,
             SamplingError::EmptyResponse { .. } => true,
             SamplingError::MaxTokensTruncation => false,
@@ -591,8 +659,20 @@ impl SamplingError {
     ///   request-content-caused, not transient.
     /// - Context-length overflow — deterministic; re-sending the same
     ///   payload always fails.
+    /// - Deterministic provider quota / billing / paused-model wire codes.
     pub fn is_retry_vetoed(&self) -> bool {
-        self.should_retry_header() == Some(false) || self.is_context_length_error()
+        let non_retryable_code = match self {
+            SamplingError::Api { error_code, .. } => error_code
+                .as_ref()
+                .is_some_and(ApiErrorCode::is_non_retryable_quota_or_pause),
+            SamplingError::StreamError { code, .. } => code
+                .as_ref()
+                .is_some_and(ApiErrorCode::is_non_retryable_quota_or_pause),
+            _ => false,
+        };
+        self.should_retry_header() == Some(false)
+            || self.is_context_length_error()
+            || non_retryable_code
     }
 }
 
@@ -623,6 +703,24 @@ impl From<serde_json::Error> for SamplingError {
     }
 }
 
+/// Wire `error.code` accepted as either a JSON string or integer (OpenRouter
+/// and Z AI emit numeric codes such as `402`, `502`, `1261`).
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum ErrorCodeWire {
+    Str(String),
+    Int(i64),
+}
+
+impl ErrorCodeWire {
+    fn into_string(self) -> String {
+        match self {
+            Self::Str(s) => s,
+            Self::Int(n) => n.to_string(),
+        }
+    }
+}
+
 /// OpenAI-standard provider error format: `{"error": {"message": "...", "type": "...", "code": "..."}}`.
 #[derive(Debug, Deserialize)]
 struct ErrorResponse {
@@ -635,7 +733,7 @@ struct ErrorBody {
     #[serde(rename = "type")]
     kind: Option<String>,
     #[serde(default)]
-    code: Option<String>,
+    code: Option<ErrorCodeWire>,
 }
 
 /// Flat error from the Grok proxy/gateway: `{"code": "...", "error": "..."}`.
@@ -643,7 +741,7 @@ struct ErrorBody {
 struct FlatErrorResponse {
     error: String,
     #[serde(default)]
-    code: Option<String>,
+    code: Option<ErrorCodeWire>,
 }
 
 /// Fields extracted from an error payload by [`try_parse_error`].
@@ -659,24 +757,25 @@ struct ParsedError {
 /// Extract the error fields from either error format.
 fn try_parse_error(data: &str) -> Option<ParsedError> {
     if let Ok(resp) = serde_json::from_str::<ErrorResponse>(data) {
+        let raw_code = resp.error.code.map(ErrorCodeWire::into_string);
         return Some(ParsedError {
             error_type: resp.error.kind.unwrap_or_else(|| "unknown".to_string()),
             message: resp
                 .error
                 .message
                 .unwrap_or_else(|| "unknown error".to_string()),
-            code: resp.error.code.as_deref().map(ApiErrorCode::parse),
+            code: raw_code.as_deref().map(ApiErrorCode::parse),
         });
     }
     if let Ok(flat) = serde_json::from_str::<FlatErrorResponse>(data) {
-        let code = flat
-            .code
+        let raw_code = flat.code.map(ErrorCodeWire::into_string);
+        let code = raw_code
             .as_deref()
             .map(ApiErrorCode::parse)
             .filter(|c| !matches!(c, ApiErrorCode::Other(_)));
         return Some(ParsedError {
             code,
-            error_type: flat.code.unwrap_or_else(|| "server_error".to_string()),
+            error_type: raw_code.unwrap_or_else(|| "server_error".to_string()),
             message: flat.error,
         });
     }
