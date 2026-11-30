@@ -231,6 +231,13 @@ impl OpenCodeGoModelsClient {
             if id.is_empty() {
                 continue;
             }
+            if wire
+                .model_type
+                .as_deref()
+                .is_some_and(|kind| !kind.eq_ignore_ascii_case("chat"))
+            {
+                continue;
+            }
             let Some(metadata) = provider.models.get(id) else {
                 warnings.push(format!(
                     "OpenCode Go model `{id}` has no models.dev metadata"
@@ -242,7 +249,9 @@ impl OpenCodeGoModelsClient {
                 .as_ref()
                 .and_then(|provider| provider.npm.as_deref())
                 .unwrap_or(provider.npm.as_str());
-            let Some((api_backend, auth_scheme)) = protocol_for_sdk(sdk) else {
+            let Some((api_backend, auth_scheme)) =
+                protocol_from_live_api(&wire).or_else(|| protocol_for_sdk(sdk))
+            else {
                 warnings.push(format!(
                     "OpenCode Go model `{id}` uses unsupported SDK metadata `{sdk}`"
                 ));
@@ -252,19 +261,26 @@ impl OpenCodeGoModelsClient {
             let mut info = ModelInfo::fallback(&key);
             info.id = Some(key.clone());
             info.model = id.to_owned();
-            info.base_url = self.base_url.trim_end_matches('/').to_owned();
+            info.base_url = live_protocol_base_url(&wire, api_backend)
+                .unwrap_or_else(|| self.base_url.trim_end_matches('/').to_owned());
             info.name = Some(metadata.name.clone().unwrap_or_else(|| id.to_owned()));
             info.description = metadata.description.clone();
             info.api_backend = api_backend;
             info.auth_scheme = auth_scheme;
             info.provider = ModelProvider::OpenCodeGo;
             info.tool_mode = Some(ToolMode::Direct);
-            info.context_window = metadata
+            info.context_window = wire
                 .limit
                 .as_ref()
                 .and_then(|limit| limit.context)
+                .or_else(|| metadata.limit.as_ref().and_then(|limit| limit.context))
                 .and_then(NonZeroU64::new)
                 .unwrap_or_else(|| NonZeroU64::new(200_000).expect("non-zero fallback"));
+            info.max_completion_tokens = wire
+                .limit
+                .as_ref()
+                .and_then(|limit| limit.output)
+                .or_else(|| metadata.limit.as_ref().and_then(|limit| limit.output));
             info.supported_in_api = true;
             let efforts = reasoning_efforts_from_metadata(metadata);
             info.supports_reasoning_effort = !efforts.is_empty();
@@ -309,6 +325,46 @@ fn protocol_for_sdk(sdk: &str) -> Option<(ApiBackend, AuthScheme)> {
         }
         _ => None,
     }
+}
+
+fn protocol_from_api_key(key: &str) -> Option<(ApiBackend, AuthScheme)> {
+    match key {
+        "chat-completions" => Some((ApiBackend::ChatCompletions, AuthScheme::Bearer)),
+        "messages" => Some((ApiBackend::Messages, AuthScheme::XApiKey)),
+        "responses" => Some((ApiBackend::ChatCompletions, AuthScheme::Bearer)),
+        _ => None,
+    }
+}
+
+fn protocol_from_live_api(wire: &OpenCodeGoWireModel) -> Option<(ApiBackend, AuthScheme)> {
+    if let Some(recommended) = wire.recommended_api.as_deref()
+        && let Some(protocol) = protocol_from_api_key(recommended)
+    {
+        return Some(protocol);
+    }
+    let api = wire.api.as_ref()?;
+    for key in ["chat-completions", "messages", "responses"] {
+        if api.contains_key(key) {
+            return protocol_from_api_key(key);
+        }
+    }
+    None
+}
+
+fn live_protocol_base_url(wire: &OpenCodeGoWireModel, backend: ApiBackend) -> Option<String> {
+    let api = wire.api.as_ref()?;
+    let key = match backend {
+        ApiBackend::Messages => "messages",
+        ApiBackend::ChatCompletions => api
+            .contains_key("chat-completions")
+            .then_some("chat-completions")
+            .or(Some("responses"))?,
+        ApiBackend::Responses | ApiBackend::GoogleAiStudio => return None,
+    };
+    let url = api.get(key)?.base_url.as_deref()?.trim();
+    let parsed = Url::parse(url).ok()?;
+    (parsed.scheme() == "https" && parsed.host_str() == Some("opencode.ai"))
+        .then(|| url.trim_end_matches('/').to_owned())
 }
 
 /// Effort menu from models.dev `reasoning_options`.
@@ -381,9 +437,32 @@ struct OpenCodeGoModelsResponse {
     data: Vec<OpenCodeGoWireModel>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 struct OpenCodeGoWireModel {
+    #[serde(default)]
     id: String,
+    #[serde(default, rename = "type")]
+    model_type: Option<String>,
+    #[serde(default)]
+    recommended_api: Option<String>,
+    #[serde(default)]
+    api: Option<IndexMap<String, OpenCodeGoLiveApi>>,
+    #[serde(default)]
+    limit: Option<OpenCodeGoLiveLimit>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct OpenCodeGoLiveApi {
+    #[serde(default)]
+    base_url: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct OpenCodeGoLiveLimit {
+    #[serde(default)]
+    context: Option<u64>,
+    #[serde(default)]
+    output: Option<u32>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -435,8 +514,8 @@ struct ModelsDevModelProvider {
 struct ModelsDevLimit {
     #[serde(default)]
     context: Option<u64>,
-    #[serde(default, rename = "output")]
-    _output: Option<u64>,
+    #[serde(default)]
+    output: Option<u32>,
 }
 
 #[cfg(test)]
@@ -470,7 +549,7 @@ mod tests {
                         provider: None,
                         limit: Some(ModelsDevLimit {
                             context: Some(256_000),
-                            _output: Some(1_000_000),
+                            output: Some(1_000_000),
                         }),
                         reasoning: None,
                         reasoning_options: None,
@@ -486,7 +565,7 @@ mod tests {
                         }),
                         limit: Some(ModelsDevLimit {
                             context: Some(200_000),
-                            _output: Some(500_000),
+                            output: Some(500_000),
                         }),
                         reasoning: None,
                         reasoning_options: None,
@@ -499,12 +578,15 @@ mod tests {
                 data: vec![
                     OpenCodeGoWireModel {
                         id: "chat-model".to_owned(),
+                        ..Default::default()
                     },
                     OpenCodeGoWireModel {
                         id: "messages-model".to_owned(),
+                        ..Default::default()
                     },
                     OpenCodeGoWireModel {
                         id: "unknown".to_owned(),
+                        ..Default::default()
                     },
                 ],
             },
@@ -523,13 +605,13 @@ mod tests {
         );
         assert_eq!(
             entries["opencode-go:chat-model"].info.max_completion_tokens,
-            None
+            Some(1_000_000)
         );
         assert_eq!(
             entries["opencode-go:messages-model"]
                 .info
                 .max_completion_tokens,
-            None
+            Some(500_000)
         );
         assert_eq!(catalog.warnings().len(), 1);
         assert!(
@@ -792,6 +874,7 @@ mod tests {
             OpenCodeGoModelsResponse {
                 data: vec![OpenCodeGoWireModel {
                     id: "reasoning-model".to_owned(),
+                    ..Default::default()
                 }],
             },
             &provider,

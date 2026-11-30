@@ -32,24 +32,26 @@ const DEFAULT_MAX_OUTPUT_TOKENS: u32 = 32_768;
 /// caller's own verified deployments; those appear only in the dynamic
 /// catalog.
 const FALLBACK_MODEL_IDS: &[&str] = &[
-    "deepseek-v4-flash",
-    "nemotron-3-5-lightning-30b",
-    "qwen3-8-2-4t-a95b",
+    "glm-5-3-flash",
+    "glm-5-3",
+    "deepseek-v4-1-flash-1017",
+    "deepseek-v4-1-flash",
     "qwen3-8-27b",
+    "nemotron-3-5-lightning-30b",
+    "ornith-1-5-35b",
+    "kimi-k3-1-pro",
+    "rightnow-writing-1",
 ];
-
-/// Hosted models that reason by default. Unknown live ids (workspace
-/// deployments) stay fail-closed until we know they honor `reasoning_effort`.
-const KNOWN_REASONING_MODEL_IDS: &[&str] = FALLBACK_MODEL_IDS;
-
-/// The one listed hosted model that refuses `reasoning_effort: "none"`.
-const ALWAYS_REASONING_MODEL_IDS: &[&str] = &["qwen3-8-2-4t-a95b"];
 
 pub fn is_trusted_api_base_url(base_url: &str) -> bool {
     let Ok(url) = Url::parse(base_url) else {
         return false;
     };
-    url.scheme() == "https" && url.host_str() == Some("api.runinfra.ai")
+    url.scheme() == "https"
+        && matches!(
+            url.host_str(),
+            Some("api.runinfra.ai" | "api.rightnowai.co")
+        )
 }
 
 pub fn api_base_url() -> String {
@@ -108,30 +110,31 @@ fn credential_fingerprint(api_key: &str) -> String {
     blake3::hash(api_key.as_bytes()).to_hex().to_string()
 }
 
-fn is_known_reasoning_model(model_id: &str) -> bool {
-    let lower = model_id.to_ascii_lowercase();
-    KNOWN_REASONING_MODEL_IDS.iter().any(|id| lower == *id)
-}
-
-fn disables_reasoning_unsupported(model_id: &str) -> bool {
-    let lower = model_id.to_ascii_lowercase();
-    ALWAYS_REASONING_MODEL_IDS.iter().any(|id| lower == *id)
-}
-
 fn curated_limits(model_id: &str) -> (u64, u32) {
-    let lower = model_id.to_ascii_lowercase();
-    if lower == "deepseek-v4-flash" {
-        return (1_048_576, DEFAULT_MAX_OUTPUT_TOKENS);
+    match model_id {
+        "glm-5-3-flash" => (1_048_576, 65_536),
+        "glm-5-3" => (1_048_576, 16_384),
+        "deepseek-v4-1-flash-1017" => (1_048_576, 16_384),
+        "deepseek-v4-1-flash" => (1_048_576, 32_768),
+        "qwen3-8-27b" | "nemotron-3-5-lightning-30b" | "ornith-1-5-35b" => {
+            (DEFAULT_CONTEXT_WINDOW, 16_384)
+        }
+        "kimi-k3-1-pro" | "rightnow-writing-1" => (1_048_576, 16_384),
+        _ => (DEFAULT_CONTEXT_WINDOW, DEFAULT_MAX_OUTPUT_TOKENS),
     }
-    (DEFAULT_CONTEXT_WINDOW, DEFAULT_MAX_OUTPUT_TOKENS)
 }
 
 fn display_name(model_id: &str) -> String {
     match model_id {
-        "deepseek-v4-flash" => "DeepSeek V4 Flash".to_owned(),
-        "nemotron-3-5-lightning-30b" => "Nemotron 3.5 Lightning 30B".to_owned(),
-        "qwen3-8-2-4t-a95b" => "Qwen3.8 2.4T A95B".to_owned(),
+        "glm-5-3-flash" => "GLM 5.3 Flash".to_owned(),
+        "glm-5-3" => "GLM 5.3".to_owned(),
+        "deepseek-v4-1-flash-1017" => "DeepSeek V4.1 Flash 1017".to_owned(),
+        "deepseek-v4-1-flash" => "DeepSeek V4.1 Flash".to_owned(),
         "qwen3-8-27b" => "Qwen3.8 27B".to_owned(),
+        "nemotron-3-5-lightning-30b" => "Nemotron 3.5 Lightning 30B".to_owned(),
+        "ornith-1-5-35b" => "Ornith 1.5 35B".to_owned(),
+        "kimi-k3-1-pro" => "Kimi K3.1 Pro".to_owned(),
+        "rightnow-writing-1" => "RightNow Writing 1.0".to_owned(),
         other => other.to_owned(),
     }
 }
@@ -191,7 +194,8 @@ fn effort_option(
             ReasoningEffort::Medium => "Medium",
             ReasoningEffort::High => "High",
             ReasoningEffort::Max => "Max",
-            _ => unreachable!("RunInfra exposes only none/low/medium/high/max"),
+            ReasoningEffort::Xhigh => "Xhigh",
+            _ => "Effort",
         }
         .to_owned(),
         description: Some(description.to_owned()),
@@ -199,84 +203,114 @@ fn effort_option(
     }
 }
 
-/// Effort menu for hosted RunInfra reasoning models.
-///
-/// Every public hosted model reasons by default. `none` turns thinking off
-/// except on `qwen3-8-2-4t-a95b`, which refuses that value. Intermediate
-/// values are accepted but do not change measured reasoning length; the
-/// gateway default for `deepseek-v4-flash` is `max`.
-fn runinfra_reasoning_efforts(model_id: &str) -> Vec<ReasoningEffortOption> {
-    let default = if model_id.eq_ignore_ascii_case("deepseek-v4-flash") {
-        ReasoningEffort::Max
-    } else {
-        ReasoningEffort::High
-    };
-    let mut options = Vec::new();
-    if !disables_reasoning_unsupported(model_id) {
-        options.push(effort_option(
+fn parse_runinfra_effort(token: &str) -> Option<ReasoningEffort> {
+    token.parse().ok()
+}
+
+fn curated_reasoning_efforts(model_id: &str) -> Vec<ReasoningEffortOption> {
+    match model_id {
+        "glm-5-3-flash" | "glm-5-3" => vec![
+            effort_option(ReasoningEffort::Low, "Faster GLM reasoning", false),
+            effort_option(ReasoningEffort::High, "Balanced GLM reasoning", false),
+            effort_option(ReasoningEffort::Max, "Maximum GLM reasoning", true),
+        ],
+        "deepseek-v4-1-flash-1017" | "deepseek-v4-1-flash" | "rightnow-writing-1" => vec![
+            effort_option(ReasoningEffort::None, "Disable extra reasoning", false),
+            effort_option(ReasoningEffort::Low, "Faster reasoning", false),
+            effort_option(ReasoningEffort::High, "Balanced reasoning", true),
+            effort_option(ReasoningEffort::Xhigh, "Extra-high reasoning", false),
+            effort_option(ReasoningEffort::Max, "Maximum reasoning", false),
+        ],
+        "qwen3-8-27b" => vec![
+            effort_option(ReasoningEffort::None, "Disable extra reasoning", false),
+            effort_option(ReasoningEffort::Low, "Faster reasoning", false),
+            effort_option(ReasoningEffort::Medium, "Balanced reasoning", false),
+            effort_option(ReasoningEffort::Xhigh, "Extra-high reasoning", true),
+        ],
+        "nemotron-3-5-lightning-30b" | "ornith-1-5-35b" => vec![effort_option(
             ReasoningEffort::None,
-            "Answer only; skip the billed reasoning stream",
-            false,
-        ));
+            "No adjustable reasoning menu; vendor default applies",
+            true,
+        )],
+        "kimi-k3-1-pro" => vec![
+            effort_option(ReasoningEffort::Low, "Faster K3 reasoning", false),
+            effort_option(ReasoningEffort::High, "Balanced K3 reasoning", false),
+            effort_option(ReasoningEffort::Max, "Maximum K3 reasoning", true),
+        ],
+        _ => Vec::new(),
     }
-    options.extend([
-        effort_option(
-            ReasoningEffort::Low,
-            "Accepted by the gateway; no measured change vs default reasoning",
-            false,
-        ),
-        effort_option(
-            ReasoningEffort::Medium,
-            "Accepted by the gateway; no measured change vs default reasoning",
-            false,
-        ),
-        effort_option(
-            ReasoningEffort::High,
-            "Default reasoning for models that do not inject max",
-            default == ReasoningEffort::High,
-        ),
-        effort_option(
-            ReasoningEffort::Max,
-            "DeepSeek V4 Flash gateway default; maximum thinking depth",
-            default == ReasoningEffort::Max,
-        ),
-    ]);
-    options
+}
+
+fn efforts_from_wire(tokens: &[String], default_token: Option<&str>) -> Vec<ReasoningEffortOption> {
+    let parsed: Vec<ReasoningEffort> = tokens
+        .iter()
+        .filter_map(|token| parse_runinfra_effort(token))
+        .collect();
+    let default = default_token
+        .and_then(parse_runinfra_effort)
+        .or_else(|| parsed.first().copied());
+    parsed
+        .into_iter()
+        .map(|value| {
+            effort_option(
+                value,
+                "Live RunInfra reasoning level",
+                Some(value) == default,
+            )
+        })
+        .collect()
 }
 
 fn model_entry(model_id: &str, base_url: &str) -> ModelEntry {
-    model_entry_with_limits(model_id, base_url, None, None)
+    model_entry_with_limits(model_id, base_url, &RuninfraWireModel::from_id(model_id))
 }
 
-fn model_entry_with_limits(
-    model_id: &str,
-    base_url: &str,
-    wire_context: Option<u64>,
-    wire_max_output: Option<u32>,
-) -> ModelEntry {
+fn model_entry_with_limits(model_id: &str, base_url: &str, wire: &RuninfraWireModel) -> ModelEntry {
     let key = format!("runinfra:{model_id}");
     let mut info = ModelInfo::fallback(&key);
     info.id = Some(key);
     info.model = model_id.to_owned();
     info.base_url = base_url.trim_end_matches('/').to_owned();
-    info.name = Some(display_name(model_id));
+    info.name = Some(
+        wire.display_name
+            .clone()
+            .filter(|name| !name.trim().is_empty())
+            .unwrap_or_else(|| display_name(model_id)),
+    );
     info.api_backend = ApiBackend::ChatCompletions;
     info.provider = ModelProvider::Runinfra;
     info.tool_mode = Some(ToolMode::Direct);
-    info.context_window = assigned_context_window(model_id, wire_context);
-    info.max_completion_tokens = Some(assigned_max_output(model_id, wire_max_output));
-    if is_known_reasoning_model(model_id) {
-        let efforts = runinfra_reasoning_efforts(model_id);
+    info.context_window = assigned_context_window(model_id, wire.context_window);
+    info.max_completion_tokens = Some(assigned_max_output(model_id, wire.max_output_tokens));
+    if let Some(bytes) = wire.max_request_bytes.and_then(NonZeroU64::new) {
+        info.max_request_bytes = Some(bytes);
+    }
+    let efforts = match wire.reasoning_efforts.as_ref() {
+        Some(tokens) if tokens.is_empty() => Vec::new(),
+        Some(tokens) => efforts_from_wire(tokens, wire.default_reasoning_effort.as_deref()),
+        None => curated_reasoning_efforts(model_id),
+    };
+    if efforts.is_empty() {
+        info.supports_reasoning_effort = false;
+        info.reasoning_effort = None;
+        info.reasoning_efforts.clear();
+        info.reasoning_effort_server_default = true;
+    } else if wire.default_reasoning_effort.is_none() && wire.reasoning_efforts.is_some() {
+        info.supports_reasoning_effort = true;
+        info.reasoning_efforts = efforts;
+        info.reasoning_effort = None;
+        info.reasoning_effort_server_default = true;
+    } else {
+        info.supports_reasoning_effort = true;
         info.reasoning_effort = efforts
             .iter()
             .find(|option| option.default)
             .map(|option| option.value);
         info.reasoning_efforts = efforts;
-        info.supports_reasoning_effort = true;
-    } else {
-        info.supports_reasoning_effort = false;
-        info.reasoning_effort = None;
-        info.reasoning_efforts.clear();
+        info.reasoning_effort_server_default = info.reasoning_effort.is_none();
+    }
+    if model_id == "rightnow-writing-1" {
+        info.tool_mode = Some(ToolMode::Direct);
     }
     info.supports_backend_search = false;
     info.supports_standalone_web_search = Some(false);
@@ -454,20 +488,11 @@ impl RuninfraModelsClient {
                 if id.is_empty() {
                     return None;
                 }
-                let wire_context = model.context_window.filter(|&value| value > 0);
-                if wire_context.is_some() {
+                if model.context_window.filter(|&value| value > 0).is_some() {
                     wire_context_present = true;
                 }
                 let key = format!("runinfra:{id}");
-                Some((
-                    key,
-                    model_entry_with_limits(
-                        &id,
-                        &self.base_url,
-                        wire_context,
-                        model.max_output_tokens,
-                    ),
-                ))
+                Some((key, model_entry_with_limits(&id, &self.base_url, &model)))
             })
             .collect();
         if entries.is_empty() {
@@ -494,21 +519,45 @@ struct RuninfraModelsResponse {
 }
 
 #[derive(Debug, Deserialize)]
+#[allow(dead_code)]
 struct RuninfraWireModel {
     id: String,
     #[serde(default)]
     context_window: Option<u64>,
     #[serde(default)]
     max_output_tokens: Option<u32>,
+    #[serde(default)]
+    reasoning_efforts: Option<Vec<String>>,
+    #[serde(default)]
+    default_reasoning_effort: Option<String>,
+    #[serde(default)]
+    input_modalities: Option<Vec<String>>,
+    #[serde(default)]
+    display_name: Option<String>,
+    #[serde(default)]
+    max_request_bytes: Option<u64>,
+    #[serde(default)]
+    tool_calling: Option<bool>,
+    #[serde(default)]
+    json_mode: Option<bool>,
+    #[serde(default)]
+    availability: Option<String>,
 }
 
 impl RuninfraWireModel {
-    #[cfg(test)]
     fn from_id(id: impl Into<String>) -> Self {
         Self {
             id: id.into(),
             context_window: None,
             max_output_tokens: None,
+            reasoning_efforts: None,
+            default_reasoning_effort: None,
+            input_modalities: None,
+            display_name: None,
+            max_request_bytes: None,
+            tool_calling: None,
+            json_mode: None,
+            availability: None,
         }
     }
 }
@@ -523,6 +572,7 @@ mod tests {
     fn trusted_hosts_are_provider_scoped() {
         assert!(is_trusted_api_base_url(RUNINFRA_API_BASE_URL));
         assert!(is_trusted_api_base_url("https://api.runinfra.ai/v1/models"));
+        assert!(is_trusted_api_base_url("https://api.rightnowai.co/v1"));
         assert!(!is_trusted_api_base_url("http://api.runinfra.ai/v1"));
         assert!(!is_trusted_api_base_url(
             "https://api.runinfra.ai.example/v1"
@@ -585,6 +635,7 @@ mod tests {
             entries["runinfra:deepseek-v4-flash"]
                 .info
                 .supports_reasoning_effort
+                == false
         );
         let deploy = &entries["runinfra:workspace-deploy"];
         assert!(!deploy.info.supports_reasoning_effort);
@@ -596,17 +647,41 @@ mod tests {
         let catalog = RuninfraModelsCatalog::fallback(RUNINFRA_API_BASE_URL);
         assert!(!catalog.is_authoritative());
         let entries = catalog.entries();
-        assert_eq!(entries.len(), 4);
-        assert!(entries.contains_key("runinfra:deepseek-v4-flash"));
-        assert!(entries.contains_key("runinfra:qwen3-8-2-4t-a95b"));
-        assert!(is_known_reasoning_model("deepseek-v4-flash"));
-        assert!(!is_known_reasoning_model("workspace-deploy"));
+        assert_eq!(entries.len(), FALLBACK_MODEL_IDS.len());
+        assert!(entries.contains_key("runinfra:glm-5-3-flash"));
+        assert!(entries.contains_key("runinfra:deepseek-v4-1-flash"));
+        assert!(!entries.contains_key("runinfra:deepseek-v4-flash"));
+        assert!(!entries.contains_key("runinfra:qwen3-8-2-4t-a95b"));
     }
 
     #[test]
-    fn deepseek_v4_flash_defaults_to_max_and_offers_none() {
+    fn glm_5_3_flash_defaults_to_max_without_none() {
         let catalog = RuninfraModelsCatalog::fallback(RUNINFRA_API_BASE_URL);
-        let flash = &catalog.entries()["runinfra:deepseek-v4-flash"];
+        let flash = &catalog.entries()["runinfra:glm-5-3-flash"];
+        let efforts: Vec<ReasoningEffort> = flash
+            .info
+            .reasoning_efforts
+            .iter()
+            .map(|option| option.value)
+            .collect();
+        assert_eq!(
+            efforts,
+            [
+                ReasoningEffort::Low,
+                ReasoningEffort::High,
+                ReasoningEffort::Max
+            ]
+        );
+        assert_eq!(flash.info.reasoning_effort, Some(ReasoningEffort::Max));
+        assert_eq!(flash.info.context_window.get(), 1_048_576);
+        assert_eq!(flash.info.max_completion_tokens, Some(65_536));
+        assert_eq!(flash.info.name.as_deref(), Some("GLM 5.3 Flash"));
+    }
+
+    #[test]
+    fn deepseek_v4_1_flash_defaults_to_high_and_offers_none() {
+        let catalog = RuninfraModelsCatalog::fallback(RUNINFRA_API_BASE_URL);
+        let flash = &catalog.entries()["runinfra:deepseek-v4-1-flash"];
         let efforts: Vec<ReasoningEffort> = flash
             .info
             .reasoning_efforts
@@ -618,38 +693,15 @@ mod tests {
             [
                 ReasoningEffort::None,
                 ReasoningEffort::Low,
-                ReasoningEffort::Medium,
                 ReasoningEffort::High,
+                ReasoningEffort::Xhigh,
                 ReasoningEffort::Max
             ]
         );
-        assert_eq!(flash.info.reasoning_effort, Some(ReasoningEffort::Max));
+        assert_eq!(flash.info.reasoning_effort, Some(ReasoningEffort::High));
         assert_eq!(flash.info.context_window.get(), 1_048_576);
         assert_eq!(flash.info.max_completion_tokens, Some(32_768));
-        assert_eq!(flash.info.name.as_deref(), Some("DeepSeek V4 Flash"));
-    }
-
-    #[test]
-    fn qwen_2_4t_cannot_disable_reasoning() {
-        let catalog = RuninfraModelsCatalog::fallback(RUNINFRA_API_BASE_URL);
-        let qwen = &catalog.entries()["runinfra:qwen3-8-2-4t-a95b"];
-        let efforts: Vec<ReasoningEffort> = qwen
-            .info
-            .reasoning_efforts
-            .iter()
-            .map(|option| option.value)
-            .collect();
-        assert_eq!(
-            efforts,
-            [
-                ReasoningEffort::Low,
-                ReasoningEffort::Medium,
-                ReasoningEffort::High,
-                ReasoningEffort::Max
-            ]
-        );
-        assert_eq!(qwen.info.reasoning_effort, Some(ReasoningEffort::High));
-        assert_eq!(qwen.info.context_window.get(), 262_144);
+        assert_eq!(flash.info.name.as_deref(), Some("DeepSeek V4.1 Flash"));
     }
 
     #[test]
@@ -658,7 +710,7 @@ mod tests {
         let catalog =
             client.catalog_from_wire(RuninfraModelsResponse { data: Vec::new() }, "catalog-key");
         assert!(!catalog.is_authoritative());
-        assert!(catalog.entries().contains_key("runinfra:deepseek-v4-flash"));
+        assert!(catalog.entries().contains_key("runinfra:glm-5-3-flash"));
     }
 
     #[test]
@@ -667,14 +719,15 @@ mod tests {
         let catalog = client.catalog_from_wire(
             RuninfraModelsResponse {
                 data: vec![RuninfraWireModel {
-                    id: "deepseek-v4-flash".to_owned(),
+                    id: "deepseek-v4-1-flash".to_owned(),
                     context_window: Some(500_000),
                     max_output_tokens: Some(16_384),
+                    ..RuninfraWireModel::from_id("deepseek-v4-1-flash")
                 }],
             },
             "catalog-key",
         );
-        let flash = &catalog.entries()["runinfra:deepseek-v4-flash"];
+        let flash = &catalog.entries()["runinfra:deepseek-v4-1-flash"];
         assert_eq!(flash.info.context_window.get(), 500_000);
         assert_eq!(flash.info.max_completion_tokens, Some(16_384));
     }
@@ -684,7 +737,7 @@ mod tests {
         let wire: RuninfraModelsResponse = serde_json::from_value(serde_json::json!({
             "object": "list",
             "data": [{
-                "id": "deepseek-v4-flash",
+                "id": "deepseek-v4-1-flash",
                 "object": "model",
                 "owned_by": "runinfra",
                 "created": 1785679270,
@@ -692,6 +745,9 @@ mod tests {
                 "max_request_bytes": 3670016,
                 "max_output_tokens": 32768,
                 "context_window": 1048576,
+                "reasoning_efforts": ["low", "high", "max"],
+                "default_reasoning_effort": "max",
+                "input_modalities": ["text", "image"],
                 "max_concurrent_requests_per_api_key": 16,
                 "max_tokens_per_minute_per_workspace": 4000000
             }]
@@ -699,9 +755,11 @@ mod tests {
         .expect("live RunInfra /models shape");
         let client = RuninfraModelsClient::with_base_url(RUNINFRA_API_BASE_URL);
         let catalog = client.catalog_from_wire(wire, "catalog-key");
-        let flash = &catalog.entries()["runinfra:deepseek-v4-flash"];
+        let flash = &catalog.entries()["runinfra:deepseek-v4-1-flash"];
         assert_eq!(flash.info.context_window.get(), 1_048_576);
         assert_eq!(flash.info.max_completion_tokens, Some(32_768));
+        assert_eq!(flash.info.max_request_bytes, NonZeroU64::new(3_670_016));
+        assert_eq!(flash.info.reasoning_effort, Some(ReasoningEffort::Max));
     }
 
     #[test]
@@ -727,7 +785,7 @@ mod tests {
                 .map(str::to_owned);
             Json(serde_json::json!({
                 "object": "list",
-                "data": [{"id": "deepseek-v4-flash", "context_window": 1048576, "max_output_tokens": 32768}]
+                "data": [{"id": "glm-5-3-flash", "context_window": 1048576, "max_output_tokens": 65536}]
             }))
         }
 
@@ -748,7 +806,7 @@ mod tests {
             capture.0.lock().expect("capture lock").as_deref(),
             Some("Bearer test-runinfra-key")
         );
-        assert!(catalog.entries().contains_key("runinfra:deepseek-v4-flash"));
+        assert!(catalog.entries().contains_key("runinfra:glm-5-3-flash"));
         assert!(catalog.is_authoritative());
     }
 
@@ -757,6 +815,6 @@ mod tests {
         let client = RuninfraModelsClient::with_base_url("http://127.0.0.1:1/v1");
         let catalog = client.query_with_fallback("test-key").await;
         assert!(!catalog.is_authoritative());
-        assert!(catalog.entries().contains_key("runinfra:deepseek-v4-flash"));
+        assert!(catalog.entries().contains_key("runinfra:glm-5-3-flash"));
     }
 }

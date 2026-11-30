@@ -10,7 +10,9 @@ use serde::{Deserialize, Serialize};
 use std::num::NonZeroU64;
 use std::time::Duration;
 use url::Url;
-use xai_grok_sampling_types::{ApiBackend, ModelProvider, ToolMode};
+use xai_grok_sampling_types::{
+    ApiBackend, ModelProvider, ReasoningEffort, ReasoningEffortOption, ToolMode,
+};
 
 pub const KIMI_PLATFORM_API_BASE_URL: &str = "https://api.moonshot.ai/v1";
 pub const KIMI_CODE_API_BASE_URL: &str = "https://api.kimi.com/coding/v1";
@@ -128,7 +130,81 @@ pub fn environment_api_key_is_configured(endpoint: KimiApiEndpoint) -> bool {
 /// K2.7 coding family. Keep this slug-based for ACP rebind paths that only see
 /// model ids after the service partition is already selected.
 pub fn is_code_model_slug(model_id: &str) -> bool {
-    matches!(model_id, "k3" | "k3-256k") || model_id.starts_with("kimi-for-coding")
+    matches!(
+        model_id,
+        "k3" | "k3-256k" | "k3.1-pro" | "k3.1-pro-highspeed"
+    ) || model_id.starts_with("kimi-for-coding")
+}
+
+fn platform_k3_family(id: &str) -> bool {
+    matches!(id, "kimi-k3" | "kimi-k3.1-pro" | "kimi-k3.1-pro-highspeed")
+        || id.starts_with("kimi-k3.1-pro")
+}
+
+struct CodeCaps {
+    window: u64,
+    default_effort: Option<ReasoningEffort>,
+}
+
+fn code_capabilities(id: &str) -> Option<CodeCaps> {
+    match id {
+        "k3.1-pro" | "k3.1-pro-highspeed" => Some(CodeCaps {
+            window: 1_048_576,
+            default_effort: Some(ReasoningEffort::High),
+        }),
+        "k3" => Some(CodeCaps {
+            window: 1_048_576,
+            default_effort: Some(ReasoningEffort::High),
+        }),
+        "k3-256k" => Some(CodeCaps {
+            window: 262_144,
+            default_effort: Some(ReasoningEffort::High),
+        }),
+        "kimi-for-coding" => Some(CodeCaps {
+            window: 1_048_576,
+            default_effort: Some(ReasoningEffort::Max),
+        }),
+        "kimi-for-coding-highspeed" => Some(CodeCaps {
+            window: 262_144,
+            default_effort: None,
+        }),
+        _ => None,
+    }
+}
+
+fn kimi_k3_family_efforts(default: ReasoningEffort) -> Vec<ReasoningEffortOption> {
+    [
+        (
+            ReasoningEffort::Low,
+            "Faster K3 reasoning",
+            default == ReasoningEffort::Low,
+        ),
+        (
+            ReasoningEffort::High,
+            "Balanced K3 reasoning",
+            default == ReasoningEffort::High,
+        ),
+        (
+            ReasoningEffort::Max,
+            "Maximum K3 reasoning",
+            default == ReasoningEffort::Max,
+        ),
+    ]
+    .into_iter()
+    .map(|(value, description, is_default)| ReasoningEffortOption {
+        id: value.as_str().to_owned(),
+        value,
+        label: match value {
+            ReasoningEffort::Low => "Low",
+            ReasoningEffort::High => "High",
+            ReasoningEffort::Max => "Max",
+            _ => unreachable!("K3 family exposes only low/high/max"),
+        }
+        .to_owned(),
+        description: Some(description.to_owned()),
+        default: is_default,
+    })
+    .collect()
 }
 
 fn stored_api_key(endpoint: KimiApiEndpoint) -> Option<String> {
@@ -293,16 +369,45 @@ impl KimiModelsClient {
         info.api_backend = ApiBackend::ChatCompletions;
         info.provider = ModelProvider::Kimi;
         info.tool_mode = Some(ToolMode::Direct);
+        let platform_k3 = self.endpoint == KimiApiEndpoint::Platform && platform_k3_family(id);
+        let fallback_window = if platform_k3 { 1_048_576 } else { 256_000 };
         info.context_window = wire
             .context_length
             .and_then(NonZeroU64::new)
-            .unwrap_or_else(|| NonZeroU64::new(256_000).expect("non-zero Kimi fallback"));
+            .unwrap_or_else(|| NonZeroU64::new(fallback_window).expect("non-zero Kimi fallback"));
         // `supports_reasoning` means the model can reason, not that it accepts
-        // the repo's adjustable `reasoning_effort` field. Embedded donor
-        // metadata supplies the one known K3 `max` option during catalog merge.
-        info.supports_reasoning_effort = false;
-        info.reasoning_efforts.clear();
-        info.reasoning_effort = None;
+        // the repo's adjustable `reasoning_effort` field. Platform K3 family
+        // still exposes the documented low/high/max menu.
+        if platform_k3 {
+            info.reasoning_efforts = kimi_k3_family_efforts(ReasoningEffort::Max);
+            info.supports_reasoning_effort = true;
+            info.reasoning_effort = Some(ReasoningEffort::Max);
+        } else if self.endpoint == KimiApiEndpoint::Code {
+            info.max_request_bytes = NonZeroU64::new(2_097_152);
+            if let Some(caps) = code_capabilities(id) {
+                if wire.context_length.is_none_or(|value| value == 0) {
+                    info.context_window =
+                        NonZeroU64::new(caps.window).expect("non-zero Code fallback");
+                }
+                if let Some(default_effort) = caps.default_effort {
+                    info.reasoning_efforts = kimi_k3_family_efforts(default_effort);
+                    info.supports_reasoning_effort = true;
+                    info.reasoning_effort = Some(default_effort);
+                } else {
+                    info.supports_reasoning_effort = false;
+                    info.reasoning_efforts.clear();
+                    info.reasoning_effort = None;
+                }
+            } else {
+                info.supports_reasoning_effort = false;
+                info.reasoning_efforts.clear();
+                info.reasoning_effort = None;
+            }
+        } else {
+            info.supports_reasoning_effort = false;
+            info.reasoning_efforts.clear();
+            info.reasoning_effort = None;
+        }
         info.supported_in_api = true;
         if wire.supports_reasoning == Some(true) {
             info.description = Some("Kimi reasoning model".to_owned());
@@ -413,7 +518,7 @@ mod tests {
     }
 
     #[test]
-    fn model_conversion_is_chat_only_and_does_not_invent_effort_support() {
+    fn platform_k3_live_catalog_gets_the_k3_effort_menu() {
         let client = KimiModelsClient::with_base_url(KIMI_API_BASE_URL, KimiApiEndpoint::Platform);
         let (id, entry) = client
             .convert_model(KimiWireModel {
@@ -427,8 +532,20 @@ mod tests {
         assert_eq!(entry.info.api_backend, ApiBackend::ChatCompletions);
         assert_eq!(entry.info.tool_mode, Some(ToolMode::Direct));
         assert_eq!(entry.info.context_window.get(), 1_048_576);
-        assert!(!entry.info.supports_reasoning_effort);
-        assert!(entry.info.reasoning_efforts.is_empty());
+        assert!(entry.info.supports_reasoning_effort);
+        assert_eq!(
+            entry
+                .info
+                .reasoning_efforts
+                .iter()
+                .map(|option| option.value)
+                .collect::<Vec<_>>(),
+            vec![
+                ReasoningEffort::Low,
+                ReasoningEffort::High,
+                ReasoningEffort::Max
+            ]
+        );
         assert_eq!(
             entry.env_key.unwrap().primary(),
             Some(KIMI_PLATFORM_API_KEY_ENV)
@@ -501,12 +618,51 @@ mod tests {
     }
 
     #[test]
+    fn code_live_k31_pro_gets_curated_effort_menu() {
+        let client = KimiModelsClient::with_base_url(KIMI_CODE_API_BASE_URL, KimiApiEndpoint::Code);
+        let (id, entry) = client
+            .convert_model(KimiWireModel {
+                id: "k3.1-pro".to_owned(),
+                context_length: Some(1_048_576),
+                supports_reasoning: Some(true),
+            })
+            .unwrap();
+        assert_eq!(id, "k3.1-pro");
+        assert_eq!(entry.info.api_backend, ApiBackend::ChatCompletions);
+        assert_eq!(entry.info.max_request_bytes, NonZeroU64::new(2_097_152));
+        assert!(entry.info.supports_reasoning_effort);
+        assert_eq!(entry.info.reasoning_effort, Some(ReasoningEffort::High));
+        assert_eq!(
+            entry.env_key.unwrap().primary(),
+            Some(KIMI_CODE_API_KEY_ENV)
+        );
+        assert!(is_code_model_slug("k3.1-pro"));
+    }
+
+    #[test]
+    fn unknown_platform_id_does_not_invent_effort_support() {
+        let client = KimiModelsClient::with_base_url(KIMI_API_BASE_URL, KimiApiEndpoint::Platform);
+        let (_, entry) = client
+            .convert_model(KimiWireModel {
+                id: "moonshot-v1-128k".to_owned(),
+                context_length: Some(128_000),
+                supports_reasoning: None,
+            })
+            .unwrap();
+        assert!(!entry.info.supports_reasoning_effort);
+        assert!(entry.info.reasoning_efforts.is_empty());
+    }
+
+    #[test]
     fn code_model_slug_classifier_covers_k3_and_k2_7_coding_family() {
         assert!(is_code_model_slug("k3"));
         assert!(is_code_model_slug("k3-256k"));
+        assert!(is_code_model_slug("k3.1-pro"));
+        assert!(is_code_model_slug("k3.1-pro-highspeed"));
         assert!(is_code_model_slug("kimi-for-coding"));
         assert!(is_code_model_slug("kimi-for-coding-highspeed"));
         assert!(!is_code_model_slug("kimi-k3"));
+        assert!(!is_code_model_slug("kimi-k3.1-pro"));
         assert!(!is_code_model_slug("grok-4.5"));
     }
 

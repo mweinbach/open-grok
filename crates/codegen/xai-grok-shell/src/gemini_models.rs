@@ -35,7 +35,17 @@ pub struct CuratedGeminiModel {
 }
 
 /// Offline defaults with known reasoning controls.
-pub const CURATED_GEMINI_MODELS: [CuratedGeminiModel; 4] = [
+pub const CURATED_GEMINI_MODELS: [CuratedGeminiModel; 6] = [
+    CuratedGeminiModel {
+        id: "gemini-4-hydrogen",
+        name: "Gemini 4 Hydrogen",
+        description: "Gemini 4 Hydrogen on Google AI Studio (includes xhigh thinking)",
+    },
+    CuratedGeminiModel {
+        id: "gemini-3.8-flash",
+        name: "Gemini 3.8 Flash",
+        description: "Gemini 3.8 Flash on Google AI Studio",
+    },
     CuratedGeminiModel {
         id: "gemini-3.7-flash",
         name: "Gemini 3.7 Flash",
@@ -123,15 +133,29 @@ pub fn catalog_key(model_id: &str) -> String {
 }
 
 pub fn supports_minimal_reasoning(model_id: &str) -> bool {
-    !matches!(model_id, "gemini-3.7-flash" | "gemini-3.1-pro-preview")
+    let lower = model_id.to_ascii_lowercase();
+    !(lower.contains("3.1-pro") || lower.contains("3.7-flash"))
 }
 
 pub fn default_reasoning_effort(model_id: &str) -> ReasoningEffort {
-    match model_id {
-        "gemini-3.5-flash-lite" => ReasoningEffort::Minimal,
-        "gemini-3.1-pro-preview" => ReasoningEffort::High,
-        _ => ReasoningEffort::Medium,
+    let lower = model_id.to_ascii_lowercase();
+    if lower.contains("3.5-flash-lite") {
+        ReasoningEffort::Minimal
+    } else if lower.contains("3.1-pro") || lower.contains("hydrogen") || lower.contains("neon") {
+        ReasoningEffort::High
+    } else {
+        ReasoningEffort::Medium
     }
+}
+
+fn offers_gemini_reasoning_menu(model_id: &str) -> bool {
+    let lower = model_id.to_ascii_lowercase();
+    lower.contains("gemini-3") || lower.contains("gemini-4")
+}
+
+fn offers_gemini_xhigh(model_id: &str) -> bool {
+    let lower = model_id.to_ascii_lowercase();
+    lower.contains("hydrogen") || lower.contains("neon")
 }
 
 fn effort_option(
@@ -147,7 +171,8 @@ fn effort_option(
             ReasoningEffort::Low => "Low",
             ReasoningEffort::Medium => "Medium",
             ReasoningEffort::High => "High",
-            _ => unreachable!("Gemini 3 menus expose only minimal/low/medium/high"),
+            ReasoningEffort::Xhigh => "xHigh",
+            _ => unreachable!("Gemini menus expose minimal/low/medium/high/xhigh"),
         }
         .to_owned(),
         description: Some(description.to_owned()),
@@ -182,6 +207,13 @@ fn gemini_reasoning_efforts(model_id: &str) -> Vec<ReasoningEffortOption> {
             default == ReasoningEffort::High,
         ),
     ]);
+    if offers_gemini_xhigh(model_id) {
+        options.push(effort_option(
+            ReasoningEffort::Xhigh,
+            "Highest thinking depth on Gemini 4",
+            default == ReasoningEffort::Xhigh,
+        ));
+    }
     options
 }
 
@@ -247,16 +279,18 @@ fn model_entry(id: &str, base_url: &str, wire: Option<&GeminiWireModel>) -> Mode
     if curated.is_some() {
         info.context_window = assigned_context_window(context);
         info.max_completion_tokens = Some(assigned_max_output(max_output));
-        info.reasoning_efforts = gemini_reasoning_efforts(id);
-        info.reasoning_effort = Some(default_reasoning_effort(id));
-        info.supports_reasoning_effort = true;
     } else {
         if let Some(limit) = context.and_then(NonZeroU64::new) {
             info.context_window = limit;
         }
         info.max_completion_tokens = max_output;
     }
-    info.supports_backend_search = false;
+    if curated.is_some() || offers_gemini_reasoning_menu(id) {
+        info.reasoning_efforts = gemini_reasoning_efforts(id);
+        info.reasoning_effort = Some(default_reasoning_effort(id));
+        info.supports_reasoning_effort = true;
+    }
+    info.supports_backend_search = true;
     info.supports_standalone_web_search = Some(false);
     info.supported_in_api = true;
     ModelEntry {
@@ -599,7 +633,7 @@ mod tests {
                 entry.info.max_completion_tokens,
                 Some(DEFAULT_MAX_OUTPUT_TOKENS)
             );
-            assert!(!entry.info.supports_backend_search);
+            assert!(entry.info.supports_backend_search);
             assert_eq!(entry.info.supports_standalone_web_search, Some(false));
             assert!(entry.info.supports_reasoning_effort);
             assert_eq!(
@@ -681,6 +715,29 @@ mod tests {
             ]
         );
         assert_eq!(pro.info.reasoning_effort, Some(ReasoningEffort::High));
+
+        let hydrogen = &entries["gemini:gemini-4-hydrogen"];
+        assert_eq!(
+            hydrogen
+                .info
+                .reasoning_efforts
+                .iter()
+                .map(|option| option.value)
+                .collect::<Vec<_>>(),
+            vec![
+                ReasoningEffort::Minimal,
+                ReasoningEffort::Low,
+                ReasoningEffort::Medium,
+                ReasoningEffort::High,
+                ReasoningEffort::Xhigh,
+            ]
+        );
+        let flash_38 = &entries["gemini:gemini-3.8-flash"];
+        assert!(flash_38.info.supports_reasoning_effort);
+        assert_eq!(
+            flash_38.info.reasoning_effort,
+            Some(ReasoningEffort::Medium)
+        );
     }
 
     #[test]
@@ -742,7 +799,7 @@ mod tests {
         assert_eq!(model.base_url, GEMINI_API_BASE_URL);
         assert_eq!(model.context_window.get(), 2_000_000);
         assert_eq!(model.max_completion_tokens, Some(40_000));
-        assert!(!model.supports_reasoning_effort);
+        assert!(model.supports_reasoning_effort);
         let known = &catalog.entries["gemini:gemini-3.7-flash"].info;
         assert!(known.supports_reasoning_effort);
         assert_eq!(known.context_window.get(), 12345);

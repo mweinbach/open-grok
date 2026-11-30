@@ -25,6 +25,7 @@ const DEEPSEEK_MODELS_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 pub struct CuratedDeepSeekModel {
     pub key: &'static str,
     pub slug: &'static str,
+    pub aliases: &'static [&'static str],
     pub name: &'static str,
     pub description: &'static str,
     pub context_window: u64,
@@ -37,6 +38,7 @@ pub const CURATED_DEEPSEEK_MODELS: [CuratedDeepSeekModel; 2] = [
     CuratedDeepSeekModel {
         key: "deepseek:deepseek-v4-pro",
         slug: "deepseek-v4-pro",
+        aliases: &[],
         name: "DeepSeek V4 Pro",
         description: "DeepSeek V4 Pro through the direct DeepSeek API",
         context_window: 1_000_000,
@@ -46,9 +48,10 @@ pub const CURATED_DEEPSEEK_MODELS: [CuratedDeepSeekModel; 2] = [
     },
     CuratedDeepSeekModel {
         key: "deepseek:deepseek-v4-flash",
-        slug: "deepseek-v4-flash",
-        name: "DeepSeek V4 Flash 0731",
-        description: "DeepSeek-V4-Flash-0731 through the direct DeepSeek Responses API",
+        slug: "deepseek-flash",
+        aliases: &["deepseek-v4-flash", "deepseek-v4-flash-vision-exp"],
+        name: "DeepSeek V4.1 Flash",
+        description: "DeepSeek V4.1 Flash (1017) through the direct DeepSeek Responses API",
         context_window: 1_000_000,
         max_output_tokens: 384_000,
         api_backend: ApiBackend::Responses,
@@ -233,7 +236,13 @@ impl DeepSeekModelsClient {
             .collect::<std::collections::HashSet<_>>();
         let entries = CURATED_DEEPSEEK_MODELS
             .iter()
-            .filter(|curated| available.contains(curated.slug))
+            .filter(|curated| {
+                available.contains(curated.slug)
+                    || curated
+                        .aliases
+                        .iter()
+                        .any(|alias| available.contains(*alias))
+            })
             .map(|curated| {
                 (
                     curated.key.to_owned(),
@@ -250,6 +259,7 @@ impl DeepSeekModelsClient {
 
 fn deepseek_reasoning_efforts() -> Vec<ReasoningEffortOption> {
     [
+        (ReasoningEffort::None, "Disable extra reasoning", false),
         (
             ReasoningEffort::Low,
             "Faster responses with lighter reasoning",
@@ -274,7 +284,8 @@ fn deepseek_reasoning_efforts() -> Vec<ReasoningEffortOption> {
             ReasoningEffort::Low => "Low",
             ReasoningEffort::High => "High",
             ReasoningEffort::Max => "Max",
-            _ => unreachable!("DeepSeek exposes only low/high/max"),
+            ReasoningEffort::None => "Off",
+            _ => unreachable!("DeepSeek exposes only none/low/high/max"),
         }
         .to_owned(),
         description: Some(description.to_owned()),
@@ -367,8 +378,8 @@ mod tests {
         assert!(!pro.info.supports_backend_search);
 
         let flash = &entries["deepseek:deepseek-v4-flash"];
-        assert_eq!(flash.info.model, "deepseek-v4-flash");
-        assert_eq!(flash.info.name.as_deref(), Some("DeepSeek V4 Flash 0731"));
+        assert_eq!(flash.info.model, "deepseek-flash");
+        assert_eq!(flash.info.name.as_deref(), Some("DeepSeek V4.1 Flash"));
         assert_eq!(flash.info.api_backend, ApiBackend::Responses);
         assert_eq!(flash.info.tool_mode, Some(ToolMode::Direct));
         assert_eq!(flash.info.context_window.get(), 1_000_000);
@@ -384,6 +395,7 @@ mod tests {
                 .map(|option| option.value)
                 .collect::<Vec<_>>(),
             vec![
+                ReasoningEffort::None,
                 ReasoningEffort::Low,
                 ReasoningEffort::High,
                 ReasoningEffort::Max,
@@ -393,6 +405,22 @@ mod tests {
             flash.env_key.as_ref().and_then(EnvKeys::primary),
             Some(DEEPSEEK_API_KEY_ENV)
         );
+    }
+
+    #[test]
+    fn flash_aliases_and_canonical_slug_both_select_the_curated_row() {
+        let client = DeepSeekModelsClient::with_base_url(DEEPSEEK_API_BASE_URL);
+        for id in ["deepseek-flash", "deepseek-v4-flash"] {
+            let catalog = client.catalog_from_wire(
+                DeepSeekModelsResponse {
+                    data: vec![DeepSeekWireModel { id: id.to_owned() }],
+                },
+                "catalog-key",
+            );
+            let flash = &catalog.entries()["deepseek:deepseek-v4-flash"];
+            assert_eq!(flash.info.model, "deepseek-flash", "wire id {id}");
+            assert!(flash.info.supports_backend_search);
+        }
     }
 
     #[test]

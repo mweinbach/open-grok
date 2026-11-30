@@ -1730,7 +1730,11 @@ impl SessionActor {
             &sampling_config.model,
             &sampling_config.model
         );
-        if sampling_config.provider == ModelProvider::Codex
+        if sampling_config
+            .provider
+            .profile()
+            .compaction
+            .is_codex_remote()
             && sampling_config.api_backend == ApiBackend::Responses
         {
             let base_instruction_count = provider_conversation

@@ -447,22 +447,24 @@ impl WebSearchSourceConfig {
         }
     }
 
-    /// The default source for `target` when nothing is selected: Codex and
-    /// Meta keep native search, while other providers use xAI web search.
+    /// The default source for `target` when nothing is selected: providers
+    /// with a hosted search dialect keep native search, while others use
+    /// xAI web search.
     pub fn default_for(target: WebSearchSourceTarget) -> WebSearchSource {
         match target {
-            WebSearchSourceTarget::Codex | WebSearchSourceTarget::Meta => WebSearchSource::Native,
+            WebSearchSourceTarget::Codex
+            | WebSearchSourceTarget::Meta
+            | WebSearchSourceTarget::DeepSeek
+            | WebSearchSourceTarget::Gemini
+            | WebSearchSourceTarget::OpenRouter => WebSearchSource::Native,
             WebSearchSourceTarget::Xai
             | WebSearchSourceTarget::KimiPlatform
             | WebSearchSourceTarget::KimiCode
             | WebSearchSourceTarget::Fireworks
-            | WebSearchSourceTarget::DeepSeek
             | WebSearchSourceTarget::Wafer
             | WebSearchSourceTarget::Zai
             | WebSearchSourceTarget::Runinfra
-            | WebSearchSourceTarget::Gemini
             | WebSearchSourceTarget::OpenCodeGo
-            | WebSearchSourceTarget::OpenRouter
             | WebSearchSourceTarget::Custom => WebSearchSource::Xai,
         }
     }
@@ -576,18 +578,18 @@ impl WebSearchCandidates {
                     WebSearchSource::Native
                 }
             }
-            WebSearchSourceTarget::Meta => WebSearchSource::Native,
+            WebSearchSourceTarget::Meta
+            | WebSearchSourceTarget::DeepSeek
+            | WebSearchSourceTarget::Gemini
+            | WebSearchSourceTarget::OpenRouter => WebSearchSource::Native,
             // The legacy Perplexity toggle is a Kimi-only alias; Fireworks
             // requires an explicit Perplexity selection.
             WebSearchSourceTarget::Xai
             | WebSearchSourceTarget::Fireworks
-            | WebSearchSourceTarget::DeepSeek
             | WebSearchSourceTarget::Wafer
             | WebSearchSourceTarget::Zai
             | WebSearchSourceTarget::Runinfra
-            | WebSearchSourceTarget::Gemini
             | WebSearchSourceTarget::OpenCodeGo
-            | WebSearchSourceTarget::OpenRouter
             | WebSearchSourceTarget::Custom => WebSearchSource::Xai,
         }
     }
@@ -657,6 +659,8 @@ impl WebSearchCandidates {
             xai_grok_sampling_types::ModelProvider::Codex
                 | xai_grok_sampling_types::ModelProvider::DeepSeek
                 | xai_grok_sampling_types::ModelProvider::Meta
+                | xai_grok_sampling_types::ModelProvider::Gemini
+                | xai_grok_sampling_types::ModelProvider::OpenRouter
         ) && !matches!(
             self.resolved_config_for(provider),
             xai_grok_tools::implementations::web_search::WebSearchConfig::Disabled
@@ -1154,6 +1158,31 @@ mod tests {
         assert_eq!(
             fg_budget(&local.to_bash_params_json(None, None)),
             Some(30_000),
+        );
+    }
+
+    #[test]
+    fn native_search_providers_default_to_hosted_search() {
+        for target in [
+            WebSearchSourceTarget::Codex,
+            WebSearchSourceTarget::Meta,
+            WebSearchSourceTarget::DeepSeek,
+            WebSearchSourceTarget::Gemini,
+            WebSearchSourceTarget::OpenRouter,
+        ] {
+            assert_eq!(
+                WebSearchSourceConfig::default_for(target),
+                WebSearchSource::Native,
+                "{target:?}"
+            );
+        }
+        assert_eq!(
+            WebSearchSourceConfig::default_for(WebSearchSourceTarget::Fireworks),
+            WebSearchSource::Xai
+        );
+        assert_eq!(
+            WebSearchSourceConfig::default_for(WebSearchSourceTarget::Custom),
+            WebSearchSource::Xai
         );
     }
 }

@@ -1017,9 +1017,9 @@ mod tests {
         assert!(state.standalone_active);
     }
 
-    /// Defaults with xAI signed in: non-Codex providers ride the xAI client
-    /// search. When one also has native search, the client tool suppresses the
-    /// duplicate hosted declaration.
+    /// Defaults with xAI signed in: providers without a hosted search dialect
+    /// ride the xAI client tool. Native-search providers keep hosted search
+    /// and do not register the xAI client tool.
     #[test]
     fn default_sources_route_xai_search_to_non_native_providers() {
         let s = state(candidates(
@@ -1033,15 +1033,17 @@ mod tests {
         assert!(!s.allowed_for_provider(ModelProvider::Codex));
         assert!(s.allowed_for_provider(ModelProvider::Kimi));
         assert!(s.allowed_for_provider(ModelProvider::Fireworks));
-        assert!(s.allowed_for_provider(ModelProvider::DeepSeek));
+        assert!(!s.allowed_for_provider(ModelProvider::DeepSeek));
         assert!(s.allowed_for_provider(ModelProvider::Wafer));
         assert!(s.allowed_for_provider(ModelProvider::Zai));
         assert!(s.allowed_for_provider(ModelProvider::Runinfra));
-        assert!(s.allowed_for_provider(ModelProvider::Gemini));
+        assert!(!s.allowed_for_provider(ModelProvider::Gemini));
         assert!(s.allowed_for_provider(ModelProvider::OpenCodeGo));
-        assert!(s.allowed_for_provider(ModelProvider::OpenRouter));
+        assert!(!s.allowed_for_provider(ModelProvider::OpenRouter));
         assert!(!s.native_hosted_web_search_suppressed(ModelProvider::Codex));
-        assert!(s.native_hosted_web_search_suppressed(ModelProvider::DeepSeek));
+        assert!(!s.native_hosted_web_search_suppressed(ModelProvider::DeepSeek));
+        assert!(!s.native_hosted_web_search_suppressed(ModelProvider::Gemini));
+        assert!(!s.native_hosted_web_search_suppressed(ModelProvider::OpenRouter));
     }
 
     /// Neither xAI nor Perplexity available: every provider falls back to

@@ -397,12 +397,16 @@ fn pending_kimi_model(
     // rebuilt partition (Platform and Code catalogs do not share slugs).
     let preferred: &[&str] = match endpoint {
         xai_grok_shell::kimi_models::KimiApiEndpoint::Code => &[
+            "k3.1-pro",
+            "k3.1-pro-highspeed",
             "k3",
             "k3-256k",
             "kimi-for-coding",
             "kimi-for-coding-highspeed",
         ],
-        xai_grok_shell::kimi_models::KimiApiEndpoint::Platform => &["kimi-k3"],
+        xai_grok_shell::kimi_models::KimiApiEndpoint::Platform => {
+            &["kimi-k3.1-pro", "kimi-k3.1-pro-highspeed", "kimi-k3"]
+        }
     };
     let keep_current = models.current.clone().filter(|id| {
         is_kimi(id)

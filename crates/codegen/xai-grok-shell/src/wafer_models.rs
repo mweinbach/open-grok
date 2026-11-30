@@ -11,7 +11,9 @@ use serde::Deserialize;
 use std::num::NonZeroU64;
 use std::time::Duration;
 use url::Url;
-use xai_grok_sampling_types::{ApiBackend, ModelProvider, ToolMode};
+use xai_grok_sampling_types::{
+    ApiBackend, ModelProvider, ReasoningEffort, ReasoningEffortOption, ToolMode,
+};
 
 pub const WAFER_API_BASE_URL: &str = "https://pass.wafer.ai/v1";
 pub const WAFER_API_BASE_URL_ENV: &str = "OPENGROK_WAFER_API_BASE_URL";
@@ -22,7 +24,7 @@ pub fn is_trusted_api_base_url(base_url: &str) -> bool {
     let Ok(url) = Url::parse(base_url) else {
         return false;
     };
-    url.scheme() == "https" && url.host_str() == Some("pass.wafer.ai")
+    url.scheme() == "https" && matches!(url.host_str(), Some("pass.wafer.ai" | "us.pass.wafer.ai"))
 }
 
 pub fn api_base_url() -> String {
@@ -89,30 +91,119 @@ fn curated_context_window(model_id: &str) -> Option<u64> {
 }
 
 fn model_entry(model_id: &str, base_url: &str) -> ModelEntry {
+    model_entry_from_wire(model_id, base_url, None)
+}
+
+fn model_entry_from_wire(
+    model_id: &str,
+    base_url: &str,
+    wire: Option<&WaferWireModel>,
+) -> ModelEntry {
     let key = format!("wafer:{model_id}");
     let mut info = ModelInfo::fallback(&key);
     info.id = Some(key);
     info.model = model_id.to_owned();
     info.base_url = base_url.trim_end_matches('/').to_owned();
-    info.name = Some(model_id.to_owned());
+    let display_name = wire
+        .and_then(|model| model.wafer.as_ref())
+        .and_then(|card| card.display_name.as_deref())
+        .map(str::trim)
+        .filter(|name| !name.is_empty());
+    info.name = Some(display_name.unwrap_or(model_id).to_owned());
     info.api_backend = ApiBackend::ChatCompletions;
     info.provider = ModelProvider::Wafer;
     info.tool_mode = Some(ToolMode::Direct);
-    info.supports_reasoning_effort = false;
-    info.reasoning_efforts.clear();
-    info.reasoning_effort = None;
     info.supports_backend_search = false;
     info.supports_standalone_web_search = Some(false);
     info.supported_in_api = true;
-    if let Some(window) = curated_context_window(model_id) {
+
+    let window = first_positive_window(
+        wire.and_then(|model| model.max_model_len),
+        wire.and_then(|model| model.wafer.as_ref().and_then(|card| card.context_length)),
+        curated_context_window(model_id),
+    );
+    if let Some(window) = window {
         info.context_window = NonZeroU64::new(window).expect("non-zero Wafer context window");
     }
+    info.max_completion_tokens = wire
+        .and_then(|model| model.wafer.as_ref())
+        .and_then(|card| card.max_output_tokens)
+        .filter(|&value| value > 0)
+        .and_then(|value| u32::try_from(value).ok());
+
+    apply_wafer_reasoning_menu(&mut info, wire);
+
     ModelEntry {
         info,
         api_key: None,
         env_key: Some(EnvKeys::single(WAFER_API_KEY_ENV)),
         auth_provider: None,
         api_base_url: None,
+    }
+}
+
+fn first_positive_window(
+    max_model_len: Option<u64>,
+    wafer_context: Option<u64>,
+    curated: Option<u64>,
+) -> Option<u64> {
+    [max_model_len, wafer_context, curated]
+        .into_iter()
+        .flatten()
+        .find(|&value| value > 0)
+}
+
+fn apply_wafer_reasoning_menu(info: &mut ModelInfo, wire: Option<&WaferWireModel>) {
+    info.supports_reasoning_effort = false;
+    info.reasoning_efforts.clear();
+    info.reasoning_effort = None;
+    let Some(card) = wire.and_then(|model| model.reasoning_effort.as_ref()) else {
+        return;
+    };
+    let mut efforts = Vec::new();
+    for token in &card.efforts {
+        let Some(value) = parse_wafer_effort(token) else {
+            continue;
+        };
+        let default = card
+            .default
+            .as_deref()
+            .is_some_and(|default| parse_wafer_effort(default) == Some(value));
+        efforts.push(ReasoningEffortOption {
+            id: value.as_str().to_owned(),
+            value,
+            label: wafer_effort_label(value).to_owned(),
+            description: None,
+            default,
+        });
+    }
+    if efforts.is_empty() {
+        return;
+    }
+    info.supports_reasoning_effort = true;
+    info.reasoning_effort_server_default = true;
+    info.reasoning_efforts = efforts;
+}
+
+fn parse_wafer_effort(token: &str) -> Option<ReasoningEffort> {
+    match token.trim().to_ascii_lowercase().as_str() {
+        "none" | "off" => Some(ReasoningEffort::None),
+        "low" => Some(ReasoningEffort::Low),
+        "medium" => Some(ReasoningEffort::Medium),
+        "high" => Some(ReasoningEffort::High),
+        "max" => Some(ReasoningEffort::Max),
+        _ => None,
+    }
+}
+
+fn wafer_effort_label(value: ReasoningEffort) -> &'static str {
+    match value {
+        ReasoningEffort::None => "Off",
+        ReasoningEffort::Low => "Low",
+        ReasoningEffort::Medium => "Medium",
+        ReasoningEffort::High => "High",
+        ReasoningEffort::Max => "Max",
+        _ => "Effort",
     }
 }
 
@@ -201,11 +292,16 @@ impl WaferModelsClient {
         let entries = wire
             .data
             .into_iter()
-            .map(|model| model.id.trim().to_owned())
-            .filter(|id| !id.is_empty())
-            .map(|id| {
+            .filter_map(|model| {
+                let id = model.id.trim().to_owned();
+                if id.is_empty() {
+                    return None;
+                }
                 let key = format!("wafer:{id}");
-                (key, model_entry(&id, &self.base_url))
+                Some((
+                    key,
+                    model_entry_from_wire(&id, &self.base_url, Some(&model)),
+                ))
             })
             .collect();
         WaferModelsCatalog {
@@ -231,6 +327,46 @@ struct WaferModelsResponse {
 #[derive(Debug, Deserialize)]
 struct WaferWireModel {
     id: String,
+    #[serde(default)]
+    max_model_len: Option<u64>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    supports_vision: Option<bool>,
+    #[serde(default)]
+    reasoning_effort: Option<WaferReasoningEffortCard>,
+    #[serde(default)]
+    wafer: Option<WaferCard>,
+}
+
+#[derive(Debug, Deserialize)]
+struct WaferCard {
+    #[serde(default)]
+    display_name: Option<String>,
+    #[serde(default)]
+    context_length: Option<u64>,
+    #[serde(default)]
+    max_output_tokens: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct WaferReasoningEffortCard {
+    #[serde(default)]
+    efforts: Vec<String>,
+    #[serde(default)]
+    default: Option<String>,
+}
+
+impl WaferWireModel {
+    #[cfg(test)]
+    fn from_id(id: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            max_model_len: None,
+            supports_vision: None,
+            reasoning_effort: None,
+            wafer: None,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -242,6 +378,7 @@ mod tests {
     #[test]
     fn trusted_hosts_are_provider_scoped() {
         assert!(is_trusted_api_base_url(WAFER_API_BASE_URL));
+        assert!(is_trusted_api_base_url("https://us.pass.wafer.ai/v1"));
         assert!(is_trusted_api_base_url("https://pass.wafer.ai/v1/models"));
         assert!(!is_trusted_api_base_url("http://pass.wafer.ai/v1"));
         assert!(!is_trusted_api_base_url("https://pass.wafer.ai.example/v1"));
@@ -276,13 +413,9 @@ mod tests {
         let catalog = client.catalog_from_wire(
             WaferModelsResponse {
                 data: vec![
-                    WaferWireModel {
-                        id: " wafer-model ".to_owned(),
-                    },
-                    WaferWireModel { id: "".to_owned() },
-                    WaferWireModel {
-                        id: "future-model".to_owned(),
-                    },
+                    WaferWireModel::from_id(" wafer-model "),
+                    WaferWireModel::from_id(""),
+                    WaferWireModel::from_id("future-model"),
                 ],
             },
             "catalog-key",
@@ -296,7 +429,11 @@ mod tests {
             assert_eq!(entry.info.tool_mode, Some(ToolMode::Direct));
             assert!(!entry.info.supports_backend_search);
             assert_eq!(entry.info.supports_standalone_web_search, Some(false));
-            assert_eq!(entry.info.context_window.get(), 200_000);
+            assert_eq!(
+                entry.info.context_window.get(),
+                200_000,
+                "{key} without max_model_len falls back to 200_000"
+            );
             assert_eq!(
                 entry.env_key.as_ref().and_then(EnvKeys::primary),
                 Some(WAFER_API_KEY_ENV)
@@ -343,15 +480,9 @@ mod tests {
         let catalog = client.catalog_from_wire(
             WaferModelsResponse {
                 data: vec![
-                    WaferWireModel {
-                        id: "Kimi-K3".to_owned(),
-                    },
-                    WaferWireModel {
-                        id: "Kimi-K2.6".to_owned(),
-                    },
-                    WaferWireModel {
-                        id: "GLM-5.1".to_owned(),
-                    },
+                    WaferWireModel::from_id("Kimi-K3"),
+                    WaferWireModel::from_id("Kimi-K2.6"),
+                    WaferWireModel::from_id("GLM-5.1"),
                 ],
             },
             "catalog-key",
@@ -366,6 +497,87 @@ mod tests {
             262_144
         );
         assert_eq!(entries["wafer:GLM-5.1"].info.context_window.get(), 203_000);
+    }
+
+    #[test]
+    fn live_card_windows_and_output_caps_win_over_heuristics() {
+        let client = WaferModelsClient::with_base_url(WAFER_API_BASE_URL);
+        let catalog = client.catalog_from_wire(
+            WaferModelsResponse {
+                data: vec![
+                    WaferWireModel {
+                        id: "GLM-5.3".to_owned(),
+                        max_model_len: Some(1_048_576),
+                        supports_vision: None,
+                        reasoning_effort: Some(WaferReasoningEffortCard {
+                            efforts: vec![
+                                "none".to_owned(),
+                                "low".to_owned(),
+                                "high".to_owned(),
+                                "max".to_owned(),
+                                "xlow".to_owned(),
+                            ],
+                            default: Some("low".to_owned()),
+                        }),
+                        wafer: Some(WaferCard {
+                            display_name: Some("GLM 5.3".to_owned()),
+                            context_length: Some(200_000),
+                            max_output_tokens: Some(1_048_576),
+                        }),
+                    },
+                    WaferWireModel {
+                        id: "Qwen3.8-27B".to_owned(),
+                        max_model_len: Some(262_144),
+                        supports_vision: None,
+                        reasoning_effort: None,
+                        wafer: None,
+                    },
+                    WaferWireModel {
+                        id: "MiniMax-M3.1-Flash".to_owned(),
+                        max_model_len: Some(1_048_576),
+                        supports_vision: None,
+                        reasoning_effort: None,
+                        wafer: None,
+                    },
+                ],
+            },
+            "catalog-key",
+        );
+        let entries = catalog.entries();
+        let glm = &entries["wafer:GLM-5.3"].info;
+        assert_eq!(glm.context_window.get(), 1_048_576);
+        assert_eq!(glm.max_completion_tokens, Some(1_048_576));
+        assert_eq!(glm.name.as_deref(), Some("GLM 5.3"));
+        assert!(glm.supports_reasoning_effort);
+        assert!(glm.reasoning_effort_server_default);
+        assert_eq!(
+            glm.reasoning_efforts
+                .iter()
+                .map(|option| option.value)
+                .collect::<Vec<_>>(),
+            [
+                ReasoningEffort::None,
+                ReasoningEffort::Low,
+                ReasoningEffort::High,
+                ReasoningEffort::Max
+            ]
+        );
+        assert_eq!(
+            entries["wafer:Qwen3.8-27B"].info.context_window.get(),
+            262_144
+        );
+        assert_eq!(
+            entries["wafer:MiniMax-M3.1-Flash"]
+                .info
+                .context_window
+                .get(),
+            1_048_576
+        );
+        assert!(
+            !entries["wafer:MiniMax-M3.1-Flash"]
+                .info
+                .supports_reasoning_effort
+        );
     }
 
     #[test]
