@@ -74,6 +74,10 @@ pub struct Part {
     pub function_response: Option<FunctionResponse>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub thought: Option<bool>,
+    /// Opaque Gemini 3/4 thought signature. Required on the next turn's
+    /// matching `functionCall` / thought part; never copy onto other providers.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thought_signature: Option<String>,
 }
 
 impl Part {
@@ -152,7 +156,19 @@ pub struct FunctionResponse {
 pub struct Tool {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub function_declarations: Option<Vec<FunctionDeclaration>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub google_search: Option<GoogleSearch>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub url_context: Option<UrlContext>,
 }
+
+/// Empty Google Search grounding object (`{ "googleSearch": {} }`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GoogleSearch {}
+
+/// Empty URL-context object (`{ "urlContext": {} }`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UrlContext {}
 
 /// A single function declaration.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -222,6 +238,9 @@ pub struct ThinkingConfig {
     pub thinking_budget: Option<i32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub include_thoughts: Option<bool>,
+    /// Gemini 3/4 `thinkingLevel` (`minimal` / `low` / `medium` / `high` / `xhigh`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thinking_level: Option<String>,
 }
 
 /// Content filtering safety settings.
@@ -294,4 +313,6 @@ pub struct UsageMetadata {
     pub total_token_count: Option<u32>,
     #[serde(default)]
     pub cached_content_token_count: Option<u32>,
+    #[serde(default)]
+    pub thoughts_token_count: Option<u32>,
 }

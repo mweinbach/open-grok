@@ -946,6 +946,20 @@ pub enum HostedTool {
     /// This is xAI-specific — not part of the OpenAI Responses API, so it's
     /// injected as raw JSON into the request body by the sampler client.
     XSearch { options: Option<XSearchOptions> },
+    /// DeepSeek Flash native search (`deepseek_web_search` + `deepseek_read_url`).
+    DeepSeekSearch,
+    /// Gemini Google Search grounding.
+    GoogleSearch { options: Option<WebSearchOptions> },
+    /// Gemini URL-context tool.
+    UrlContext,
+    /// OpenRouter Chat Completions server tool `{ "type": "openrouter:web_search" }`.
+    OpenRouterWebSearch,
+    /// OpenAI/xAI hosted file search.
+    FileSearch,
+    /// OpenAI/xAI hosted code interpreter.
+    CodeInterpreter,
+    /// OpenAI hosted image generation.
+    ImageGeneration,
     /// Compatibility storage for a client-executed native Responses custom
     /// tool. Use [`ConversationRequest::add_client_tool`] rather than pushing
     /// this variant directly. It lives here so adding custom tools does not
@@ -972,8 +986,19 @@ impl HostedTool {
         match self {
             HostedTool::WebSearch { .. } => "web_search",
             HostedTool::XSearch { .. } => "x_search",
+            HostedTool::DeepSeekSearch => "deepseek_web_search",
+            HostedTool::GoogleSearch { .. } => "google_search",
+            HostedTool::UrlContext => "url_context",
+            HostedTool::OpenRouterWebSearch => "openrouter:web_search",
+            HostedTool::FileSearch => "file_search",
+            HostedTool::CodeInterpreter => "code_interpreter",
+            HostedTool::ImageGeneration => "image_generation",
             HostedTool::ClientCustom(tool) => &tool.name,
         }
+    }
+
+    pub fn is_client_custom(&self) -> bool {
+        matches!(self, Self::ClientCustom(_))
     }
 }
 
@@ -986,10 +1011,52 @@ impl crate::HostedToolDialect {
         hosted_tools
             .iter()
             .filter_map(|tool| match (self, tool) {
+                (
+                    Self::Xai,
+                    HostedTool::GoogleSearch { .. }
+                    | HostedTool::UrlContext
+                    | HostedTool::DeepSeekSearch
+                    | HostedTool::OpenRouterWebSearch,
+                ) => None,
                 (Self::Xai, tool) => Some(tool.clone()),
-                (Self::OpenAi, HostedTool::XSearch { .. }) => None,
-                (Self::OpenAi, HostedTool::WebSearch { .. }) => Some(tool.clone()),
-                (Self::OpenAi, HostedTool::ClientCustom(_)) => Some(tool.clone()),
+                (
+                    Self::OpenAi,
+                    HostedTool::XSearch { .. }
+                    | HostedTool::GoogleSearch { .. }
+                    | HostedTool::UrlContext
+                    | HostedTool::DeepSeekSearch
+                    | HostedTool::OpenRouterWebSearch,
+                ) => None,
+                (Self::OpenAi, tool) => Some(tool.clone()),
+                (Self::DeepSeek, HostedTool::WebSearch { .. }) => Some(HostedTool::DeepSeekSearch),
+                (Self::DeepSeek, HostedTool::DeepSeekSearch) => Some(HostedTool::DeepSeekSearch),
+                (Self::DeepSeek, HostedTool::ClientCustom(tool)) => {
+                    Some(HostedTool::ClientCustom(tool.clone()))
+                }
+                (Self::DeepSeek, _) => None,
+                (Self::Google, HostedTool::WebSearch { options }) => {
+                    Some(HostedTool::GoogleSearch {
+                        options: options.clone(),
+                    })
+                }
+                (Self::Google, HostedTool::GoogleSearch { options }) => {
+                    Some(HostedTool::GoogleSearch {
+                        options: options.clone(),
+                    })
+                }
+                (Self::Google, HostedTool::UrlContext) => Some(HostedTool::UrlContext),
+                (Self::Google, HostedTool::ClientCustom(tool)) => {
+                    Some(HostedTool::ClientCustom(tool.clone()))
+                }
+                (Self::Google, _) => None,
+                (
+                    Self::OpenRouter,
+                    HostedTool::WebSearch { .. } | HostedTool::OpenRouterWebSearch,
+                ) => Some(HostedTool::OpenRouterWebSearch),
+                (Self::OpenRouter, HostedTool::ClientCustom(tool)) => {
+                    Some(HostedTool::ClientCustom(tool.clone()))
+                }
+                (Self::OpenRouter, _) => None,
             })
             .collect()
     }
@@ -1044,8 +1111,16 @@ pub fn apply_tool_overrides(
                 applied.web_search = drop_empty(options.clone(), WebSearchOptions::is_empty);
             }
             // Fork code-mode client tools carry their own spec; hosted-tool
-            // overrides never apply to them.
-            HostedTool::ClientCustom(_) => {}
+            // overrides never apply to them. Other hosted dialects have no
+            // ToolOverrides fields yet.
+            HostedTool::ClientCustom(_)
+            | HostedTool::DeepSeekSearch
+            | HostedTool::GoogleSearch { .. }
+            | HostedTool::UrlContext
+            | HostedTool::OpenRouterWebSearch
+            | HostedTool::FileSearch
+            | HostedTool::CodeInterpreter
+            | HostedTool::ImageGeneration => {}
         }
     }
     applied
@@ -1442,7 +1517,7 @@ impl ConversationRequest {
             .iter()
             .filter_map(|tool| match tool {
                 HostedTool::ClientCustom(tool) => Some(tool.name.clone()),
-                HostedTool::WebSearch { .. } | HostedTool::XSearch { .. } => None,
+                _ => None,
             })
             .collect()
     }
@@ -1521,7 +1596,7 @@ impl ConversationRequest {
 
         let custom_declarations = self.hosted_tools.iter().filter_map(|tool| match tool {
             HostedTool::ClientCustom(tool) => Some(tool),
-            HostedTool::WebSearch { .. } | HostedTool::XSearch { .. } => None,
+            _ => None,
         });
         let has_custom_declarations = custom_declarations.clone().next().is_some();
         let has_custom_history = self.items.iter().any(|item| match item {
@@ -1625,7 +1700,7 @@ impl ConversationRequest {
                 });
                 false
             }
-            HostedTool::WebSearch { .. } | HostedTool::XSearch { .. } => true,
+            _ => true,
         });
         if let Some(exec) = projected_exec
             && !self.tools.iter().any(|tool| tool.name == exec.name)
@@ -2268,10 +2343,12 @@ pub struct TokenUsage {
 
 impl From<Usage> for TokenUsage {
     fn from(u: Usage) -> Self {
-        let cached_prompt_tokens = u
+        let details = u
             .prompt_tokens_details
             .as_ref()
-            .map_or(0, |d| d.cached_tokens);
+            .map(|d| d.cached_tokens)
+            .unwrap_or(0);
+        let hit = u.prompt_cache_hit_tokens.unwrap_or(0);
         Self {
             prompt_tokens: u.prompt_tokens,
             completion_tokens: u.completion_tokens,
@@ -2280,7 +2357,7 @@ impl From<Usage> for TokenUsage {
                 .completion_tokens_details
                 .as_ref()
                 .map_or(0, |d| d.reasoning_tokens),
-            cached_prompt_tokens,
+            cached_prompt_tokens: if details > 0 { details } else { hit },
             cache_creation_prompt_tokens: 0,
         }
     }
@@ -3505,6 +3582,7 @@ pub fn conversation_item_to_chat_message(item: ConversationItem) -> ChatRequestM
                 model_id: None,
                 reasoning_content: None,
                 reasoning: None,
+                extra_content: None,
             }
         }
         ConversationItem::Assistant(a) => {
@@ -3532,6 +3610,7 @@ pub fn conversation_item_to_chat_message(item: ConversationItem) -> ChatRequestM
                 model_id: a.model_id,
                 reasoning_content: None,
                 reasoning: None,
+                extra_content: None,
             }
         }
         ConversationItem::ToolResult(t) => {
@@ -3559,6 +3638,7 @@ pub fn conversation_item_to_chat_message(item: ConversationItem) -> ChatRequestM
                     model_id: None,
                     reasoning_content: None,
                     reasoning: None,
+                    extra_content: None,
                 }
             } else if t.images.is_empty() {
                 ChatRequestMessage::tool(t.tool_call_id, t.content.as_ref().to_owned())
@@ -3584,6 +3664,7 @@ pub fn conversation_item_to_chat_message(item: ConversationItem) -> ChatRequestM
                     model_id: None,
                     reasoning_content: None,
                     reasoning: None,
+                    extra_content: None,
                 }
             }
         }
@@ -3628,6 +3709,7 @@ pub fn conversation_item_to_chat_message(item: ConversationItem) -> ChatRequestM
                 model_id: None,
                 reasoning_content: None,
                 reasoning: None,
+                extra_content: None,
             }
         }
         // Backend tool calls have no Chat Completions equivalent.
@@ -3645,6 +3727,7 @@ pub fn conversation_item_to_chat_message(item: ConversationItem) -> ChatRequestM
             model_id: None,
             reasoning_content: None,
             reasoning: None,
+            extra_content: None,
         },
         // Unreachable: `conversation_to_chat_messages` (the only caller)
         // folds `Reasoning` siblings into the following assistant and
@@ -3674,6 +3757,7 @@ pub fn conversation_item_to_chat_message(item: ConversationItem) -> ChatRequestM
 pub fn conversation_to_chat_messages(items: Vec<ConversationItem>) -> Vec<ChatRequestMessage> {
     let mut out: Vec<ChatRequestMessage> = Vec::with_capacity(items.len());
     let mut pending_reasoning: Vec<String> = Vec::new();
+    let mut pending_thought_signature: Option<String> = None;
 
     for item in items {
         match item {
@@ -3682,12 +3766,24 @@ pub fn conversation_to_chat_messages(items: Vec<ConversationItem>) -> Vec<ChatRe
                 if !text.is_empty() {
                     pending_reasoning.push(text);
                 }
+                if let Some(signature) = r
+                    .encrypted_content
+                    .as_deref()
+                    .filter(|value| !value.is_empty())
+                {
+                    pending_thought_signature = Some(signature.to_owned());
+                }
             }
             ConversationItem::Assistant(_) => {
                 let mut msg = conversation_item_to_chat_message(item);
                 if !pending_reasoning.is_empty() {
                     msg.reasoning_content = Some(pending_reasoning.join("\n\n"));
                     pending_reasoning.clear();
+                }
+                if let Some(signature) = pending_thought_signature.take() {
+                    msg.extra_content = Some(serde_json::json!({
+                        "google": { "thought_signature": signature }
+                    }));
                 }
                 out.push(msg);
             }
@@ -3707,6 +3803,7 @@ pub fn conversation_to_chat_messages(items: Vec<ConversationItem>) -> Vec<ChatRe
                 // pre-refactor behavior where reasoning lived on the
                 // immediately-following assistant turn only.
                 pending_reasoning.clear();
+                pending_thought_signature = None;
                 out.push(conversation_item_to_chat_message(other));
             }
         }
@@ -4044,14 +4141,19 @@ impl From<ConversationRequest> for ChatCompletionRequest {
             reasoning: None,
             thinking: None,
             service_tier: req.service_tier,
+            prompt_cache_key: req.prompt_cache_key,
+            session_id: None,
+            tool_stream: None,
             x_grok_conv_id: req.x_grok_conv_id,
             x_grok_req_id: req.x_grok_req_id,
             x_grok_session_id: req.x_grok_session_id,
+            x_grok_cache_affinity_id: req.x_grok_cache_affinity_id,
             x_grok_turn_idx: req.x_grok_turn_idx,
             x_grok_transient_retry: req.x_grok_transient_retry,
             x_grok_agent_id: req.x_grok_agent_id,
             x_grok_deployment_id: req.x_grok_deployment_id,
             x_grok_user_id: req.x_grok_user_id,
+            extra_tool_entries: extra_tool_entries(&req.hosted_tools),
             trace: None,
         }
     }
@@ -4522,9 +4624,6 @@ fn build_responses_tools(req: &ConversationRequest) -> Vec<rs::Tool> {
 
     for hosted in &req.hosted_tools {
         match hosted {
-            // web_search and x_search ride the raw-JSON `extra_tool_entries` channel — see
-            // that function for why neither may also be emitted as a typed `rs::Tool`.
-            HostedTool::WebSearch { .. } | HostedTool::XSearch { .. } => {}
             HostedTool::ClientCustom(tool) => {
                 tools.push(rs::Tool::Custom(rs::CustomToolParam {
                     name: tool.name.clone(),
@@ -4532,6 +4631,10 @@ fn build_responses_tools(req: &ConversationRequest) -> Vec<rs::Tool> {
                     format: tool.format.clone(),
                 }));
             }
+            // Hosted search and interpreter tools ride the raw-JSON
+            // `extra_tool_entries` channel — see that function for why they
+            // must not also be emitted as a typed `rs::Tool`.
+            _ => {}
         }
     }
 
@@ -4563,6 +4666,31 @@ pub fn extra_tool_entries(hosted_tools: &[HostedTool]) -> Vec<serde_json::Value>
                     Some(o) => o.to_tool_entry(),
                     None => XSearchOptions::default().to_tool_entry(),
                 });
+            }
+            HostedTool::DeepSeekSearch => {
+                entries.push(serde_json::json!({ "type": "deepseek_web_search" }));
+                entries.push(serde_json::json!({ "type": "deepseek_read_url" }));
+            }
+            HostedTool::GoogleSearch { .. } => {
+                entries.push(serde_json::json!({ "type": "google_search" }));
+            }
+            HostedTool::UrlContext => {
+                entries.push(serde_json::json!({ "type": "url_context" }));
+            }
+            HostedTool::OpenRouterWebSearch => {
+                entries.push(serde_json::json!({
+                    "type": "openrouter:web_search",
+                    "parameters": { "engine": "auto" },
+                }));
+            }
+            HostedTool::FileSearch => {
+                entries.push(serde_json::json!({ "type": "file_search" }));
+            }
+            HostedTool::CodeInterpreter => {
+                entries.push(serde_json::json!({ "type": "code_interpreter" }));
+            }
+            HostedTool::ImageGeneration => {
+                entries.push(serde_json::json!({ "type": "image_generation" }));
             }
             HostedTool::ClientCustom(_) => {}
         }
@@ -5566,6 +5694,8 @@ pub fn build_messages_request(req: &ConversationRequest) -> crate::messages::Mes
                     name: t.name.clone(),
                     description: t.description.clone(),
                     input_schema: t.parameters.clone(),
+                    cache_control: None,
+                    defer_loading: None,
                 })
                 .collect(),
         )
@@ -5628,6 +5758,7 @@ pub fn build_messages_request(req: &ConversationRequest) -> crate::messages::Mes
         thinking,
         output_config,
         metadata: None,
+        cache_control: None,
     }
 }
 
@@ -5680,12 +5811,25 @@ impl From<crate::messages::MessagesResponse> for ConversationItem {
     }
 }
 
+fn gemini_native_omits_sampling(model: Option<&str>) -> bool {
+    let Some(model) = model else {
+        return false;
+    };
+    let lower = model.to_ascii_lowercase();
+    lower.contains("gemini-4")
+        || lower.contains("gemini-3.6")
+        || lower.contains("gemini-3.7")
+        || lower.contains("gemini-3.8")
+        || lower.contains("gemini-3.9")
+}
+
 pub fn build_google_ai_studio_request(
     req: &ConversationRequest,
 ) -> crate::google_ai_studio::GenerateContentRequest {
     use crate::google_ai_studio::{
         Blob, Content, FunctionCallingConfig, FunctionCallingMode, FunctionDeclaration,
-        GenerateContentRequest, GenerationConfig, Part, ThinkingConfig, Tool, ToolConfig,
+        GenerateContentRequest, GenerationConfig, GoogleSearch, Part, ThinkingConfig, Tool,
+        ToolConfig, UrlContext,
     };
     use std::collections::HashMap;
 
@@ -5724,6 +5868,7 @@ pub fn build_google_ai_studio_request(
     };
 
     let mut pending_user_parts: Vec<Part> = Vec::new();
+    let mut pending_thought_signature: Option<String> = None;
 
     let flush_user_parts = |pending: &mut Vec<Part>, contents: &mut Vec<Content>| {
         if !pending.is_empty() {
@@ -5747,15 +5892,21 @@ pub fn build_google_ai_studio_request(
                 if !a.content.is_empty() {
                     parts.push(Part::text(a.content.as_ref().to_owned()));
                 }
-                for tc in &a.tool_calls {
+                for (index, tc) in a.tool_calls.iter().enumerate() {
                     tool_call_names.insert(tc.id.to_string(), tc.name.clone());
                     let args = serde_json::from_str(&tc.arguments).unwrap_or(serde_json::json!({}));
+                    let thought_signature = if index == 0 {
+                        pending_thought_signature.take()
+                    } else {
+                        None
+                    };
                     parts.push(Part {
                         function_call: Some(crate::google_ai_studio::FunctionCall {
                             name: tc.name.clone(),
                             args,
                             id: Some(tc.id.to_string()),
                         }),
+                        thought_signature,
                         ..Default::default()
                     });
                 }
@@ -5824,12 +5975,21 @@ pub fn build_google_ai_studio_request(
             ConversationItem::Reasoning(r) => {
                 flush_user_parts(&mut pending_user_parts, &mut contents);
                 let text = reasoning_item_text(r);
-                if !text.is_empty() {
+                let signature = r
+                    .encrypted_content
+                    .as_deref()
+                    .filter(|value| !value.is_empty())
+                    .map(str::to_owned);
+                if let Some(signature) = signature.clone() {
+                    pending_thought_signature = Some(signature);
+                }
+                if !text.is_empty() || signature.is_some() {
                     contents.push(Content {
                         role: Some("model".to_string()),
                         parts: vec![Part {
                             thought: Some(true),
-                            text: Some(text),
+                            text: (!text.is_empty()).then_some(text),
+                            thought_signature: signature,
                             ..Default::default()
                         }],
                     });
@@ -5839,6 +5999,9 @@ pub fn build_google_ai_studio_request(
     }
 
     flush_user_parts(&mut pending_user_parts, &mut contents);
+    if contents.last().and_then(|content| content.role.as_deref()) == Some("model") {
+        contents.push(Content::user(vec![Part::text("Continue.")]));
+    }
 
     let system_instruction = if system_parts.is_empty() {
         None
@@ -5849,10 +6012,26 @@ pub fn build_google_ai_studio_request(
         })
     };
 
-    let tools = if req.tools.is_empty() {
-        None
-    } else {
-        Some(vec![Tool {
+    let mut tools: Vec<Tool> = Vec::new();
+    let has_google_search = req.hosted_tools.iter().any(|tool| {
+        matches!(
+            tool,
+            HostedTool::GoogleSearch { .. } | HostedTool::WebSearch { .. }
+        )
+    });
+    let has_url_context = req
+        .hosted_tools
+        .iter()
+        .any(|tool| matches!(tool, HostedTool::UrlContext));
+    if has_google_search || has_url_context {
+        tools.push(Tool {
+            google_search: has_google_search.then(GoogleSearch::default),
+            url_context: has_url_context.then(UrlContext::default),
+            ..Default::default()
+        });
+    }
+    if !req.tools.is_empty() {
+        tools.push(Tool {
             function_declarations: Some(
                 req.tools
                     .iter()
@@ -5863,8 +6042,10 @@ pub fn build_google_ai_studio_request(
                     })
                     .collect(),
             ),
-        }])
-    };
+            ..Default::default()
+        });
+    }
+    let tools = (!tools.is_empty()).then_some(tools);
 
     let tool_config = req.tool_choice.as_ref().map(|tc| ToolConfig {
         function_calling_config: Some(match tc {
@@ -5892,32 +6073,69 @@ pub fn build_google_ai_studio_request(
     });
 
     let thinking_config = req.reasoning_effort.map(|effort| {
-        let budget = match effort {
-            crate::ReasoningEffort::None => Some(0),
-            crate::ReasoningEffort::Minimal => Some(1024),
-            crate::ReasoningEffort::Low => Some(2048),
-            crate::ReasoningEffort::Medium => Some(8192),
-            crate::ReasoningEffort::High
-            | crate::ReasoningEffort::Xhigh
-            | crate::ReasoningEffort::Max
-            | crate::ReasoningEffort::Ultra => Some(16384),
-        };
-        ThinkingConfig {
-            thinking_budget: budget,
-            include_thoughts: Some(true),
+        let model = req.model.as_deref().unwrap_or("");
+        let gemini_3_or_4 = model.contains("gemini-3") || model.contains("gemini-4");
+        if gemini_3_or_4 {
+            let level = match effort {
+                crate::ReasoningEffort::None => None,
+                crate::ReasoningEffort::Minimal => Some("minimal"),
+                crate::ReasoningEffort::Low => Some("low"),
+                crate::ReasoningEffort::Medium => Some("medium"),
+                crate::ReasoningEffort::High => Some("high"),
+                crate::ReasoningEffort::Xhigh
+                | crate::ReasoningEffort::Max
+                | crate::ReasoningEffort::Ultra => {
+                    if model.contains("hydrogen") || model.contains("neon") {
+                        Some("xhigh")
+                    } else {
+                        Some("high")
+                    }
+                }
+            };
+            ThinkingConfig {
+                thinking_budget: None,
+                include_thoughts: Some(true),
+                thinking_level: level.map(str::to_owned),
+            }
+        } else {
+            let budget = match effort {
+                crate::ReasoningEffort::None => Some(0),
+                crate::ReasoningEffort::Minimal => Some(1024),
+                crate::ReasoningEffort::Low => Some(2048),
+                crate::ReasoningEffort::Medium => Some(8192),
+                crate::ReasoningEffort::High
+                | crate::ReasoningEffort::Xhigh
+                | crate::ReasoningEffort::Max
+                | crate::ReasoningEffort::Ultra => Some(16384),
+            };
+            ThinkingConfig {
+                thinking_budget: budget,
+                include_thoughts: Some(true),
+                thinking_level: None,
+            }
         }
     });
 
-    let generation_config = if req.temperature.is_some()
-        || req.top_p.is_some()
+    let omit_sampling = gemini_native_omits_sampling(req.model.as_deref());
+    let temperature = if omit_sampling { None } else { req.temperature };
+    let top_p = if omit_sampling { None } else { req.top_p };
+    let (response_mime_type, response_schema) = match req.json_schema.as_ref() {
+        Some(schema) => (Some("application/json".to_owned()), Some(schema.clone())),
+        None => (None, None),
+    };
+    let generation_config = if temperature.is_some()
+        || top_p.is_some()
         || req.max_output_tokens.is_some()
         || thinking_config.is_some()
+        || response_mime_type.is_some()
     {
         Some(GenerationConfig {
-            temperature: req.temperature,
-            top_p: req.top_p,
+            temperature,
+            top_p,
             max_output_tokens: req.max_output_tokens,
             thinking_config,
+            response_mime_type,
+            response_schema,
             ..Default::default()
         })
     } else {
@@ -5984,7 +6202,7 @@ impl From<crate::google_ai_studio::GenerateContentResponse> for ConversationResp
             prompt_tokens: u.prompt_token_count.unwrap_or(0),
             completion_tokens: u.candidates_token_count.unwrap_or(0),
             total_tokens: u.total_token_count.unwrap_or(0),
-            reasoning_tokens: 0,
+            reasoning_tokens: u.thoughts_token_count.unwrap_or(0),
             cached_prompt_tokens: u.cached_content_token_count.unwrap_or(0),
             cache_creation_prompt_tokens: 0,
         });
@@ -6163,6 +6381,48 @@ mod google_ai_studio_tests {
         let thinking = gen_config.thinking_config.expect("thinking present");
         assert_eq!(thinking.thinking_budget, Some(16384));
         assert_eq!(thinking.include_thoughts, Some(true));
+        assert!(thinking.thinking_level.is_none());
+    }
+
+    #[test]
+    fn gemini_3_native_request_uses_thinking_level_not_budget() {
+        let request = ConversationRequest {
+            items: vec![ConversationItem::user("hi")],
+            model: Some("gemini-3.8-flash".to_string()),
+            reasoning_effort: Some(ReasoningEffort::High),
+            hosted_tools: vec![HostedTool::GoogleSearch { options: None }],
+            ..Default::default()
+        };
+        let mapped = build_google_ai_studio_request(&request);
+        let thinking = mapped
+            .generation_config
+            .expect("gen")
+            .thinking_config
+            .expect("thinking");
+        assert!(thinking.thinking_budget.is_none());
+        assert_eq!(thinking.thinking_level.as_deref(), Some("high"));
+        let tools = mapped.tools.expect("tools");
+        assert!(tools.iter().any(|tool| tool.google_search.is_some()));
+    }
+
+    #[test]
+    fn chat_messages_fold_gemini_thought_signatures_into_extra_content() {
+        let mut reasoning = synthesized_reasoning_item("");
+        reasoning.encrypted_content = Some("sig-abc".to_owned());
+        let items = vec![
+            ConversationItem::Reasoning(reasoning),
+            ConversationItem::assistant("ok"),
+        ];
+        let messages = conversation_to_chat_messages(items);
+        assert_eq!(messages.len(), 1);
+        assert_eq!(
+            messages[0]
+                .extra_content
+                .as_ref()
+                .and_then(|value| value.pointer("/google/thought_signature"))
+                .and_then(serde_json::Value::as_str),
+            Some("sig-abc")
+        );
     }
 
     #[test]
@@ -6190,6 +6450,7 @@ mod google_ai_studio_tests {
                 candidates_token_count: Some(25),
                 total_token_count: Some(40),
                 cached_content_token_count: Some(5),
+                thoughts_token_count: Some(8),
             }),
             model_version: Some("gemini-2.5-flash".to_string()),
         };
@@ -6207,6 +6468,7 @@ mod google_ai_studio_tests {
         assert_eq!(usage.completion_tokens, 25);
         assert_eq!(usage.total_tokens, 40);
         assert_eq!(usage.cached_prompt_tokens, 5);
+        assert_eq!(usage.reasoning_tokens, 8);
     }
 }
 
@@ -6416,6 +6678,36 @@ mod tests {
         };
         assert_eq!(full.cache_hit_rate(), Some(100.0));
         assert_eq!(full.cache_hit_rate_pct(), 100.0);
+    }
+
+    #[test]
+    fn token_usage_folds_null_cached_tokens_and_deepseek_hits() {
+        let null_cached: crate::Usage = serde_json::from_value(serde_json::json!({
+            "prompt_tokens": 100,
+            "completion_tokens": 1,
+            "total_tokens": 101,
+            "prompt_tokens_details": { "cached_tokens": null }
+        }))
+        .expect("null cached_tokens");
+        assert_eq!(TokenUsage::from(null_cached).cached_prompt_tokens, 0);
+
+        let hit: crate::Usage = serde_json::from_value(serde_json::json!({
+            "prompt_tokens": 10,
+            "completion_tokens": 2,
+            "total_tokens": 12,
+            "prompt_cache_hit_tokens": 6
+        }))
+        .expect("deepseek hit");
+        assert_eq!(TokenUsage::from(hit).cached_prompt_tokens, 6);
+
+        let details: crate::Usage = serde_json::from_value(serde_json::json!({
+            "prompt_tokens": 100,
+            "completion_tokens": 1,
+            "total_tokens": 101,
+            "prompt_tokens_details": { "cached_tokens": 40 }
+        }))
+        .expect("cached details");
+        assert_eq!(TokenUsage::from(details).cached_prompt_tokens, 40);
     }
 
     #[test]
@@ -7468,6 +7760,36 @@ mod tests {
         // The hosted web_search is emitted as a raw entry instead.
         let entries = extra_tool_entries(&req.hosted_tools);
         assert_eq!(entries, vec![serde_json::json!({"type": "web_search"})]);
+    }
+
+    #[test]
+    fn extra_tool_entries_emit_deepseek_and_google_dialects() {
+        assert_eq!(
+            extra_tool_entries(&[HostedTool::DeepSeekSearch]),
+            vec![
+                serde_json::json!({ "type": "deepseek_web_search" }),
+                serde_json::json!({ "type": "deepseek_read_url" }),
+            ]
+        );
+        assert_eq!(
+            extra_tool_entries(&[HostedTool::GoogleSearch { options: None }]),
+            vec![serde_json::json!({ "type": "google_search" })]
+        );
+        let mapped =
+            crate::HostedToolDialect::DeepSeek.hosted_tools(&[HostedTool::web_search(None)]);
+        assert_eq!(mapped, vec![HostedTool::DeepSeekSearch]);
+        let google = crate::HostedToolDialect::Google.hosted_tools(&[HostedTool::web_search(None)]);
+        assert!(matches!(google[0], HostedTool::GoogleSearch { .. }));
+        let openrouter =
+            crate::HostedToolDialect::OpenRouter.hosted_tools(&[HostedTool::web_search(None)]);
+        assert_eq!(openrouter, vec![HostedTool::OpenRouterWebSearch]);
+        assert_eq!(
+            extra_tool_entries(&openrouter),
+            vec![serde_json::json!({
+                "type": "openrouter:web_search",
+                "parameters": { "engine": "auto" },
+            })]
+        );
     }
 
     #[test]

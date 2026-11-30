@@ -6,6 +6,7 @@
 //! no file system access) so it can be depended on by downstream crates
 //! (e.g., `xai-chat-state`) without pulling in the full `xai-grok-shell`.
 
+pub mod cache_policy;
 pub mod codex_model;
 pub mod conversation;
 pub mod doom_loop;
@@ -17,6 +18,10 @@ pub mod serde_helpers;
 pub mod tool_overrides;
 pub mod types;
 
+pub use self::cache_policy::{
+    CacheAffinityChannels, CacheMode, CachePolicy, CacheRetention, ModelCapability,
+    ProviderCompaction, ToolSearchCapability,
+};
 pub use self::codex_model::*;
 pub use self::conversation::*;
 pub use self::doom_loop::{

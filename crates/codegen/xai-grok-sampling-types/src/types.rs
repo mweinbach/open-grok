@@ -103,6 +103,17 @@ pub struct ChatCompletionRequest {
     pub thinking: Option<ChatThinkingMode>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub service_tier: Option<String>,
+    /// Prompt-cache affinity copied from [`crate::ConversationRequest`].
+    /// Serializes only when the active [`crate::CachePolicy`] keeps the body
+    /// key; sanitizers strip it for Wafer, Z AI, Kimi, DeepSeek, and Custom.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prompt_cache_key: Option<String>,
+    /// OpenRouter sticky-session body field. Other providers omit it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    /// Z AI streaming tool-call hint. Other providers omit it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_stream: Option<bool>,
 
     /// custom headers
     #[serde(skip)]
@@ -111,6 +122,8 @@ pub struct ChatCompletionRequest {
     pub x_grok_req_id: Option<String>,
     #[serde(skip)]
     pub x_grok_session_id: Option<String>,
+    #[serde(skip)]
+    pub x_grok_cache_affinity_id: Option<String>,
     #[serde(skip)]
     pub x_grok_turn_idx: Option<String>,
     #[serde(skip)]
@@ -121,6 +134,11 @@ pub struct ChatCompletionRequest {
     pub x_grok_deployment_id: Option<String>,
     #[serde(skip)]
     pub x_grok_user_id: Option<String>,
+    /// Hosted-tool JSON spliced into Chat Completions `tools` (DeepSeek native
+    /// search, Gemini google_search). Not serialized by serde; the sampler
+    /// client injects them after flattening.
+    #[serde(skip)]
+    pub extra_tool_entries: Vec<serde_json::Value>,
 
     /// Optional opaque tracing context (e.g., where to persist the finalized request payload).
     /// This is intentionally not serialized or deserialized.
@@ -148,14 +166,19 @@ impl ChatCompletionRequest {
             reasoning: None,
             thinking: None,
             service_tier: None,
+            prompt_cache_key: None,
+            session_id: None,
+            tool_stream: None,
             x_grok_conv_id: None,
             x_grok_req_id: None,
             x_grok_session_id: None,
+            x_grok_cache_affinity_id: None,
             x_grok_turn_idx: None,
             x_grok_transient_retry: None,
             x_grok_agent_id: None,
             x_grok_deployment_id: None,
             x_grok_user_id: None,
+            extra_tool_entries: Vec::new(),
             trace: None,
         }
     }
@@ -226,6 +249,10 @@ pub struct ChatRequestMessage {
     /// Chat Completions providers, which keep `reasoning_content`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning: Option<String>,
+    /// Gemini Chat Completions thought-signature envelope. Opaque Gemini
+    /// history; never copied onto xAI/Codex/Messages requests.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extra_content: Option<serde_json::Value>,
 }
 
 impl ChatRequestMessage {
@@ -239,6 +266,7 @@ impl ChatRequestMessage {
             model_id: None,
             reasoning_content: None,
             reasoning: None,
+            extra_content: None,
         }
     }
 
@@ -252,6 +280,7 @@ impl ChatRequestMessage {
             model_id: None,
             reasoning_content: None,
             reasoning: None,
+            extra_content: None,
         }
     }
 
@@ -269,6 +298,7 @@ impl ChatRequestMessage {
             model_id: Some(model_id.into()),
             reasoning_content,
             reasoning: None,
+            extra_content: None,
         }
     }
 
@@ -282,6 +312,7 @@ impl ChatRequestMessage {
             model_id: None,
             reasoning_content: None,
             reasoning: None,
+            extra_content: None,
         }
     }
 
@@ -489,6 +520,11 @@ pub struct Usage {
     pub total_tokens: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt_tokens_details: Option<PromptTokensDetails>,
+    /// DeepSeek Chat Completions cache-hit alias. Folded into
+    /// [`TokenUsage::cached_prompt_tokens`] when `prompt_tokens_details` is
+    /// absent or reports zero.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_cache_hit_tokens: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub completion_tokens_details: Option<CompletionTokensDetails>,
     /// xAI extension: request price in USD ticks (1 USD = 1e10 ticks).
@@ -500,9 +536,9 @@ pub struct Usage {
 
 #[derive(Debug, Serialize, Deserialize, Clone, Default)]
 pub struct PromptTokensDetails {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::serde_helpers::null_as_default")]
     pub cached_tokens: u32,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::serde_helpers::null_as_default")]
     pub audio_tokens: u32,
 }
 
@@ -616,6 +652,10 @@ pub struct ChatChunkDelta {
     pub tool_calls: Vec<ToolCallDelta>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_call_id: Option<String>,
+    /// Gemini Chat Completions thought-signature side channel
+    /// (`delta.extra_content.google.thought_signature`). Other providers omit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extra_content: Option<serde_json::Value>,
 }
 
 impl ChatChunkDelta {
@@ -1513,6 +1553,12 @@ impl ProviderBackends {
 pub enum HostedToolDialect {
     Xai,
     OpenAi,
+    /// DeepSeek Flash native search: `deepseek_web_search` + `deepseek_read_url`.
+    DeepSeek,
+    /// Gemini Google Search grounding + `url_context`.
+    Google,
+    /// OpenRouter Chat Completions server tools (`openrouter:web_search`).
+    OpenRouter,
 }
 
 /// Policy for provider-private request metadata and identity headers.
@@ -1605,6 +1651,21 @@ pub struct ProviderProfile {
     pub request_metadata: RequestMetadataPolicy,
     pub session_auth: BuiltInSessionAuthKind,
     pub xai_services: XaiServicePolicy,
+    /// Prompt-cache contract. Defaults to [`crate::CachePolicy::NONE`] so a
+    /// deserialized unknown profile never forwards a session key.
+    #[serde(default)]
+    pub cache_policy: crate::CachePolicy,
+    /// Native / deferred tool-search. Default none.
+    #[serde(default)]
+    pub tool_search: crate::ToolSearchCapability,
+    /// Remote vs local compaction. Default local summary.
+    #[serde(default)]
+    pub compaction: crate::ProviderCompaction,
+    /// Responses `include: reasoning.encrypted_content` is required to round
+    /// trip CoT. Chat Completions cannot carry it; sampling that backend with
+    /// a reasoning-capable model must fail closed or remap.
+    #[serde(default)]
+    pub requires_encrypted_reasoning: bool,
 }
 
 impl ProviderProfile {
@@ -1622,6 +1683,10 @@ impl ProviderProfile {
         request_metadata: RequestMetadataPolicy::XGrokHeaders,
         session_auth: BuiltInSessionAuthKind::XaiSession,
         xai_services: XaiServicePolicy::Allowed,
+        cache_policy: crate::CachePolicy::XAI,
+        tool_search: crate::ToolSearchCapability::ReservedName,
+        compaction: crate::ProviderCompaction::LocalSummary,
+        requires_encrypted_reasoning: true,
     };
 
     pub const CODEX: Self = Self {
@@ -1638,6 +1703,10 @@ impl ProviderProfile {
         request_metadata: RequestMetadataPolicy::StandardHeadersOnly,
         session_auth: BuiltInSessionAuthKind::CodexOAuth,
         xai_services: XaiServicePolicy::Denied,
+        cache_policy: crate::CachePolicy::CODEX,
+        tool_search: crate::ToolSearchCapability::OpenAiDeferred,
+        compaction: crate::ProviderCompaction::RemoteResponsesV2,
+        requires_encrypted_reasoning: true,
     };
 
     /// Moonshot AI's OpenAI-compatible API. Kimi uses ordinary client-side
@@ -1657,6 +1726,10 @@ impl ProviderProfile {
         request_metadata: RequestMetadataPolicy::StandardHeadersOnly,
         session_auth: BuiltInSessionAuthKind::ApiKeyOnly,
         xai_services: XaiServicePolicy::Denied,
+        cache_policy: crate::CachePolicy::KIMI,
+        tool_search: crate::ToolSearchCapability::None,
+        compaction: crate::ProviderCompaction::LocalSummary,
+        requires_encrypted_reasoning: false,
     };
 
     /// Fireworks AI's OpenAI-compatible inference API. Like Kimi, Fireworks
@@ -1677,6 +1750,10 @@ impl ProviderProfile {
         request_metadata: RequestMetadataPolicy::StandardHeadersOnly,
         session_auth: BuiltInSessionAuthKind::ApiKeyOnly,
         xai_services: XaiServicePolicy::Denied,
+        cache_policy: crate::CachePolicy::FIREWORKS,
+        tool_search: crate::ToolSearchCapability::None,
+        compaction: crate::ProviderCompaction::LocalSummary,
+        requires_encrypted_reasoning: false,
     };
 
     /// DeepSeek's direct OpenAI-compatible inference API. V4 Flash supports
@@ -1692,11 +1769,15 @@ impl ProviderProfile {
             google_ai_studio: false,
         },
         code_mode_transport: CodeModeTransport::FunctionEnvelope,
-        hosted_tool_dialect: Some(HostedToolDialect::OpenAi),
+        hosted_tool_dialect: Some(HostedToolDialect::DeepSeek),
         native_web_search: true,
         request_metadata: RequestMetadataPolicy::StandardHeadersOnly,
         session_auth: BuiltInSessionAuthKind::ApiKeyOnly,
         xai_services: XaiServicePolicy::Denied,
+        cache_policy: crate::CachePolicy::DEEPSEEK,
+        tool_search: crate::ToolSearchCapability::None,
+        compaction: crate::ProviderCompaction::LocalSummary,
+        requires_encrypted_reasoning: false,
     };
 
     /// Meta's OpenAI-compatible Responses API. Muse Spark models use standard
@@ -1716,6 +1797,10 @@ impl ProviderProfile {
         request_metadata: RequestMetadataPolicy::StandardHeadersOnly,
         session_auth: BuiltInSessionAuthKind::ApiKeyOnly,
         xai_services: XaiServicePolicy::Denied,
+        cache_policy: crate::CachePolicy::META,
+        tool_search: crate::ToolSearchCapability::None,
+        compaction: crate::ProviderCompaction::LocalSummary,
+        requires_encrypted_reasoning: true,
     };
 
     /// OpenCode Go routes individual models over either OpenAI-compatible Chat
@@ -1734,6 +1819,10 @@ impl ProviderProfile {
         request_metadata: RequestMetadataPolicy::StandardHeadersOnly,
         session_auth: BuiltInSessionAuthKind::ApiKeyOnly,
         xai_services: XaiServicePolicy::Denied,
+        cache_policy: crate::CachePolicy::OPEN_CODE_GO,
+        tool_search: crate::ToolSearchCapability::None,
+        compaction: crate::ProviderCompaction::LocalSummary,
+        requires_encrypted_reasoning: false,
     };
 
     /// Wafer AI's OpenAI-compatible Chat Completions API. Wafer supports
@@ -1753,6 +1842,10 @@ impl ProviderProfile {
         request_metadata: RequestMetadataPolicy::StandardHeadersOnly,
         session_auth: BuiltInSessionAuthKind::ApiKeyOnly,
         xai_services: XaiServicePolicy::Denied,
+        cache_policy: crate::CachePolicy::WAFER,
+        tool_search: crate::ToolSearchCapability::None,
+        compaction: crate::ProviderCompaction::LocalSummary,
+        requires_encrypted_reasoning: false,
     };
 
     /// Z AI's OpenAI-compatible Chat Completions API (GLM Coding Plan
@@ -1773,6 +1866,10 @@ impl ProviderProfile {
         request_metadata: RequestMetadataPolicy::StandardHeadersOnly,
         session_auth: BuiltInSessionAuthKind::ApiKeyOnly,
         xai_services: XaiServicePolicy::Denied,
+        cache_policy: crate::CachePolicy::ZAI,
+        tool_search: crate::ToolSearchCapability::None,
+        compaction: crate::ProviderCompaction::LocalSummary,
+        requires_encrypted_reasoning: false,
     };
 
     /// RunInfra's OpenAI-compatible Chat Completions API. Hosted models
@@ -1794,6 +1891,10 @@ impl ProviderProfile {
         request_metadata: RequestMetadataPolicy::StandardHeadersOnly,
         session_auth: BuiltInSessionAuthKind::ApiKeyOnly,
         xai_services: XaiServicePolicy::Denied,
+        cache_policy: crate::CachePolicy::RUNINFRA,
+        tool_search: crate::ToolSearchCapability::None,
+        compaction: crate::ProviderCompaction::LocalSummary,
+        requires_encrypted_reasoning: false,
     };
 
     /// Google Gemini API / AI Studio OpenAI-compatible Chat Completions and
@@ -1809,17 +1910,21 @@ impl ProviderProfile {
             google_ai_studio: true,
         },
         code_mode_transport: CodeModeTransport::Unsupported,
-        hosted_tool_dialect: None,
-        native_web_search: false,
+        hosted_tool_dialect: Some(HostedToolDialect::Google),
+        native_web_search: true,
         request_metadata: RequestMetadataPolicy::StandardHeadersOnly,
         session_auth: BuiltInSessionAuthKind::ApiKeyOnly,
         xai_services: XaiServicePolicy::Denied,
+        cache_policy: crate::CachePolicy::GEMINI,
+        tool_search: crate::ToolSearchCapability::None,
+        compaction: crate::ProviderCompaction::LocalSummary,
+        requires_encrypted_reasoning: false,
     };
 
     /// OpenRouter's OpenAI-compatible Chat Completions gateway. Models are
     /// discovered live from `GET /models`, including per-model reasoning
-    /// efforts. The transport is Chat-only with client function tools. No
-    /// hosted tools, native web search, or OAuth.
+    /// efforts. Hosted search uses `{ "type": "openrouter:web_search" }`
+    /// rather than OpenAI `web_search`.
     pub const OPENROUTER: Self = Self {
         provider: ModelProvider::OpenRouter,
         backends: ProviderBackends {
@@ -1829,11 +1934,15 @@ impl ProviderProfile {
             google_ai_studio: false,
         },
         code_mode_transport: CodeModeTransport::Unsupported,
-        hosted_tool_dialect: None,
-        native_web_search: false,
+        hosted_tool_dialect: Some(HostedToolDialect::OpenRouter),
+        native_web_search: true,
         request_metadata: RequestMetadataPolicy::StandardHeadersOnly,
         session_auth: BuiltInSessionAuthKind::ApiKeyOnly,
         xai_services: XaiServicePolicy::Denied,
+        cache_policy: crate::CachePolicy::OPENROUTER,
+        tool_search: crate::ToolSearchCapability::None,
+        compaction: crate::ProviderCompaction::LocalSummary,
+        requires_encrypted_reasoning: false,
     };
 
     /// A user-supplied server address reached with the model's own API key.
@@ -1857,6 +1966,10 @@ impl ProviderProfile {
         request_metadata: RequestMetadataPolicy::StandardHeadersOnly,
         session_auth: BuiltInSessionAuthKind::ApiKeyOnly,
         xai_services: XaiServicePolicy::Denied,
+        cache_policy: crate::CachePolicy::NONE,
+        tool_search: crate::ToolSearchCapability::None,
+        compaction: crate::ProviderCompaction::LocalSummary,
+        requires_encrypted_reasoning: false,
     };
 
     pub const fn id(self) -> &'static str {
@@ -2088,11 +2201,14 @@ impl ApiBackend {
         matches!(self, Self::Messages)
     }
 
-    /// Whether [`ConversationRequest::prompt_cache_key`] reaches the wire. Only the Responses mapping sends it, so a key set elsewhere is inert.
+    /// Whether the **mapping** copies [`ConversationRequest::prompt_cache_key`]
+    /// onto the backend body. Chat Completions and Responses both have the
+    /// field; sanitizers then strip it unless [`crate::CachePolicy::forwards_key`]
+    /// is true for the active profile.
     ///
     /// [`ConversationRequest::prompt_cache_key`]: crate::conversation::ConversationRequest::prompt_cache_key
     pub fn forwards_prompt_cache_key(&self) -> bool {
-        matches!(self, Self::Responses)
+        matches!(self, Self::Responses | Self::ChatCompletions)
     }
 
     /// Request-body cap the hosts speaking this protocol enforce; the budget when a model sets no `max_request_bytes`.
@@ -2399,7 +2515,7 @@ mod tests {
                     google_ai_studio: false,
                 },
                 code_mode_transport: CodeModeTransport::FunctionEnvelope,
-                hosted_tools: Some(HostedToolDialect::OpenAi),
+                hosted_tools: Some(HostedToolDialect::DeepSeek),
                 native_web_search: true,
                 request_metadata: RequestMetadataPolicy::StandardHeadersOnly,
                 session_auth: BuiltInSessionAuthKind::ApiKeyOnly,
@@ -2501,8 +2617,8 @@ mod tests {
                     google_ai_studio: true,
                 },
                 code_mode_transport: CodeModeTransport::Unsupported,
-                hosted_tools: None,
-                native_web_search: false,
+                hosted_tools: Some(HostedToolDialect::Google),
+                native_web_search: true,
                 request_metadata: RequestMetadataPolicy::StandardHeadersOnly,
                 session_auth: BuiltInSessionAuthKind::ApiKeyOnly,
                 xai_services: XaiServicePolicy::Denied,
@@ -2518,8 +2634,8 @@ mod tests {
                     google_ai_studio: false,
                 },
                 code_mode_transport: CodeModeTransport::Unsupported,
-                hosted_tools: None,
-                native_web_search: false,
+                hosted_tools: Some(HostedToolDialect::OpenRouter),
+                native_web_search: true,
                 request_metadata: RequestMetadataPolicy::StandardHeadersOnly,
                 session_auth: BuiltInSessionAuthKind::ApiKeyOnly,
                 xai_services: XaiServicePolicy::Denied,
@@ -2559,6 +2675,15 @@ mod tests {
             assert_eq!(profile.request_metadata, case.request_metadata);
             assert_eq!(profile.session_auth, case.session_auth);
             assert_eq!(profile.xai_services, case.xai_services);
+            assert_eq!(profile.cache_policy, case.provider.profile().cache_policy);
+            assert_eq!(profile.compaction, case.provider.profile().compaction);
+            assert_eq!(
+                profile.requires_encrypted_reasoning,
+                matches!(
+                    case.provider,
+                    ModelProvider::Xai | ModelProvider::Codex | ModelProvider::Meta
+                )
+            );
             assert_eq!(profile.is_xai(), case.provider.is_xai());
             assert_eq!(profile.is_codex(), case.provider.is_codex());
             assert_eq!(profile.is_kimi(), case.provider.is_kimi());
