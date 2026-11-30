@@ -396,6 +396,11 @@ pub enum ChatStateCommand {
         reply: oneshot::Sender<bool>,
     },
 
+    HasDeclaredToolCall {
+        call_id: String,
+        reply: oneshot::Sender<bool>,
+    },
+
     /// Get the text content of the last assistant message with non-empty text.
     /// Returns `None` if no such message exists.
     /// Cheaper than `GetConversation` when only the final assistant response is needed.

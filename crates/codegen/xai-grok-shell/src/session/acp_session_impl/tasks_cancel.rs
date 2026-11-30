@@ -926,8 +926,17 @@ impl SessionActor {
                 .tool_bridge()
                 .kill_foreground_commands_by_owner(&self.session_info.id.0)
                 .await;
+            return;
         }
 
+        self.record_backgrounded_command_notices(backgrounded).await;
+    }
+
+    async fn record_backgrounded_command_notices(
+        &self,
+        backgrounded: Vec<xai_grok_tools::computer::types::BackgroundedForeground>,
+    ) {
+        let mut reminders = Vec::new();
         for backgrounded_command in backgrounded {
             let message = format!(
                 "Command was moved to the background because the user sent a new message. \
@@ -935,11 +944,24 @@ impl SessionActor {
                  with {} (task_id: {}).",
                 self.tool_context.task_output_tool_name, backgrounded_command.tool_call_id
             );
-            self.chat_state_handle
-                .push_tool_result(ConversationItem::tool_result(
-                    backgrounded_command.tool_call_id,
-                    message,
-                ));
+            if self
+                .chat_state_handle
+                .has_declared_tool_call(&backgrounded_command.tool_call_id)
+                .await
+            {
+                self.chat_state_handle
+                    .push_tool_result(ConversationItem::tool_result(
+                        backgrounded_command.tool_call_id,
+                        message,
+                    ));
+            } else {
+                reminders.push(message);
+            }
+        }
+        // A reminder closes the current tool-result run. Append it after all
+        // direct results in case the terminal returned a nested command first.
+        if !reminders.is_empty() {
+            self.push_system_reminder(&reminders.join("\n"));
         }
     }
 
@@ -958,6 +980,58 @@ impl SessionActor {
                 .kill_foreground_commands()
                 .await;
         }
+    }
+}
+
+#[cfg(test)]
+mod backgrounded_command_tests {
+    use super::super::support::{create_test_actor, run_on_session_sized_stack};
+    use super::*;
+    use xai_grok_sampling_types::ToolCall;
+    use xai_grok_tools::computer::types::BackgroundedForeground;
+
+    #[test]
+    fn send_now_keeps_direct_results_before_nested_command_reminders() {
+        run_on_session_sized_stack(|| {
+            Box::pin(async {
+                let (gateway_tx, _gateway_rx) = tokio::sync::mpsc::unbounded_channel();
+                let (persistence_tx, _persistence_rx) = tokio::sync::mpsc::unbounded_channel();
+                let actor = create_test_actor(0, 256_000, 85, gateway_tx, persistence_tx).await;
+                let chat = &actor.chat_state_handle;
+                chat.push_assistant_response(ConversationItem::assistant_tool_calls(vec![
+                    ToolCall::custom("outer-call", "ctc_outer", "exec", "text(42)"),
+                    ToolCall {
+                        id: "direct-call".into(),
+                        name: "run_terminal_command".into(),
+                        arguments: "{}".into(),
+                    },
+                ]));
+                chat.repair_dangling_after_harness_halt("user_cancel", HashMap::new());
+
+                actor
+                    .record_backgrounded_command_notices(Vec::from(
+                        ["exec-nested", "direct-call"].map(|id| BackgroundedForeground {
+                            tool_call_id: id.into(),
+                        }),
+                    ))
+                    .await;
+
+                let history = chat.get_conversation().await;
+                assert!(
+                    matches!(
+                        &history[..],
+                        [ConversationItem::Assistant(_), ConversationItem::CustomToolOutput(outer),
+                            ConversationItem::ToolResult(direct), reminder @ ConversationItem::User(_)]
+                            if outer.call_id == "outer-call"
+                                && direct.tool_call_id == "direct-call"
+                                && direct.content.contains("task_id: direct-call")
+                                && reminder.text_content().contains("<system-reminder>")
+                                && reminder.text_content().contains("task_id: exec-nested")
+                    ),
+                    "{history:?}"
+                );
+            })
+        });
     }
 }
 

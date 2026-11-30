@@ -670,6 +670,18 @@ impl ChatStateHandle {
         .unwrap_or(false)
     }
 
+    /// Whether an assistant message declared this call in model history.
+    pub async fn has_declared_tool_call(&self, call_id: &str) -> bool {
+        self.query("HasDeclaredToolCall", |reply| {
+            ChatStateCommand::HasDeclaredToolCall {
+                call_id: call_id.to_owned(),
+                reply,
+            }
+        })
+        .await
+        .unwrap_or(false)
+    }
+
     /// Get the text content of the last assistant message with non-empty text.
     ///
     /// Returns `None` if no such message exists or the actor is dead.

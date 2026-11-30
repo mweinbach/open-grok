@@ -38,6 +38,14 @@ fn test_config_with_window(context_window: u64) -> SamplingConfig {
     }
 }
 
+fn assistant_tool_call(id: &str) -> ConversationItem {
+    ConversationItem::assistant_tool_calls(vec![xai_grok_sampling_types::ToolCall {
+        id: id.into(),
+        name: "read_file".into(),
+        arguments: "{}".into(),
+    }])
+}
+
 /// Test harness that spawns an actor and keeps the event + persistence channels.
 struct TestHarness {
     handle: crate::handle::ChatStateHandle,
@@ -3021,6 +3029,56 @@ async fn has_dangling_tool_calls_reflects_unanswered_calls() {
 }
 
 #[tokio::test]
+async fn has_declared_tool_call_tracks_history() {
+    use xai_grok_sampling_types::ToolCall;
+    let h = TestHarness::new();
+    assert!(!h.handle.has_declared_tool_call("call_1").await);
+
+    h.handle
+        .push_assistant_response(ConversationItem::assistant_tool_calls(vec![ToolCall {
+            id: "call_1".into(),
+            name: "my_tool".to_string(),
+            arguments: "{}".into(),
+        }]));
+    assert!(h.handle.has_declared_tool_call("call_1").await);
+    assert!(!h.handle.has_declared_tool_call("exec-01a22bc9-18b4").await);
+}
+
+#[tokio::test]
+async fn integrity_repair_strips_orphaned_tool_result() {
+    use xai_grok_sampling_types::{CustomToolOutputItem, ToolCall};
+
+    let mut h = TestHarness::with_conversation(vec![
+        ConversationItem::user("run a command"),
+        ConversationItem::assistant_tool_calls(vec![ToolCall::custom(
+            "call_1", "ctc_1", "exec", "text(42)",
+        )]),
+        ConversationItem::custom_tool_output(CustomToolOutputItem::text("call_1", "done")),
+        ConversationItem::tool_result(
+            "exec-01a22bc9-18b4",
+            "Command was moved to the background because the user sent a new message.",
+        ),
+    ]);
+
+    let request = h
+        .handle
+        .build_request(vec![], None, false, None, "c".into(), "next".into())
+        .await
+        .unwrap();
+    assert!(matches!(
+        &request.items[..],
+        [ConversationItem::User(_), ConversationItem::Assistant(_), ConversationItem::CustomToolOutput(output)]
+            if output.call_id == "call_1"
+    ));
+    let expected = serde_json::to_value(&request.items).unwrap();
+    let persisted = h.drain_persistence();
+    assert!(persisted.iter().any(|record| matches!(
+        record,
+        PersistenceRecord::ReplaceHistory(items) if serde_json::to_value(items).unwrap() == expected
+    )));
+}
+
+#[tokio::test]
 async fn get_last_assistant_text_empty_conversation() {
     let h = TestHarness::new();
     assert!(h.handle.get_last_assistant_text().await.is_none());
@@ -3275,8 +3333,7 @@ async fn get_conversation_counts_mixed() {
     let h = TestHarness::new();
     h.handle.push_user_message(ConversationItem::system("sys"));
     h.handle.push_user_message(ConversationItem::user("q1"));
-    h.handle
-        .push_assistant_response(ConversationItem::assistant("a1"));
+    h.handle.push_assistant_response(assistant_tool_call("c1"));
     h.handle
         .push_tool_result(ConversationItem::tool_result("c1", "r1"));
     h.handle.push_user_message(ConversationItem::user("q2"));
@@ -3388,9 +3445,10 @@ async fn push_turns(handle: &crate::handle::ChatStateHandle, turns: usize, conte
     for i in 0..turns {
         handle.push_user_message(ConversationItem::user(format!("q{i}")));
         handle.increment_prompt_index();
-        handle.push_assistant_response(ConversationItem::assistant(format!("a{i}")));
+        let call_id = format!("call_{i}");
+        handle.push_assistant_response(assistant_tool_call(&call_id));
         handle.push_tool_result(ConversationItem::tool_result(
-            format!("call_{i}"),
+            call_id,
             "x".repeat(content_len),
         ));
     }
@@ -3704,11 +3762,9 @@ async fn prune_retained_synthetic_user_does_not_advance_age() {
     for i in 0..3usize {
         handle.push_user_message(ConversationItem::user(format!("real q{i}")));
         handle.increment_prompt_index(); // prompt_index = i+1
-        handle.push_assistant_response(ConversationItem::assistant(format!("a{i}")));
-        handle.push_tool_result(ConversationItem::tool_result(
-            format!("call_{i}"),
-            "x".repeat(10_000),
-        ));
+        let call_id = format!("call_{i}");
+        handle.push_assistant_response(assistant_tool_call(&call_id));
+        handle.push_tool_result(ConversationItem::tool_result(call_id, "x".repeat(10_000)));
     }
 
     // Two synthetic User items injected mid-turn (e.g. doom-loop warnings).
@@ -4544,7 +4600,7 @@ async fn request_does_not_prune_when_over_half_context() {
     h.handle.increment_prompt_index();
     h.handle.push_user_message(ConversationItem::user("q1"));
     h.handle
-        .push_assistant_response(ConversationItem::assistant("a1"));
+        .push_assistant_response(assistant_tool_call("old-skill"));
     h.handle.push_tool_result(ConversationItem::tool_result(
         "old-skill",
         "x".repeat(24_000),
@@ -4590,8 +4646,7 @@ async fn prefix_stable_with_large_tool_results_over_half_context() {
 
     h.handle.push_user_message(ConversationItem::system("sys"));
     h.handle.push_user_message(ConversationItem::user("q1"));
-    h.handle
-        .push_assistant_response(ConversationItem::assistant("a1"));
+    h.handle.push_assistant_response(assistant_tool_call("c1"));
     h.handle
         .push_tool_result(ConversationItem::tool_result("c1", "x".repeat(8_000)));
     h.handle.push_user_message(ConversationItem::user("q2"));
@@ -4602,8 +4657,7 @@ async fn prefix_stable_with_large_tool_results_over_half_context() {
         .await
         .unwrap();
 
-    h.handle
-        .push_assistant_response(ConversationItem::assistant("a2"));
+    h.handle.push_assistant_response(assistant_tool_call("c2"));
     h.handle
         .push_tool_result(ConversationItem::tool_result("c2", "y".repeat(8_000)));
     h.handle.push_user_message(ConversationItem::user("q3"));
@@ -4627,7 +4681,7 @@ async fn prune_for_fresh_input_trims_old_tool_results() {
     h.handle.increment_prompt_index();
     h.handle.push_user_message(ConversationItem::user("q1"));
     h.handle
-        .push_assistant_response(ConversationItem::assistant("a1"));
+        .push_assistant_response(assistant_tool_call("old-skill"));
     h.handle.push_tool_result(ConversationItem::tool_result(
         "old-skill",
         "x".repeat(8_000),
@@ -5899,7 +5953,7 @@ async fn prefix_stable_after_tool_result_pruning() {
         .push_user_message(ConversationItem::user("q1"));
     harness
         .handle
-        .push_assistant_response(ConversationItem::assistant("a1"));
+        .push_assistant_response(assistant_tool_call("c1"));
     harness
         .handle
         .push_tool_result(ConversationItem::tool_result("c1", "x".repeat(500)));
@@ -5915,7 +5969,7 @@ async fn prefix_stable_after_tool_result_pruning() {
 
     harness
         .handle
-        .push_assistant_response(ConversationItem::assistant("a2"));
+        .push_assistant_response(assistant_tool_call("c2"));
     harness
         .handle
         .push_tool_result(ConversationItem::tool_result("c2", "y".repeat(500)));

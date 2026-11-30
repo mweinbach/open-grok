@@ -5079,6 +5079,34 @@ pub fn has_dangling_tool_calls(conversation: &[ConversationItem]) -> bool {
     false
 }
 
+pub fn declares_tool_call(conversation: &[ConversationItem], call_id: &str) -> bool {
+    let call_id = provider_tool_call_id(call_id);
+    conversation.iter().any(|item| match item {
+        ConversationItem::Assistant(a) => a.tool_calls.iter().any(|tc| tc.call_id() == call_id),
+        _ => false,
+    })
+}
+
+/// Remove outputs with no declared owner, leaving adjacency repair to callers
+/// that explicitly request a full history repair.
+pub fn strip_orphaned_tool_results(conversation: &mut Vec<ConversationItem>) -> usize {
+    let declared: std::collections::HashSet<String> = conversation
+        .iter()
+        .filter_map(|item| match item {
+            ConversationItem::Assistant(a) => Some(a.tool_calls.iter()),
+            _ => None,
+        })
+        .flatten()
+        .map(|tc| tc.call_id().to_owned())
+        .collect();
+    let before = conversation.len();
+    conversation.retain(|item| match tool_output_call_id(item) {
+        Some(call_id) => declared.contains(call_id),
+        None => true,
+    });
+    before - conversation.len()
+}
+
 pub fn synthetic_dangling_result_text(name: &str, reason: DanglingToolCallReason) -> String {
     // Exhaustive match — no `_ =>` guard — so adding a new variant is a
     // compile-time error at every call site that renders these messages.
@@ -11247,6 +11275,71 @@ mod tests {
             assistant_with_calls(&[("c1", "a"), ("c2", "b")]),
             ConversationItem::tool_result("c1", "ok"),
         ]));
+    }
+
+    #[test]
+    fn test_declares_tool_call() {
+        assert!(!declares_tool_call(
+            &[
+                ConversationItem::user("hello"),
+                assistant_with_calls(&[("call_00", "exec")]),
+                ConversationItem::tool_result("call_00", "done"),
+            ],
+            "exec-01a22bc9-18b4",
+        ));
+        assert!(declares_tool_call(
+            &[
+                ConversationItem::user("hello"),
+                assistant_with_calls(&[("call_00", "exec")]),
+            ],
+            "call_00",
+        ));
+        assert!(declares_tool_call(
+            &[
+                assistant_with_calls(&[("call_00", "exec")]),
+                ConversationItem::tool_result("call_00", "done"),
+            ],
+            "call_00",
+        ));
+        assert!(declares_tool_call(
+            &[
+                assistant_with_calls(&[("c1", "a"), ("c2", "b")]),
+                ConversationItem::tool_result("c1", "ok"),
+            ],
+            "c2",
+        ));
+        let native_call = ToolCall::custom("call_native", "ctc_native", "exec", "text(42)");
+        let stored_id = native_call.id.clone();
+        let native_history = [ConversationItem::assistant_tool_calls(vec![native_call])];
+        assert!(declares_tool_call(&native_history, "call_native"));
+        assert!(declares_tool_call(&native_history, &stored_id));
+    }
+
+    #[test]
+    fn test_strip_orphaned_tool_results() {
+        let mut conv = vec![
+            ConversationItem::user("hello"),
+            ConversationItem::assistant_tool_calls(vec![ToolCall::custom(
+                "call_00", "ctc_00", "exec", "text(42)",
+            )]),
+            ConversationItem::custom_tool_output(CustomToolOutputItem::text("call_00", "done")),
+            ConversationItem::tool_result(
+                "exec-01a22bc9-18b4",
+                "Command was moved to the background because the user sent a new message.",
+            ),
+        ];
+        assert_eq!(strip_orphaned_tool_results(&mut conv), 1);
+        assert_eq!(conv.len(), 3);
+        assert!(!has_dangling_tool_calls(&conv));
+
+        let mut paired = vec![
+            ConversationItem::user("hello"),
+            assistant_with_calls(&[("c1", "read_file")]),
+            ConversationItem::user("interjection"),
+            ConversationItem::tool_result("c1", "ok"),
+        ];
+        assert_eq!(strip_orphaned_tool_results(&mut paired), 0);
+        assert_eq!(paired.len(), 4);
     }
 
     #[test]

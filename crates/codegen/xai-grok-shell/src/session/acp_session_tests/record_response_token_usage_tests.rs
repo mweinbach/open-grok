@@ -121,9 +121,13 @@ async fn build_session_info_used_reflects_recorded_response() {
             // assertion. Bytes/4 of these strings is small but >0.
             // The trailing `_and_ack` flushes the actor mailbox so the
             // subsequent query sees the writes.
-            actor
-                .chat_state_handle
-                .push_assistant_response(ConversationItem::assistant("hi there hi there hi there"));
+            actor.chat_state_handle.push_assistant_response(
+                ConversationItem::assistant_tool_calls(vec![xai_grok_sampling_types::ToolCall {
+                    id: "call-1".into(),
+                    name: "read_file".into(),
+                    arguments: "{}".into(),
+                }]),
+            );
             actor
                 .chat_state_handle
                 .push_tool_result(ConversationItem::tool_result(

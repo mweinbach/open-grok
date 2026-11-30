@@ -84,7 +84,7 @@ impl ChatStateActor {
         (changed, disk_ack)
     }
 
-    /// Repair any dangling tool calls in the conversation and persist the fix.
+    /// Repair dangling tool calls and strip unowned tool results, then persist the fix.
     ///
     /// A "dangling" tool call is an assistant message with tool call IDs that
     /// lack matching `ToolResult` entries. This can happen when:
@@ -93,8 +93,7 @@ impl ChatStateActor {
     /// - The tokio task is aborted at an `.await` point
     ///
     /// This method repairs the state in-place and persists the fix to disk.
-    /// It is idempotent — calling it on a clean conversation is a cheap no-op
-    /// (single forward scan, no allocations).
+    /// It is idempotent and only persists a replacement when history changes.
     ///
     /// Only call at write boundaries where the previous turn is definitively
     /// over (`ChatState::new()`, `push_user_message()`, `BuildConversationRequest`).
@@ -125,6 +124,14 @@ impl ChatStateActor {
                     "Removed duplicate tool results in conversation"
                 );
             }
+            let stripped_orphans =
+                xai_grok_sampling_types::strip_orphaned_tool_results(conversation);
+            if stripped_orphans > 0 {
+                tracing::warn!(
+                    stripped_orphans,
+                    "Stripped tool results with no owning tool call"
+                );
+            }
             let repaired = repair_dangling_tool_calls_with(conversation, |id, name| {
                 answers
                     .remove(id)
@@ -136,7 +143,7 @@ impl ChatStateActor {
                     "Repaired dangling tool calls in conversation"
                 );
             }
-            repaired + deduped
+            repaired + deduped + stripped_orphans
         });
         if !answers.is_empty() {
             tracing::debug!(
@@ -204,9 +211,8 @@ impl ChatStateActor {
 
     /// Out-of-band history repair (`x.ai/session/repair`): run
     /// [`crate::compaction_utils::repair_history`] and persist changes via
-    /// [`Self::replace_conversation`]. Unlike
-    /// [`Self::ensure_conversation_integrity`], this also removes orphaned
-    /// `ToolResult`s — the shape that bricks a session with provider 400s.
+    /// [`Self::replace_conversation`]. This also removes results displaced
+    /// from the tool-output run of their declared call.
     /// `dry_run` only reports.
     pub(super) fn repair_history(
         &mut self,
