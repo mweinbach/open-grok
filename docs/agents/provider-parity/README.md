@@ -28,6 +28,7 @@ not start until `guides/cross-cutting.md` and the target provider's
 | --- | --- | --- |
 | Rubric / manifest | [`_research-rubric.md`](_research-rubric.md), [`_wave-manifest.md`](_wave-manifest.md) | — |
 | Map | [research/00-provider-map-raw.md](research/00-provider-map-raw.md) | [00-provider-map.md](00-provider-map.md) |
+| Z AI | [research/zai.md](research/zai.md) | [guides/zai.md](guides/zai.md) |
 
 ## Pending (not yet in tree)
 
@@ -46,7 +47,6 @@ an invitation to implement.
 | DeepSeek | `research/deepseek.md` | `guides/deepseek.md` |
 | Meta API | `research/meta.md` | `guides/meta.md` |
 | Wafer AI | `research/wafer.md` | `guides/wafer.md` |
-| Z AI | `research/zai.md` | `guides/zai.md` |
 | RunInfra | `research/runinfra.md` | `guides/runinfra.md` |
 | Google Gemini | `research/gemini.md` | `guides/gemini.md` |
 | OpenCode Go | `research/opencode-go.md` | `guides/opencode-go.md` |
