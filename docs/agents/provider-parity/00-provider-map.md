@@ -7,6 +7,11 @@ Vendor-doc gaps and executable fix guides live beside this file under
 
 Kimi Platform and Kimi Code share `ModelProvider::Kimi` but are **two
 credential/catalog/host identities**. They are listed separately below.
+Antigravity appears in `/login` but is **not** a `ModelProvider` (ACP/OAuth
+side channel only — no adapter, catalog, or inference route).
+
+Raw slice-00 inventory (files, sanitizers, tests):
+[`research/00-provider-map-raw.md`](research/00-provider-map-raw.md).
 
 ## Axes (every route is a triple)
 
@@ -42,7 +47,7 @@ Adapter registry: `crates/codegen/xai-grok-sampler/src/provider.rs`.
 
 | Provider | Catalog / discovery | Auth | Adapter hooks of note |
 | --- | --- | --- | --- |
-| xAI | remote `chat_models_client.rs`, `$OPENGROK_HOME/models_cache.json` | `shell/src/auth/` → `auth.json` | `x-grok-*` headers, doom-loop opt-in |
+| xAI | `remote/client.rs` `fetch_models_blocking`, `$OPENGROK_HOME/models_cache.json`, `xai-grok-models/default_models.json` | `shell/src/auth/` → `auth.json` (`xai::api_key` + OIDC session) | `x-grok-*` headers, doom-loop opt-in |
 | Codex | `codex_models.rs`, `codex_models_cache.json` | `codex_auth.rs` → `codex-auth.json` | session/thread/request-id headers, `prompt_cache_key`, `x-codex-turn-state`, Max/Ultra mapping |
 | Kimi Platform | `kimi_models.rs` (`KimiApiEndpoint::Platform`) | `kimi::api_key`, `MOONSHOT_API_KEY` | strips temp/top_p/penalties/service_tier |
 | Kimi Code | `kimi_models.rs` (`KimiApiEndpoint::Code`) | `kimi_code::api_key`, `KIMI_CODE_API_KEY` | same adapter as Platform |
@@ -67,14 +72,14 @@ Shared streams: `xai-grok-sampler/src/stream/{chat_completions,responses,message
 | Codex | Codex Responses | `GROK_CODEX_INFERENCE_BASE_URL` (trust override) | OAuth store |
 | Kimi Platform | `https://api.moonshot.ai/v1` | `OPENGROK_KIMI_API_BASE_URL` | `MOONSHOT_API_KEY` |
 | Kimi Code | `https://api.kimi.com/coding/v1` | same env, host-selected | `KIMI_CODE_API_KEY` |
-| Fireworks | curated host in `fireworks_models.rs` | provider env | `FIREWORKS_API_KEY` (typical) |
-| DeepSeek | official DeepSeek API | process-level base override | `DEEPSEEK_API_KEY` |
+| Fireworks | `https://api.fireworks.ai/inference/v1` | `OPENGROK_FIREWORKS_API_BASE_URL` | `FIREWORKS_API_KEY` |
+| DeepSeek | `https://api.deepseek.com` | `OPENGROK_DEEPSEEK_API_BASE_URL` | `DEEPSEEK_API_KEY` |
 | Meta | `https://api.meta.ai/v1` | `OPENGROK_META_API_BASE_URL` | `META_API_KEY` |
 | Wafer | `https://pass.wafer.ai/v1` | `OPENGROK_WAFER_API_BASE_URL` | `WAFER_API_KEY` |
 | Z AI | `https://api.z.ai/api/coding/paas/v4` | `OPENGROK_ZAI_API_BASE_URL` | `ZAI_API_KEY` |
 | RunInfra | `https://api.runinfra.ai/v1` | `OPENGROK_RUNINFRA_API_BASE_URL` | `RUNINFRA_GATEWAY_KEY` / `RUNINFRA_API_KEY` |
 | Gemini | `https://generativelanguage.googleapis.com/v1beta/openai/` | `OPENGROK_GEMINI_API_BASE_URL` | `GEMINI_API_KEY` / `GOOGLE_API_KEY` |
-| OpenCode Go | catalog per model | — | stored `opencode_go::api_key` |
+| OpenCode Go | `https://opencode.ai/zen/go/v1` | `OPENGROK_OPENCODE_GO_API_BASE_URL` | `OPENCODE_API_KEY` / `opencode_go::api_key` |
 | OpenRouter | `https://openrouter.ai/api/v1` | `OPENGROK_OPENROUTER_API_BASE_URL` | `OPENROUTER_API_KEY` |
 | Custom | user-typed | n/a | row credential |
 
@@ -86,16 +91,17 @@ custom `base_url` is an intentional exception.
 | Mechanism | Where it lives | Who uses it |
 | --- | --- | --- |
 | `ConversationRequest.prompt_cache_key` | `sampling-types` conversation model | **Forwarded only on Responses** (`ApiBackend::forwards_prompt_cache_key`) |
-| `ProviderAdapter::prompt_cache_key` | sampler trait | **Codex only** (session id). xAI/DeepSeek/Meta/OpenAI dialects return `None` |
+| `ProviderAdapter::prompt_cache_key` | sampler trait | **Codex only** (session id). xAI/DeepSeek/Meta/OpenAI dialects return `None`; DeepSeek/Meta/Custom **strip** cache keys on the Responses body |
 | Session affinity headers | `apply_session_affinity_headers` | **Codex only** (`session-id`, `thread-id`, `x-client-request-id`) |
 | `x-grok-session-id` | `RequestMetadataPolicy::XGrokHeaders` | **xAI only** (telemetry + implicit cache affinity on their proxy) |
-| `cache_control: { type: ephemeral }` | `sampling-types/src/messages.rs` | Messages wire types exist; need audit of whether OpenCode Go / custom Messages actually emit breakpoints |
-| `cached_tokens` telemetry | pager `/cache`, shell upload trace | reported when the stream includes it |
+| `cache_control: { type: ephemeral }` | `apply_cache_breakpoints` in `conversation.rs` | Emitted on **any Messages backend** (xAI Messages, OpenCode Go Anthropic models, Custom Messages) — not a `ProviderProfile` flag |
+| `cached_tokens` telemetry | pager `/cache`, shell upload trace | reported when the stream includes it; Gemini Google AI Studio maps cached prompt tokens |
 | Automatic prefix caching | none as an explicit policy | Chat Completions providers rely on implicit prefix stability only |
 
-**Gap already visible in code:** Chat Completions and Google AI Studio cannot
-forward `prompt_cache_key`. Most API-key providers have **no** adapter-level
-cache policy. Messages `cache_control` is typed but not a `ProviderProfile` capability.
+**Gap already visible in code:** Chat Completions cannot forward `prompt_cache_key`.
+Most API-key providers have **no** adapter-level cache policy. Fireworks
+**advertises** a low/medium/high effort menu (and `/fast` tiers) then
+**strips** `reasoning_effort` in `sanitize_chat_request`.
 
 ## Tools surface today (code)
 
@@ -106,7 +112,7 @@ cache policy. Messages `cache_control` is typed but not a `ProviderProfile` capa
 | Native web search flag | `ProviderProfile.native_web_search` | xAI, Codex, DeepSeek, Meta |
 | Client search fallback | Perplexity, Kimi-gated | Kimi only when native is false |
 | Code Mode `exec`/`wait` | `CodeModeTransport` | Codex native custom grammar; xAI + DeepSeek + Meta function envelope |
-| Tool search / deferred tools | Code Mode `described_tools` / `deferred_tools` in `session/code_mode.rs`; client `tool_search` permission name | **not** a `ProviderProfile` capability; not mapped to Anthropic/OpenAI/Gemini native deferred-tool APIs |
+| Tool search / deferred tools | Client BM25 `Bm25ToolSearchIndex` in `session/tool_index.rs`; Code Mode `described_tools` / `deferred_tools` / `is_code_mode_deferred_tool` | **not** a `ProviderProfile` capability; no vendor `tool_search` / `deferred_tools` wire types |
 | Parallel tool calls / `tool_choice` | conversation + backend mappings | shared; provider sanitizers may strip extras |
 
 `ModelInfo` has `experimental_supported_tools`, `supports_backend_search`,
@@ -123,8 +129,8 @@ Present: `context_window`, `max_completion_tokens`, `api_backend`, `provider`,
 **Missing as a shared field:** input modalities (image/audio/pdf/video),
 output modalities, explicit vs implicit cache, native tool-search, structured
 output support, thinking budget vs effort. Image acceptance is a **side table**
-(`model_image_input`) rather than catalog metadata — GLM-5 text-only is one
-example.
+(`model_image_input.rs`) rather than catalog metadata — GLM-5 / `glm-5p2`
+text-only spans **Z AI and Fireworks** by slug, independent of `ProviderProfile`.
 
 Catalog policies:
 
@@ -165,7 +171,7 @@ named profile hooks instead of copy-paste in `sanitize_chat_request`:
 
 - Drop per-message `model_id` (Fireworks, DeepSeek, OpenCode Go, Wafer, Z AI, RunInfra, Gemini, OpenRouter, Custom).
 - Drop `service_tier` (almost everyone except xAI/Codex/Fireworks priority).
-- Drop `reasoning_effort` (Fireworks, Wafer) vs keep and remap (Z AI, RunInfra, Gemini, OpenRouter).
+- Drop `reasoning_effort` (Fireworks **despite catalog menus**, Wafer) vs keep and remap (Z AI, RunInfra, Gemini, OpenRouter).
 - Nested `reasoning` object (OpenRouter) vs top-level effort vs Z AI `thinking` object.
 - Fireworks JSON-schema normalization.
 - Kimi sampling-field strip (coding-lane policy applied to **both** Kimi endpoints).
@@ -181,6 +187,19 @@ map-level intent:
 3. `CompactionStrategy` on `ProviderProfile` (local summary / remote compact / none) with opaque-item isolation unchanged.
 4. `ModelCapabilities` on catalog entries (modalities, structured output, cache, hosted tools) filled from live `/models` when the vendor sends them.
 5. Trait defaults on `ProviderAdapter` so a new Chat Completions provider inherits prefix-stable implicit cache + client tools without a custom sanitizer fork.
+
+## Mapper quirks later slices must not miss
+
+1. One `ModelProvider::Kimi`, two worlds (`KimiApiEndpoint` + `kimi::api_key` vs `kimi_code::api_key`).
+2. Fireworks catalog efforts vs stripped wire `reasoning_effort`.
+3. Only Codex sends cache keys; DeepSeek/Meta/Custom Responses **strip** them.
+4. Messages `cache_control` is backend-wide, not provider-owned.
+5. Custom `ProviderBackends` includes `google_ai_studio` while staying least-privilege.
+6. RunInfra `/v1/responses` is chat-compat, not `ResponsesDialect`.
+7. No vendor-native tool-search dialect; deferred tools are local BM25 + Code Mode.
+8. Antigravity is `/login` only — 13 picker entries, 13 adapters, 14 logical inference providers.
+9. Export boundary still serializes as `ever_used_codex` for every denying profile.
+10. GLM-5 text-only image gate is slug-based across Z AI and Fireworks.
 
 ## Tests (starting set)
 
