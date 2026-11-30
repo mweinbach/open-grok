@@ -33,6 +33,8 @@ not start until `guides/cross-cutting.md` and the target provider's
 | Custom endpoint | [research/custom.md](research/custom.md) | [guides/custom.md](guides/custom.md) |
 | Google Gemini | [research/gemini.md](research/gemini.md) | [guides/gemini.md](guides/gemini.md) |
 | OpenCode Go | [research/opencode-go.md](research/opencode-go.md) | [guides/opencode-go.md](guides/opencode-go.md) |
+| Meta API | [research/meta.md](research/meta.md) | [guides/meta.md](guides/meta.md) |
+| Fireworks AI | [research/fireworks.md](research/fireworks.md) | [guides/fireworks.md](guides/fireworks.md) |
 
 ## Pending (not yet in tree)
 
@@ -46,9 +48,7 @@ an invitation to implement.
 | xAI | `research/xai.md` | `guides/xai.md` |
 | Kimi Platform | `research/kimi-platform.md` | `guides/kimi-platform.md` |
 | Kimi Code | `research/kimi-code.md` | `guides/kimi-code.md` |
-| Fireworks AI | `research/fireworks.md` | `guides/fireworks.md` |
 | DeepSeek | `research/deepseek.md` | `guides/deepseek.md` |
-| Meta API | `research/meta.md` | `guides/meta.md` |
 | Wafer AI | `research/wafer.md` | `guides/wafer.md` |
 | RunInfra | `research/runinfra.md` | `guides/runinfra.md` |
 | OpenRouter | `research/openrouter.md` | `guides/openrouter.md` |
