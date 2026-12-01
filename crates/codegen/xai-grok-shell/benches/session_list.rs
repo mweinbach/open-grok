@@ -533,6 +533,7 @@ fn write_summary(
         agent: Default::default(),
         sandbox_profile: Some("workspace".to_owned()),
         reasoning_effort: None,
+        context_window_selection: None,
         last_turn_summary: None,
         last_turn_summary_prompt_id: None,
         last_recap: None,

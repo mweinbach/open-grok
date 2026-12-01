@@ -244,17 +244,23 @@ pub(crate) fn conversation_body_bytes(conversation: &[ConversationItem]) -> usiz
         match item {
             ConversationItem::User(user) => {
                 for part in &mut user.content {
-                    if let ContentPart::Image { url } = part {
-                        image_url_bytes += encoded_url_bytes(url);
-                        *url = std::sync::Arc::<str>::from("");
+                    match part {
+                        ContentPart::Image { url } | ContentPart::File { url, .. } => {
+                            image_url_bytes += encoded_url_bytes(url);
+                            *url = std::sync::Arc::<str>::from("");
+                        }
+                        ContentPart::Text { .. } => {}
                     }
                 }
             }
             ConversationItem::ToolResult(result) => {
                 for part in &mut result.images {
-                    if let ContentPart::Image { url } = part {
-                        image_url_bytes += encoded_url_bytes(url);
-                        *url = std::sync::Arc::<str>::from("");
+                    match part {
+                        ContentPart::Image { url } | ContentPart::File { url, .. } => {
+                            image_url_bytes += encoded_url_bytes(url);
+                            *url = std::sync::Arc::<str>::from("");
+                        }
+                        ContentPart::Text { .. } => {}
                     }
                 }
                 for part in &mut result.ordered_content {

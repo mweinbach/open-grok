@@ -684,6 +684,11 @@ fn hash_item(item: &ConversationItem) -> u64 {
                         1u8.hash(&mut hasher);
                         url.hash(&mut hasher);
                     }
+                    ContentPart::File { filename, url } => {
+                        2u8.hash(&mut hasher);
+                        filename.hash(&mut hasher);
+                        url.hash(&mut hasher);
+                    }
                 }
             }
         }
@@ -708,6 +713,11 @@ fn hash_item(item: &ConversationItem) -> u64 {
                     }
                     ContentPart::Image { url } => {
                         1u8.hash(&mut hasher);
+                        url.hash(&mut hasher);
+                    }
+                    ContentPart::File { filename, url } => {
+                        2u8.hash(&mut hasher);
+                        filename.hash(&mut hasher);
                         url.hash(&mut hasher);
                     }
                 }
@@ -774,6 +784,10 @@ fn summarize_item(item: &ConversationItem) -> (String, Option<String>, usize, bo
                         len += url.len();
                         has_images = true;
                     }
+                    ContentPart::File { url, .. } => {
+                        len += url.len();
+                        has_images = true;
+                    }
                 }
             }
             let preview = truncate_preview(&text_buf, 40);
@@ -804,6 +818,7 @@ fn summarize_item(item: &ConversationItem) -> (String, Option<String>, usize, bo
                 match img {
                     ContentPart::Text { text } => len += text.len(),
                     ContentPart::Image { url } => len += url.len(),
+                    ContentPart::File { url, .. } => len += url.len(),
                 }
             }
             for block in &tr.ordered_content {

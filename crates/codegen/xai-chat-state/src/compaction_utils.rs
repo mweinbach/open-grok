@@ -138,10 +138,18 @@ pub(crate) fn strip_images(conversation: Vec<ConversationItem>) -> Vec<Conversat
         .map(|item| match item {
             ConversationItem::User(mut u) => {
                 for part in &mut u.content {
-                    if matches!(part, ContentPart::Image { .. }) {
-                        *part = ContentPart::Text {
-                            text: std::sync::Arc::<str>::from("[image]"),
-                        };
+                    match part {
+                        ContentPart::Image { .. } => {
+                            *part = ContentPart::Text {
+                                text: std::sync::Arc::<str>::from("[image]"),
+                            };
+                        }
+                        ContentPart::File { .. } => {
+                            *part = ContentPart::Text {
+                                text: std::sync::Arc::<str>::from("[file]"),
+                            };
+                        }
+                        ContentPart::Text { .. } => {}
                     }
                 }
                 ConversationItem::User(u)
@@ -578,6 +586,7 @@ fn codex_remote_compaction_v2_user(item: &ConversationItem) -> Option<Conversati
                 })
             }
             image @ ContentPart::Image { .. } => Some(image),
+            file @ ContentPart::File { .. } => Some(file),
         })
         .collect();
     (!user.content.is_empty()).then_some(ConversationItem::User(user))
@@ -599,6 +608,9 @@ fn truncate_codex_remote_compaction_v2_user(
     for part in user.content {
         match part {
             ContentPart::Image { url } => retained.push(ContentPart::Image { url }),
+            ContentPart::File { filename, url } => {
+                retained.push(ContentPart::File { filename, url })
+            }
             ContentPart::Text { text } => {
                 if remaining_text_tokens == 0 {
                     continue;
@@ -646,7 +658,7 @@ fn codex_remote_compaction_v2_user_text_tokens(item: &ConversationItem) -> u64 {
         .iter()
         .map(|part| match part {
             ContentPart::Text { text } => codex_remote_compaction_v2_text_tokens(text.len()),
-            ContentPart::Image { .. } => 0,
+            ContentPart::Image { .. } | ContentPart::File { .. } => 0,
         })
         .sum::<u64>()
         .max(1)
@@ -4033,6 +4045,7 @@ The user asked to read main.rs and lib.rs. main.rs prints hello world, lib.rs ha
             .iter()
             .filter_map(|part| match part {
                 ContentPart::Image { url } => Some(url.as_ref()),
+                ContentPart::File { url, .. } => Some(url.as_ref()),
                 ContentPart::Text { .. } => None,
             })
             .collect()
@@ -4710,7 +4723,7 @@ The user asked to read main.rs and lib.rs. main.rs prints hello world, lib.rs ha
                 assert_eq!(u.content.len(), 2);
                 match &u.content[1] {
                     ContentPart::Text { text } => assert_eq!(text.as_ref(), "[image]"),
-                    ContentPart::Image { .. } => {
+                    ContentPart::Image { .. } | ContentPart::File { .. } => {
                         panic!("image should have been stripped")
                     }
                 }

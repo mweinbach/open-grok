@@ -291,6 +291,15 @@ impl EffectiveToolSurface {
             function_tools.push(crate::session::code_mode::create_wait_tool());
         }
 
+        if provider == ModelProvider::OpenRouter
+            && function_tools.len() > 8
+            && !hosted_tools
+                .iter()
+                .any(|tool| matches!(tool, HostedTool::OpenRouterToolSearch))
+        {
+            hosted_tools.push(HostedTool::OpenRouterToolSearch);
+        }
+
         Ok(Self {
             function_tools,
             hosted_tools,
@@ -1084,6 +1093,63 @@ mod tests {
         );
         assert!(
             code_mode_exec_source(&function, Some(CodeModeTransport::NativeCustomGrammar)).is_err()
+        );
+    }
+
+    #[test]
+    fn openrouter_advertises_tool_search_only_when_the_function_surface_is_large() {
+        let few = vec![tool("bash"), tool("read"), tool("grep")];
+        let small = EffectiveToolSurface::build(
+            few.clone(),
+            &definitions(&few),
+            &[],
+            ToolMode::Direct,
+            ModelProvider::OpenRouter,
+            &ApiBackend::ChatCompletions,
+            false,
+        )
+        .unwrap();
+        assert!(
+            small
+                .hosted_tools
+                .iter()
+                .all(|tool| { !matches!(tool, HostedTool::OpenRouterToolSearch) })
+        );
+
+        let many: Vec<ToolSpec> = (0..9)
+            .map(|i| tool(&format!("extra_{i}")))
+            .chain([tool("bash")])
+            .collect();
+        let large = EffectiveToolSurface::build(
+            many.clone(),
+            &definitions(&many),
+            &[],
+            ToolMode::Direct,
+            ModelProvider::OpenRouter,
+            &ApiBackend::ChatCompletions,
+            false,
+        )
+        .unwrap();
+        assert!(
+            large
+                .hosted_tools
+                .iter()
+                .any(|tool| { matches!(tool, HostedTool::OpenRouterToolSearch) })
+        );
+        let xai = EffectiveToolSurface::build(
+            many.clone(),
+            &definitions(&many),
+            &[],
+            ToolMode::Direct,
+            ModelProvider::Xai,
+            &ApiBackend::Responses,
+            false,
+        )
+        .unwrap();
+        assert!(
+            xai.hosted_tools
+                .iter()
+                .all(|tool| { !matches!(tool, HostedTool::OpenRouterToolSearch) })
         );
     }
 }
