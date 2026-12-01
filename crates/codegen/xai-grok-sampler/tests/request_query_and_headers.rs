@@ -62,3 +62,78 @@ async fn request_carries_query_params_and_env_http_headers() {
     );
     assert_eq!(headers.get("x-tenant-token").unwrap(), "tenant-secret");
 }
+
+/// Spawn a server whose chat endpoint 307-redirects to a second server and
+/// return how many requests reached the redirect target and whether any of
+/// them carried the API key.
+async fn redirect_target_hits(provider: xai_grok_sampling_types::ModelProvider) -> (usize, bool) {
+    use axum::http::{StatusCode, header::LOCATION};
+    use axum::response::IntoResponse;
+
+    let hits: Arc<Mutex<Vec<HeaderMap>>> = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&hits);
+    let target = Router::new().route(
+        "/v1/chat/completions",
+        post(move |headers: HeaderMap| {
+            let sink = Arc::clone(&sink);
+            async move {
+                sink.lock().unwrap().push(headers);
+                "{}"
+            }
+        }),
+    );
+    let target_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target_addr = target_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(target_listener, target).await;
+    });
+
+    let location = format!(
+        "http://localhost:{}/v1/chat/completions",
+        target_addr.port()
+    );
+    let origin = Router::new().route(
+        "/v1/chat/completions",
+        post(move || {
+            let location = location.clone();
+            async move { (StatusCode::TEMPORARY_REDIRECT, [(LOCATION, location)]).into_response() }
+        }),
+    );
+    let origin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin_addr = origin_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(origin_listener, origin).await;
+    });
+
+    let mut cfg = support::test_config(&format!("http://{origin_addr}/v1"), "redirect-secret");
+    cfg.provider = provider;
+    cfg.auth_scheme = xai_grok_sampler::AuthScheme::XApiKey;
+    let client = SamplingClient::new(cfg).expect("client builds");
+    support::send_one(&client).await;
+
+    let hits = hits.lock().unwrap();
+    let leaked = hits.iter().any(|headers| {
+        headers
+            .values()
+            .any(|value| value.to_str().is_ok_and(|v| v.contains("redirect-secret")))
+    });
+    (hits.len(), leaked)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn custom_endpoint_never_follows_redirects_with_its_api_key() {
+    use xai_grok_sampling_types::ModelProvider;
+
+    // Control: a built-in provider still follows the redirect, and reqwest
+    // replays `x-api-key` to the new host (only `Authorization` is stripped).
+    // This proves the harness can observe a leak.
+    let (hits, leaked) = redirect_target_hits(ModelProvider::Xai).await;
+    assert!(
+        hits > 0 && leaked,
+        "control redirect was not followed with the key"
+    );
+
+    let (hits, leaked) = redirect_target_hits(ModelProvider::Custom).await;
+    assert_eq!(hits, 0, "Custom sampling must not follow redirects");
+    assert!(!leaked);
+}

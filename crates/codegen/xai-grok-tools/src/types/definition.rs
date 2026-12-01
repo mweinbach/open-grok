@@ -31,6 +31,7 @@ impl ToolDefinition {
                 name: name.into(),
                 description: description.map(Into::into),
                 parameters,
+                defer_loading: None,
             },
         }
     }
@@ -42,4 +43,8 @@ pub struct FunctionTool {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
     pub parameters: Value,
+    /// OpenRouter / Anthropic deferred tool loading. Omit unless tool-search
+    /// is active; never set on `openrouter:tool_search` itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub defer_loading: Option<bool>,
 }

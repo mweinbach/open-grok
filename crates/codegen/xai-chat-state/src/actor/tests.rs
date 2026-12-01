@@ -43,6 +43,7 @@ fn assistant_tool_call(id: &str) -> ConversationItem {
         id: id.into(),
         name: "read_file".into(),
         arguments: "{}".into(),
+        thought_signature: None,
     }])
 }
 
@@ -1588,6 +1589,7 @@ async fn build_request_repairs_dangling_tool_calls() {
             id: "call_1".into(),
             name: "my_tool".to_string(),
             arguments: "{}".into(),
+            thought_signature: None,
         }]),
         // No ToolResult for call_1 — repaired by ChatState::new() before any command.
     ]);
@@ -1743,11 +1745,13 @@ async fn build_request_with_multiple_tool_calls_and_results() {
                 id: "call_1".into(),
                 name: "tool_a".to_string(),
                 arguments: "{}".into(),
+                thought_signature: None,
             },
             ToolCall {
                 id: "call_2".into(),
                 name: "tool_b".to_string(),
                 arguments: "{}".into(),
+                thought_signature: None,
             },
         ]),
         ConversationItem::tool_result("call_1", "result a"),
@@ -1817,16 +1821,19 @@ async fn parallel_tool_calls_accept_first_reject_second_skip_third() {
                     id: "call_1".into(),
                     name: "read_file".to_string(),
                     arguments: r#"{"target_file":"src/main.rs"}"#.into(),
+                    thought_signature: None,
                 },
                 ToolCall {
                     id: "call_2".into(),
                     name: "edit_file".to_string(),
                     arguments: r#"{"target_file":"src/main.rs","new_string":"fixed"}"#.into(),
+                    thought_signature: None,
                 },
                 ToolCall {
                     id: "call_3".into(),
                     name: "run_terminal_cmd".to_string(),
                     arguments: r#"{"command":"cargo test"}"#.into(),
+                    thought_signature: None,
                 },
             ],
             model_id: Some("grok-3".to_string()),
@@ -1961,16 +1968,19 @@ async fn parallel_tool_calls_with_rejection_has_no_dangling_calls() {
                 id: "call_1".into(),
                 name: "read_file".to_string(),
                 arguments: "{}".into(),
+                thought_signature: None,
             },
             ToolCall {
                 id: "call_2".into(),
                 name: "edit_file".to_string(),
                 arguments: "{}".into(),
+                thought_signature: None,
             },
             ToolCall {
                 id: "call_3".into(),
                 name: "run_terminal_cmd".to_string(),
                 arguments: "{}".into(),
+                thought_signature: None,
             },
         ]));
 
@@ -2037,16 +2047,19 @@ async fn parallel_tool_calls_with_rejection_persists_all_items() {
                 id: "call_1".into(),
                 name: "read_file".to_string(),
                 arguments: "{}".into(),
+                thought_signature: None,
             },
             ToolCall {
                 id: "call_2".into(),
                 name: "edit_file".to_string(),
                 arguments: "{}".into(),
+                thought_signature: None,
             },
             ToolCall {
                 id: "call_3".into(),
                 name: "run_terminal_cmd".to_string(),
                 arguments: "{}".into(),
+                thought_signature: None,
             },
         ]));
     h.handle
@@ -2103,16 +2116,19 @@ async fn dangling_tool_calls_after_crash_are_repaired_on_load() {
                     id: "call_1".into(),
                     name: "read_file".to_string(),
                     arguments: r#"{"target_file":"src/main.rs"}"#.into(),
+                    thought_signature: None,
                 },
                 ToolCall {
                     id: "call_2".into(),
                     name: "edit_file".to_string(),
                     arguments: r#"{"target_file":"src/main.rs","new_string":"fixed"}"#.into(),
+                    thought_signature: None,
                 },
                 ToolCall {
                     id: "call_3".into(),
                     name: "run_terminal_cmd".to_string(),
                     arguments: r#"{"command":"cargo test"}"#.into(),
+                    thought_signature: None,
                 },
             ],
             model_id: Some("grok-3".to_string()),
@@ -2207,11 +2223,13 @@ async fn dangling_tool_calls_repair_is_consistent_between_state_and_request() {
                 id: "call_1".into(),
                 name: "read_file".to_string(),
                 arguments: "{}".into(),
+                thought_signature: None,
             },
             ToolCall {
                 id: "call_2".into(),
                 name: "edit_file".to_string(),
                 arguments: "{}".into(),
+                thought_signature: None,
             },
         ]),
         // Only call_1 has a result — call_2 is dangling
@@ -2256,16 +2274,19 @@ async fn all_tool_calls_dangling_after_crash() {
                 id: "call_1".into(),
                 name: "read_file".to_string(),
                 arguments: "{}".into(),
+                thought_signature: None,
             },
             ToolCall {
                 id: "call_2".into(),
                 name: "edit_file".to_string(),
                 arguments: "{}".into(),
+                thought_signature: None,
             },
             ToolCall {
                 id: "call_3".into(),
                 name: "run_terminal_cmd".to_string(),
                 arguments: "{}".into(),
+                thought_signature: None,
             },
         ]),
         // NO tool results at all — complete crash right after assistant was persisted
@@ -2352,16 +2373,19 @@ async fn live_cancel_before_any_tool_execution_repairs_on_next_user_message() {
                 id: "call_1".into(),
                 name: "read_file".to_string(),
                 arguments: r#"{"target_file":"src/main.rs"}"#.into(),
+                thought_signature: None,
             },
             ToolCall {
                 id: "call_2".into(),
                 name: "edit_file".to_string(),
                 arguments: "{}".into(),
+                thought_signature: None,
             },
             ToolCall {
                 id: "call_3".into(),
                 name: "run_terminal_cmd".to_string(),
                 arguments: r#"{"command":"cargo test"}"#.into(),
+                thought_signature: None,
             },
         ]));
 
@@ -2450,16 +2474,19 @@ async fn live_cancel_after_partial_tool_results_repairs_remaining() {
                 id: "call_1".into(),
                 name: "read_file".to_string(),
                 arguments: "{}".into(),
+                thought_signature: None,
             },
             ToolCall {
                 id: "call_2".into(),
                 name: "edit_file".to_string(),
                 arguments: "{}".into(),
+                thought_signature: None,
             },
             ToolCall {
                 id: "call_3".into(),
                 name: "run_terminal_cmd".to_string(),
                 arguments: "{}".into(),
+                thought_signature: None,
             },
         ]));
 
@@ -2570,6 +2597,7 @@ async fn harness_trace_items_ride_own_turn_not_the_live_capture() {
             id: "verifier-1".into(),
             name: "spawn_subagent".into(),
             arguments: "{}".into(),
+            thought_signature: None,
         }]),
         ConversationItem::tool_result("verifier-1", "Refuted"),
     ]);
@@ -2622,6 +2650,7 @@ async fn harness_trace_recorded_before_capture_seals_into_own_turn() {
             id: "planner-1".into(),
             name: "spawn_subagent".into(),
             arguments: "{}".into(),
+            thought_signature: None,
         }]),
         ConversationItem::tool_result("planner-1", "Done"),
     ]);
@@ -2669,6 +2698,7 @@ async fn harness_trace_turns_separate_per_flush_and_drain_clears() {
                 id: id.into(),
                 name: "spawn_subagent".into(),
                 arguments: "{}".into(),
+                thought_signature: None,
             }]),
             ConversationItem::tool_result(id, "Refuted"),
         ]
@@ -2856,6 +2886,7 @@ async fn turn_capture_survives_integrity_repair_prefix_shrink() {
         id: id.into(),
         name: "t".into(),
         arguments: "{}".into(),
+        thought_signature: None,
     };
     h.handle
         .push_assistant_response(ConversationItem::assistant_tool_calls(vec![
@@ -3019,6 +3050,7 @@ async fn has_dangling_tool_calls_reflects_unanswered_calls() {
             id: "call_1".into(),
             name: "my_tool".to_string(),
             arguments: "{}".into(),
+            thought_signature: None,
         }]));
     assert!(h.handle.has_dangling_tool_calls().await);
 
@@ -3039,6 +3071,7 @@ async fn has_declared_tool_call_tracks_history() {
             id: "call_1".into(),
             name: "my_tool".to_string(),
             arguments: "{}".into(),
+            thought_signature: None,
         }]));
     assert!(h.handle.has_declared_tool_call("call_1").await);
     assert!(!h.handle.has_declared_tool_call("exec-01a22bc9-18b4").await);
@@ -4842,6 +4875,7 @@ async fn repair_history_command_strips_orphan_and_persists() {
             id: "call_OK".into(),
             name: "read_file".to_string(),
             arguments: "{}".into(),
+            thought_signature: None,
         }]),
         ConversationItem::tool_result("call_OK", "fine"),
     ];
@@ -5474,6 +5508,7 @@ async fn get_trailing_assistant_report_stops_at_tool_boundary() {
             id: "call_1".into(),
             name: "my_tool".to_string(),
             arguments: "{}".into(),
+            thought_signature: None,
         }]));
     harness
         .handle
@@ -5779,6 +5814,7 @@ async fn get_trailing_assistant_report_joins_into_a_tool_calling_tail() {
         id: "call_1".into(),
         name: "my_tool".to_string(),
         arguments: "{}".into(),
+        thought_signature: None,
     }]);
     if let ConversationItem::Assistant(assistant) = &mut tail {
         assistant.content = "tence, done.".into();
@@ -5835,6 +5871,7 @@ async fn get_trailing_assistant_report_survives_trailing_tool_results() {
             id: "call_1".into(),
             name: "my_tool".to_string(),
             arguments: "{}".into(),
+            thought_signature: None,
         }]));
     harness
         .handle
@@ -5885,6 +5922,7 @@ async fn build_request_budgets_tool_images_on_request_copy_only() {
             id: "call-1".into(),
             name: "read_file".into(),
             arguments: r#"{"target_file":"image.png"}"#.into(),
+            thought_signature: None,
         }]),
         ConversationItem::tool_result_with_images(
             "call-1",

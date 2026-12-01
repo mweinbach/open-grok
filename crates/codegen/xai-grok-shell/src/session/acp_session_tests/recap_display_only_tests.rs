@@ -100,9 +100,11 @@ async fn auxiliary_calls_send_the_session_reasoning_effort() {
         .await;
 }
 
-/// When a backend drops `prompt_cache_key`, the conv id is all that ties the call to its conversation, so it must be the parent session id.
+/// Chat Completions now forwards `prompt_cache_key`, so a side question there
+/// rides the parent prompt cache through the body key exactly as on Responses,
+/// and keeps its own `btw-*` conversation label.
 #[tokio::test(flavor = "current_thread")]
-async fn side_question_routes_on_the_session_id_when_the_key_is_not_forwarded() {
+async fn side_question_on_chat_completions_routes_by_the_parent_cache_key() {
     use xai_grok_test_support::MockInferenceServer;
 
     let local = tokio::task::LocalSet::new();
@@ -135,17 +137,25 @@ async fn side_question_routes_on_the_session_id_when_the_key_is_not_forwarded() 
             let requests = server.requests();
             let req = requests.last().expect("a request must be recorded");
             let session_id = actor.session_info.id.to_string();
+            let body = req.body.as_ref().expect("side question body must be JSON");
             assert_eq!(
-                req.header("x-grok-conv-id"),
+                body["prompt_cache_key"].as_str(),
                 Some(session_id.as_str()),
-                "on a backend that drops the cache key the conv id must be the parent session id"
+                "the side question must ride the parent prompt cache: {body}"
+            );
+            let conv_id = req
+                .header("x-grok-conv-id")
+                .expect("side question must send x-grok-conv-id");
+            assert!(
+                conv_id.starts_with("btw-"),
+                "conv id keeps the btw-* label: {conv_id}"
             );
             let req_id = req
                 .header("x-grok-req-id")
                 .expect("req id must still be sent");
             assert!(
                 req_id.starts_with("xai-btw-"),
-                "the btw label moves to the req id: {req_id}"
+                "the btw label is on the req id: {req_id}"
             );
         })
         .await;
@@ -696,6 +706,7 @@ fn over_budget_recap_serializes_to_well_formed_messages_request() {
         id: std::sync::Arc::from(id),
         name: "read_file".into(),
         arguments: std::sync::Arc::from("{}"),
+        thought_signature: None,
     };
 
     // Over-budget (window 8_000) conversation that ENDS in a tool run and carries
@@ -824,7 +835,14 @@ async fn recap_request_uses_bounded_text_without_tools() {
             );
 
             let body = recap_req.body.as_ref().expect("recap body must be JSON");
-            assert!(body["prompt_cache_key"].is_null());
+            // Recap is a cold, display-only call: it may carry only its own
+            // throwaway cache key, never the parent session's.
+            assert!(
+                body["prompt_cache_key"].is_null()
+                    || body["prompt_cache_key"].as_str() == Some(conv_id),
+                "recap must not ride the parent prompt cache: {}",
+                body["prompt_cache_key"]
+            );
             assert!(body["tools"].as_array().is_none_or(Vec::is_empty));
             let reply = "Agent: it enforces shared-xor-mutable";
             let user_budget = settings
@@ -1323,12 +1341,16 @@ async fn auxiliary_calls_keep_the_main_turn_prefix() {
 
             actor.handle_recap(false).await;
             let requests = server.requests();
-            let recap_body = requests
+            let recap_req = requests
                 .iter()
                 .rev()
                 .find(|r| r.path.contains("responses"))
-                .and_then(|r| r.body.as_ref())
-                .expect("recap body must be JSON");
+                .expect("recap request must be recorded");
+            let recap_conv_id = recap_req
+                .header("x-grok-conv-id")
+                .expect("recap must send x-grok-conv-id")
+                .to_owned();
+            let recap_body = recap_req.body.as_ref().expect("recap body must be JSON");
             let expected = main_turn_input(vec![
                 ConversationItem::system(crate::session::helpers::session_recap::RECAP_SYSTEM),
                 ConversationItem::user(
@@ -1341,7 +1363,13 @@ async fn auxiliary_calls_keep_the_main_turn_prefix() {
                 "recap must project only visible user and assistant text"
             );
             assert!(recap_body["tools"].as_array().is_none_or(Vec::is_empty));
-            assert!(recap_body["prompt_cache_key"].is_null());
+            assert!(
+                recap_body["prompt_cache_key"].is_null()
+                    || recap_body["prompt_cache_key"].as_str() == Some(recap_conv_id.as_str()),
+                "recap must not ride the parent prompt cache: {}",
+                recap_body["prompt_cache_key"]
+            );
+            assert!(recap_conv_id.starts_with("recap-"));
             assert_eq!(recap_body["model"], "test");
         })
         .await;
@@ -1383,6 +1411,7 @@ async fn side_question_trims_reasoning_orphaned_by_mid_turn_truncation() {
                         id: "tc1".into(),
                         name: "read_file".into(),
                         arguments: "{}".into(),
+                        thought_signature: None,
                     }],
                     model_id: None,
                     model_fingerprint: None,

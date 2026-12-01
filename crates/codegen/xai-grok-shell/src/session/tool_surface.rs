@@ -291,6 +291,15 @@ impl EffectiveToolSurface {
             function_tools.push(crate::session::code_mode::create_wait_tool());
         }
 
+        if provider == ModelProvider::OpenRouter
+            && function_tools.len() > 8
+            && !hosted_tools
+                .iter()
+                .any(|tool| matches!(tool, HostedTool::OpenRouterToolSearch))
+        {
+            hosted_tools.push(HostedTool::OpenRouterToolSearch);
+        }
+
         Ok(Self {
             function_tools,
             hosted_tools,
@@ -343,6 +352,7 @@ impl EffectiveToolSurface {
                 name: call.name.clone(),
                 arguments: serde_json::json!({"patch": call.arguments.as_ref()}).to_string(),
             },
+            extra_content: None,
         })
     }
 
@@ -368,7 +378,7 @@ impl EffectiveToolSurface {
             .iter()
             .filter_map(|tool| match tool {
                 HostedTool::ClientCustom(tool) => Some(tool),
-                HostedTool::WebSearch { .. } | HostedTool::XSearch { .. } => None,
+                _ => None,
             })
             .map(|tool| {
                 let bytes = tool.name.len()
@@ -582,7 +592,7 @@ mod tests {
     }
 
     #[test]
-    fn deepseek_mixed_mode_uses_function_exec_and_openai_hosted_search() {
+    fn deepseek_mixed_mode_uses_function_exec_and_native_deepseek_search() {
         let tools = vec![tool("read_file")];
         let surface = EffectiveToolSurface::build(
             tools.clone(),
@@ -610,10 +620,13 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["read_file", "exec", "wait"]
         );
+        // DeepSeek ignores OpenAI `web_search` on Flash; hosted search maps
+        // to DeepSeek's own `deepseek_web_search` + `deepseek_read_url`, and
+        // xAI-only `x_search` is dropped.
         assert_eq!(surface.hosted_tools.len(), 1);
         assert!(matches!(
             surface.hosted_tools[0],
-            HostedTool::WebSearch { .. }
+            HostedTool::DeepSeekSearch
         ));
     }
 
@@ -689,9 +702,8 @@ mod tests {
             .iter()
             .find_map(|tool| match tool {
                 HostedTool::ClientCustom(tool) if tool.name == "exec" => Some(tool),
-                HostedTool::ClientCustom(_)
-                | HostedTool::WebSearch { .. }
-                | HostedTool::XSearch { .. } => None,
+                HostedTool::ClientCustom(_) => None,
+                _ => None,
             })
             .expect("Codex mixed Code Mode must expose native custom exec");
         let description = exec.description.as_deref().unwrap();
@@ -770,9 +782,7 @@ mod tests {
                         HostedTool::ClientCustom(tool) if tool.name == "exec" => {
                             tool.description.as_deref()
                         }
-                        HostedTool::ClientCustom(_)
-                        | HostedTool::WebSearch { .. }
-                        | HostedTool::XSearch { .. } => None,
+                        _ => None,
                     })
                 })
                 .expect("Code Mode Only must expose exec");
@@ -826,9 +836,7 @@ mod tests {
                         HostedTool::ClientCustom(tool) if tool.name == "exec" => {
                             tool.description.as_deref()
                         }
-                        HostedTool::ClientCustom(_)
-                        | HostedTool::WebSearch { .. }
-                        | HostedTool::XSearch { .. } => None,
+                        _ => None,
                     })
                 })
                 .expect("mixed Code Mode must expose exec");
@@ -888,9 +896,8 @@ mod tests {
                 HostedTool::ClientCustom(tool) if tool.name == "exec" => {
                     tool.description.as_deref()
                 }
-                HostedTool::ClientCustom(_)
-                | HostedTool::WebSearch { .. }
-                | HostedTool::XSearch { .. } => None,
+                HostedTool::ClientCustom(_) => None,
+                _ => None,
             })
             .expect("Codex Code Mode Only must expose native custom exec");
         assert!(exec_description.contains("web__run"));
@@ -1083,6 +1090,7 @@ mod tests {
             id: std::sync::Arc::from("call-function"),
             name: "exec".to_string(),
             arguments: std::sync::Arc::from(r#"{"source":"text('function')"}"#),
+            thought_signature: None,
         };
         assert_eq!(
             code_mode_exec_source(&function, Some(CodeModeTransport::FunctionEnvelope)).unwrap(),
@@ -1090,6 +1098,63 @@ mod tests {
         );
         assert!(
             code_mode_exec_source(&function, Some(CodeModeTransport::NativeCustomGrammar)).is_err()
+        );
+    }
+
+    #[test]
+    fn openrouter_advertises_tool_search_only_when_the_function_surface_is_large() {
+        let few = vec![tool("bash"), tool("read"), tool("grep")];
+        let small = EffectiveToolSurface::build(
+            few.clone(),
+            &definitions(&few),
+            &[],
+            ToolMode::Direct,
+            ModelProvider::OpenRouter,
+            &ApiBackend::ChatCompletions,
+            false,
+        )
+        .unwrap();
+        assert!(
+            small
+                .hosted_tools
+                .iter()
+                .all(|tool| { !matches!(tool, HostedTool::OpenRouterToolSearch) })
+        );
+
+        let many: Vec<ToolSpec> = (0..9)
+            .map(|i| tool(&format!("extra_{i}")))
+            .chain([tool("bash")])
+            .collect();
+        let large = EffectiveToolSurface::build(
+            many.clone(),
+            &definitions(&many),
+            &[],
+            ToolMode::Direct,
+            ModelProvider::OpenRouter,
+            &ApiBackend::ChatCompletions,
+            false,
+        )
+        .unwrap();
+        assert!(
+            large
+                .hosted_tools
+                .iter()
+                .any(|tool| { matches!(tool, HostedTool::OpenRouterToolSearch) })
+        );
+        let xai = EffectiveToolSurface::build(
+            many.clone(),
+            &definitions(&many),
+            &[],
+            ToolMode::Direct,
+            ModelProvider::Xai,
+            &ApiBackend::Responses,
+            false,
+        )
+        .unwrap();
+        assert!(
+            xai.hosted_tools
+                .iter()
+                .all(|tool| { !matches!(tool, HostedTool::OpenRouterToolSearch) })
         );
     }
 }

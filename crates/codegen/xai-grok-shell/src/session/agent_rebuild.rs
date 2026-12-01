@@ -84,29 +84,59 @@ pub struct ResolvedWebSearchState {
     pub candidates: crate::tools::config::WebSearchCandidates,
     /// True only when the current route can register `web__run`.
     pub standalone_active: bool,
+    current_provider: xai_grok_sampling_types::ModelProvider,
+    supports_backend_search: bool,
 }
 
 impl ResolvedWebSearchState {
+    /// Provisional candidates that each session re-resolves for its own
+    /// provider via [`Self::resolve_active`].
+    pub(crate) fn pending(candidates: crate::tools::config::WebSearchCandidates) -> Self {
+        Self {
+            config: WebSearchConfig::Disabled,
+            candidates,
+            standalone_active: false,
+            current_provider: xai_grok_sampling_types::ModelProvider::default(),
+            supports_backend_search: false,
+        }
+    }
+
     /// State whose active config is resolved for `provider`.
     pub(crate) fn resolved_for(
         candidates: crate::tools::config::WebSearchCandidates,
         sampling_config: &xai_grok_sampler::SamplerConfig,
     ) -> Self {
-        let config = candidates.resolved_config_for(sampling_config.provider);
+        let config = candidates.resolved_config_for_model(
+            sampling_config.provider,
+            sampling_config.supports_backend_search,
+        );
         let standalone_active = standalone_web_search_active(&candidates, sampling_config);
         Self {
             config,
             candidates,
             standalone_active,
+            current_provider: sampling_config.provider,
+            supports_backend_search: sampling_config.supports_backend_search,
         }
     }
 
     /// Re-resolve the active config for `provider` in place.
     pub(crate) fn resolve_active(&mut self, sampling_config: &xai_grok_sampler::SamplerConfig) {
-        self.config = self
-            .candidates
-            .resolved_config_for(sampling_config.provider);
+        self.current_provider = sampling_config.provider;
+        self.supports_backend_search = sampling_config.supports_backend_search;
+        self.config = self.candidates.resolved_config_for_model(
+            sampling_config.provider,
+            sampling_config.supports_backend_search,
+        );
         self.standalone_active = standalone_web_search_active(&self.candidates, sampling_config);
+    }
+
+    fn native_capability_for(&self, provider: xai_grok_sampling_types::ModelProvider) -> bool {
+        if provider == self.current_provider {
+            self.supports_backend_search
+        } else {
+            true
+        }
     }
 
     /// Whether the client `web_search` tool is model-visible for `provider`.
@@ -117,7 +147,8 @@ impl ResolvedWebSearchState {
         provider: xai_grok_sampling_types::ModelProvider,
     ) -> bool {
         !matches!(
-            self.candidates.resolved_config_for(provider),
+            self.candidates
+                .resolved_config_for_model(provider, self.native_capability_for(provider)),
             WebSearchConfig::Disabled
         )
     }
@@ -131,7 +162,10 @@ impl ResolvedWebSearchState {
         self.standalone_active
             || self
                 .candidates
-                .native_hosted_web_search_suppressed(provider)
+                .native_hosted_web_search_suppressed_for_model(
+                    provider,
+                    self.native_capability_for(provider),
+                )
     }
 }
 
@@ -159,8 +193,10 @@ fn standalone_web_search_active(
         && config.provider == xai_grok_sampling_types::ModelProvider::Codex
         && config.api_backend == xai_grok_sampling_types::ApiBackend::Responses
         && config.supports_standalone_web_search
-        && candidates.effective_source_for(crate::tools::config::WebSearchSourceTarget::Codex)
-            == crate::tools::config::WebSearchSource::Native
+        && candidates.effective_source_for_model(
+            crate::tools::config::WebSearchSourceTarget::Codex,
+            config.supports_backend_search,
+        ) == crate::tools::config::WebSearchSource::Native
 }
 /// The live memory-v2 file-access policy shared by spawn, the `/memory` toggle, and rebuilds.
 /// The lock never escapes: readers get a clone, writers replace the value.
@@ -1017,9 +1053,9 @@ mod tests {
         assert!(state.standalone_active);
     }
 
-    /// Defaults with xAI signed in: non-Codex providers ride the xAI client
-    /// search. When one also has native search, the client tool suppresses the
-    /// duplicate hosted declaration.
+    /// Defaults with xAI signed in: providers without a hosted search dialect
+    /// ride the xAI client tool. Native-search providers keep hosted search
+    /// and do not register the xAI client tool.
     #[test]
     fn default_sources_route_xai_search_to_non_native_providers() {
         let s = state(candidates(
@@ -1033,15 +1069,17 @@ mod tests {
         assert!(!s.allowed_for_provider(ModelProvider::Codex));
         assert!(s.allowed_for_provider(ModelProvider::Kimi));
         assert!(s.allowed_for_provider(ModelProvider::Fireworks));
-        assert!(s.allowed_for_provider(ModelProvider::DeepSeek));
+        assert!(!s.allowed_for_provider(ModelProvider::DeepSeek));
         assert!(s.allowed_for_provider(ModelProvider::Wafer));
         assert!(s.allowed_for_provider(ModelProvider::Zai));
         assert!(s.allowed_for_provider(ModelProvider::Runinfra));
-        assert!(s.allowed_for_provider(ModelProvider::Gemini));
+        assert!(!s.allowed_for_provider(ModelProvider::Gemini));
         assert!(s.allowed_for_provider(ModelProvider::OpenCodeGo));
-        assert!(s.allowed_for_provider(ModelProvider::OpenRouter));
+        assert!(!s.allowed_for_provider(ModelProvider::OpenRouter));
         assert!(!s.native_hosted_web_search_suppressed(ModelProvider::Codex));
-        assert!(s.native_hosted_web_search_suppressed(ModelProvider::DeepSeek));
+        assert!(!s.native_hosted_web_search_suppressed(ModelProvider::DeepSeek));
+        assert!(!s.native_hosted_web_search_suppressed(ModelProvider::Gemini));
+        assert!(!s.native_hosted_web_search_suppressed(ModelProvider::OpenRouter));
     }
 
     /// Neither xAI nor Perplexity available: every provider falls back to
@@ -1155,6 +1193,78 @@ mod tests {
         assert!(
             !perplexity_without_key.native_hosted_web_search_suppressed(ModelProvider::DeepSeek)
         );
+    }
+
+    /// DeepSeek V4 Pro has no hosted search. Native would otherwise mean no
+    /// client tool either; fall back to xAI when that candidate is available.
+    #[test]
+    fn deepseek_without_backend_search_falls_back_to_xai_client() {
+        let native_candidates = candidates(
+            xai_enabled_config(),
+            None,
+            WebSearchSourceConfig::default(),
+            false,
+            true,
+        );
+        let pro = ResolvedWebSearchState::resolved_for(
+            native_candidates.clone(),
+            &xai_grok_sampler::SamplerConfig {
+                provider: ModelProvider::DeepSeek,
+                supports_backend_search: false,
+                ..Default::default()
+            },
+        );
+        assert!(pro.allowed_for_provider(ModelProvider::DeepSeek));
+        assert!(pro.native_hosted_web_search_suppressed(ModelProvider::DeepSeek));
+        assert!(!pro.allowed_for_provider(ModelProvider::Gemini));
+
+        let flash = ResolvedWebSearchState::resolved_for(
+            native_candidates,
+            &xai_grok_sampler::SamplerConfig {
+                provider: ModelProvider::DeepSeek,
+                supports_backend_search: true,
+                ..Default::default()
+            },
+        );
+        assert!(!flash.allowed_for_provider(ModelProvider::DeepSeek));
+        assert!(!flash.native_hosted_web_search_suppressed(ModelProvider::DeepSeek));
+    }
+
+    /// Gemini Chat Completions cannot host generateContent `googleSearch`.
+    /// Native would otherwise disable client search while splicing an invalid
+    /// `{ "type": "google_search" }` tool; fall back to xAI when available.
+    #[test]
+    fn gemini_chat_completions_without_backend_search_falls_back_to_xai_client() {
+        let native_candidates = candidates(
+            xai_enabled_config(),
+            None,
+            WebSearchSourceConfig::default(),
+            false,
+            true,
+        );
+        let chat = ResolvedWebSearchState::resolved_for(
+            native_candidates.clone(),
+            &xai_grok_sampler::SamplerConfig {
+                provider: ModelProvider::Gemini,
+                api_backend: xai_grok_sampling_types::ApiBackend::ChatCompletions,
+                supports_backend_search: false,
+                ..Default::default()
+            },
+        );
+        assert!(chat.allowed_for_provider(ModelProvider::Gemini));
+        assert!(chat.native_hosted_web_search_suppressed(ModelProvider::Gemini));
+
+        let studio = ResolvedWebSearchState::resolved_for(
+            native_candidates,
+            &xai_grok_sampler::SamplerConfig {
+                provider: ModelProvider::Gemini,
+                api_backend: xai_grok_sampling_types::ApiBackend::GoogleAiStudio,
+                supports_backend_search: true,
+                ..Default::default()
+            },
+        );
+        assert!(!studio.allowed_for_provider(ModelProvider::Gemini));
+        assert!(!studio.native_hosted_web_search_suppressed(ModelProvider::Gemini));
     }
 
     /// Legacy rule preserved: an explicitly configured web-search model

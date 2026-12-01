@@ -22,26 +22,66 @@ pub struct CuratedMetaModel {
     pub slug: &'static str,
     pub name: &'static str,
     pub description: &'static str,
+    pub default_effort: ReasoningEffort,
+    pub include_max: bool,
 }
 
-pub const CURATED_META_MODELS: [CuratedMetaModel; 3] = [
+pub const CURATED_META_MODELS: [CuratedMetaModel; 7] = [
+    CuratedMetaModel {
+        key: "meta:muse-spark-1.3",
+        slug: "muse-spark-1.3",
+        name: "Muse Spark 1.3",
+        description: "Meta's Muse Spark 1.3 agentic reasoning model",
+        default_effort: ReasoningEffort::High,
+        include_max: true,
+    },
+    CuratedMetaModel {
+        key: "meta:muse-spark-1.3-contributor",
+        slug: "muse-spark-1.3-contributor",
+        name: "Muse Spark 1.3 Contributor",
+        description: "Meta's contributor-tuned Muse Spark 1.3 model",
+        default_effort: ReasoningEffort::High,
+        include_max: false,
+    },
     CuratedMetaModel {
         key: "meta:muse-spark-1.2",
         slug: "muse-spark-1.2",
         name: "Muse Spark 1.2",
         description: "Meta's Muse Spark 1.2 agentic reasoning model",
+        default_effort: ReasoningEffort::High,
+        include_max: false,
     },
     CuratedMetaModel {
         key: "meta:muse-spark-1.1",
         slug: "muse-spark-1.1",
         name: "Muse Spark 1.1",
         description: "Meta's Muse Spark 1.1 multimodal reasoning model",
+        default_effort: ReasoningEffort::High,
+        include_max: false,
     },
     CuratedMetaModel {
         key: "meta:muse-spark-1.2-contributor",
         slug: "muse-spark-1.2-contributor",
         name: "Muse Spark 1.2 Contributor",
         description: "Meta's contributor-tuned Muse Spark 1.2 model",
+        default_effort: ReasoningEffort::High,
+        include_max: false,
+    },
+    CuratedMetaModel {
+        key: "meta:muse-wonder-1.0",
+        slug: "muse-wonder-1.0",
+        name: "Muse Wonder 1.0",
+        description: "Meta's Muse Wonder 1.0 reasoning model",
+        default_effort: ReasoningEffort::High,
+        include_max: true,
+    },
+    CuratedMetaModel {
+        key: "meta:muse-ember-1.0",
+        slug: "muse-ember-1.0",
+        name: "Muse Ember 1.0",
+        description: "Meta's Muse Ember 1.0 reasoning model",
+        default_effort: ReasoningEffort::High,
+        include_max: true,
     },
 ];
 
@@ -105,10 +145,10 @@ fn curated_model_entry(curated: &CuratedMetaModel, base_url: &str) -> ModelEntry
     info.api_backend = ApiBackend::Responses;
     info.provider = ModelProvider::Meta;
     info.tool_mode = Some(ToolMode::Direct);
-    info.context_window = NonZeroU64::new(1_000_000).expect("non-zero Meta context window");
+    info.context_window = NonZeroU64::new(1_048_576).expect("non-zero Meta context window");
     info.supports_reasoning_effort = true;
-    info.reasoning_efforts = meta_reasoning_efforts();
-    info.reasoning_effort = Some(ReasoningEffort::Medium);
+    info.reasoning_efforts = meta_reasoning_efforts(curated.default_effort, curated.include_max);
+    info.reasoning_effort = Some(curated.default_effort);
     info.supports_backend_search = true;
     info.supported_in_api = true;
     ModelEntry {
@@ -225,45 +265,52 @@ impl MetaModelsClient {
     }
 }
 
-fn meta_reasoning_efforts() -> Vec<ReasoningEffortOption> {
-    [
+fn meta_reasoning_efforts(
+    default: ReasoningEffort,
+    include_max: bool,
+) -> Vec<ReasoningEffortOption> {
+    let mut values = vec![
         (
             ReasoningEffort::Low,
             "Faster responses with lighter reasoning",
-            false,
         ),
         (
             ReasoningEffort::Medium,
             "Balanced reasoning depth for everyday tasks",
-            true,
         ),
         (
             ReasoningEffort::High,
             "Greater reasoning depth for complex problems",
-            false,
         ),
         (
             ReasoningEffort::Xhigh,
             "Extra-high reasoning depth for difficult tasks",
-            false,
         ),
-    ]
-    .into_iter()
-    .map(|(value, description, default)| ReasoningEffortOption {
-        id: value.as_str().to_owned(),
-        value,
-        label: match value {
-            ReasoningEffort::Low => "Low",
-            ReasoningEffort::Medium => "Medium",
-            ReasoningEffort::High => "High",
-            ReasoningEffort::Xhigh => "XHigh",
-            _ => unreachable!("Meta exposes only low/medium/high/xhigh"),
-        }
-        .to_owned(),
-        description: Some(description.to_owned()),
-        default,
-    })
-    .collect()
+    ];
+    if include_max {
+        values.push((
+            ReasoningEffort::Max,
+            "Maximum reasoning depth for difficult tasks",
+        ));
+    }
+    values
+        .into_iter()
+        .map(|(value, description)| ReasoningEffortOption {
+            id: value.as_str().to_owned(),
+            value,
+            label: match value {
+                ReasoningEffort::Low => "Low",
+                ReasoningEffort::Medium => "Medium",
+                ReasoningEffort::High => "High",
+                ReasoningEffort::Xhigh => "XHigh",
+                ReasoningEffort::Max => "Max",
+                _ => unreachable!("Meta exposes only low/medium/high/xhigh/max"),
+            }
+            .to_owned(),
+            description: Some(description.to_owned()),
+            default: value == default,
+        })
+        .collect()
 }
 
 fn safe_error_excerpt(body: &str, api_key: &str) -> String {
@@ -348,9 +395,9 @@ mod tests {
         let model = &entries["meta:muse-spark-1.2"];
         assert_eq!(model.info.provider, ModelProvider::Meta);
         assert_eq!(model.info.api_backend, ApiBackend::Responses);
-        assert_eq!(model.info.context_window.get(), 1_000_000);
+        assert_eq!(model.info.context_window.get(), 1_048_576);
         assert!(model.info.supports_backend_search);
-        assert_eq!(model.info.reasoning_effort, Some(ReasoningEffort::Medium));
+        assert_eq!(model.info.reasoning_effort, Some(ReasoningEffort::High));
         assert_eq!(
             model
                 .info
@@ -368,6 +415,41 @@ mod tests {
         assert_eq!(
             model.env_key.as_ref().and_then(EnvKeys::primary),
             Some(META_API_KEY_ENV)
+        );
+    }
+
+    #[test]
+    fn wire_catalog_intersects_spark_1_3_and_wonder() {
+        let client = MetaModelsClient::with_base_url(META_API_BASE_URL);
+        let catalog = client.catalog_from_wire(
+            MetaModelsResponse {
+                data: vec![
+                    MetaWireModel {
+                        id: "muse-spark-1.3".to_owned(),
+                    },
+                    MetaWireModel {
+                        id: "muse-wonder-1.0".to_owned(),
+                    },
+                    MetaWireModel {
+                        id: "muse-image-1".to_owned(),
+                    },
+                ],
+            },
+            "catalog-key",
+        );
+        let entries = catalog.entries();
+        assert_eq!(entries.len(), 2);
+        assert!(entries.contains_key("meta:muse-spark-1.3"));
+        assert!(entries.contains_key("meta:muse-wonder-1.0"));
+        assert!(!entries.contains_key("meta:muse-spark-1.2"));
+        let spark = &entries["meta:muse-spark-1.3"];
+        assert_eq!(spark.info.reasoning_effort, Some(ReasoningEffort::High));
+        assert!(
+            spark
+                .info
+                .reasoning_efforts
+                .iter()
+                .any(|option| option.value == ReasoningEffort::Max)
         );
     }
 

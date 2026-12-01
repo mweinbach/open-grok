@@ -10,8 +10,8 @@ use futures_util::StreamExt;
 use futures_util::stream::{BoxStream, Stream};
 
 use xai_grok_sampling_types::{
-    AssistantItem, ChatCompletionChunk, ConversationItem, ConversationResponse,
-    ResponseModelMetadata, SamplingError, StopReason, TokenUsage, ToolCall,
+    ApiErrorCode, AssistantItem, ChatCompletionChunk, ConversationItem, ConversationResponse,
+    FinishReason, ResponseModelMetadata, SamplingError, StopReason, TokenUsage, ToolCall,
 };
 
 use crate::events::{SamplingChannel, SamplingErrorInfo, SamplingEvent};
@@ -33,11 +33,28 @@ use crate::types::RequestId;
 ///    meaningful content (separate `last_content_chunk_at` timer).
 ///
 /// Both produce `SamplingEvent::Failed { kind: IdleTimeout }`.
+///
+/// Google thought signatures (`delta.extra_content` and
+/// `delta.tool_calls[].extra_content`) are dropped here because the
+/// originating provider is unknown; production callers use
+/// [`stream_chat_completions_for_provider`].
 pub fn stream_chat_completions<'a>(
     raw_stream: BoxStream<'a, Result<ChatCompletionChunk, SamplingError>>,
     model_metadata: Option<ResponseModelMetadata>,
     request_id: RequestId,
     idle_timeout: Duration,
+) -> impl Stream<Item = SamplingEvent> + Send + 'a {
+    stream_chat_completions_for_provider(raw_stream, model_metadata, request_id, idle_timeout, None)
+}
+
+/// [`stream_chat_completions`] that keeps Google thought signatures, scoped to
+/// `signature_origin` so they can only be replayed to the same provider.
+pub fn stream_chat_completions_for_provider<'a>(
+    raw_stream: BoxStream<'a, Result<ChatCompletionChunk, SamplingError>>,
+    model_metadata: Option<ResponseModelMetadata>,
+    request_id: RequestId,
+    idle_timeout: Duration,
+    signature_origin: Option<xai_grok_sampling_types::ModelProvider>,
 ) -> impl Stream<Item = SamplingEvent> + Send + 'a {
     async_stream::stream! {
         let stream_start = Instant::now();
@@ -66,14 +83,18 @@ pub fn stream_chat_completions<'a>(
         let mut usage: Option<TokenUsage> = None;
         let mut cost_usd_ticks: Option<i64> = None;
         let mut finish_reason: Option<StopReason> = None;
+        let mut raw_finish_reason: Option<FinishReason> = None;
 
         let mut content_acc = String::new();
         let mut reasoning_acc = String::new();
+        let mut thought_signature: Option<String> = None;
         // Tool call deltas keyed by positional index. Each entry is
-        // (id, name, arguments_buffer); the first chunk for an index
-        // carries id+name and starts the arguments buffer, subsequent
-        // chunks append to arguments only.
-        let mut tool_call_acc: BTreeMap<u32, (String, String, String)> = BTreeMap::new();
+        // (id, name, arguments_buffer, thought_signature); the first chunk
+        // for an index carries id+name and starts the arguments buffer,
+        // subsequent chunks append to arguments only. Gemini Chat Completions
+        // put `extra_content.google.thought_signature` on the tool-call delta.
+        let mut tool_call_acc: BTreeMap<u32, (String, String, String, Option<String>)> =
+            BTreeMap::new();
         // Exactly-once guard for ToolCallArgumentsComplete.
         //
         // Chat Completions has no per-call "arguments done" signal, so
@@ -154,6 +175,7 @@ pub fn stream_chat_completions<'a>(
             for choice in chunk.choices.into_iter() {
                 first_choice_seen = true;
                 if let Some(fr) = choice.finish_reason {
+                    raw_finish_reason = Some(fr);
                     finish_reason = Some(fr.into());
                     chunk_has_content = true;
                     finish_seen = true;
@@ -184,6 +206,15 @@ pub fn stream_chat_completions<'a>(
                     };
                 }
 
+                if let Some(signature) = delta
+                    .extra_content
+                    .as_ref()
+                    .and_then(xai_grok_sampling_types::google_thought_signature_from_extra)
+                {
+                    thought_signature = Some(signature.to_owned());
+                    chunk_has_content = true;
+                }
+
                 let thought = delta.reasoning_text();
                 if !thought.is_empty() {
                     if !first_token_emitted {
@@ -207,9 +238,9 @@ pub fn stream_chat_completions<'a>(
                 for tc_delta in delta.tool_calls.into_iter() {
                     chunk_has_content = true;
 
-                    let entry = tool_call_acc
-                        .entry(tc_delta.index)
-                        .or_insert_with(|| (String::new(), String::new(), String::new()));
+                    let entry = tool_call_acc.entry(tc_delta.index).or_insert_with(|| {
+                        (String::new(), String::new(), String::new(), None)
+                    });
 
                     let mut id_for_event: Option<String> = None;
                     let mut name_for_event: Option<String> = None;
@@ -229,6 +260,13 @@ pub fn stream_chat_completions<'a>(
                             args_for_event = Some(args);
                         }
                     }
+                    if let Some(signature) = tc_delta
+                        .extra_content
+                        .as_ref()
+                        .and_then(xai_grok_sampling_types::google_thought_signature_from_extra)
+                    {
+                        entry.3 = Some(signature.to_owned());
+                    }
 
                     yield SamplingEvent::ToolCallDelta {
                         request_id: request_id.clone(),
@@ -242,7 +280,7 @@ pub fn stream_chat_completions<'a>(
 
             // Terminal chunk: every started call's arguments are final.
             if finish_seen {
-                for (index, (id, name, _)) in tool_call_acc.iter() {
+                for (index, (id, name, _, _)) in tool_call_acc.iter() {
                     if arguments_complete_emitted.insert(*index) {
                         yield SamplingEvent::ToolCallArgumentsComplete {
                             request_id: request_id.clone(),
@@ -282,15 +320,57 @@ pub fn stream_chat_completions<'a>(
             return;
         }
 
+        // A provider-side failure or context overflow reported as a
+        // finish_reason must not be committed as a completed turn: overflow
+        // surfaces as a context-length error (compaction / veto), the rest as
+        // a retryable stream failure.
+        let terminal_error = match raw_finish_reason {
+            Some(FinishReason::ModelContextWindowExceeded) => Some(SamplingError::StreamError {
+                error_type: "model_context_window_exceeded".to_string(),
+                message: "Chat Completions stream ended: model context window exceeded"
+                    .to_string(),
+                code: Some(ApiErrorCode::parse("model_context_window_exceeded")),
+            }),
+            Some(fr) if fr.is_provider_failure() => Some(SamplingError::EventStreamError(format!(
+                "Chat Completions stream terminated with provider finish_reason `{fr:?}`"
+            ))),
+            _ => None,
+        };
+        if let Some(err) = terminal_error {
+            yield SamplingEvent::Failed {
+                request_id: request_id.clone(),
+                error: SamplingErrorInfo::from(&err),
+            };
+            return;
+        }
+
         // ── Build the final response ─────────────────────────────────
-        let tool_calls: Vec<ToolCall> = tool_call_acc
+        let mut leftover_message_signature = thought_signature.take();
+        let mut tool_calls: Vec<ToolCall> = tool_call_acc
             .into_values()
-            .map(|(id, name, arguments)| ToolCall {
+            .map(|(id, name, arguments, call_signature)| ToolCall {
                 id: std::sync::Arc::<str>::from(id),
                 name,
                 arguments: std::sync::Arc::<str>::from(arguments),
+                thought_signature: call_signature.and_then(|signature| {
+                    signature_origin.map(|origin| {
+                        xai_grok_sampling_types::encode_thought_signature(origin, &signature)
+                    })
+                }),
             })
             .collect();
+        if let Some(signature) = leftover_message_signature.take() {
+            if let Some(first) = tool_calls
+                .iter_mut()
+                .find(|call| call.thought_signature.is_none())
+            {
+                first.thought_signature = signature_origin.map(|origin| {
+                    xai_grok_sampling_types::encode_thought_signature(origin, &signature)
+                });
+            } else if tool_calls.is_empty() {
+                leftover_message_signature = Some(signature);
+            }
+        }
 
         // Honor tool calls even if the provider used a generic stop reason.
         if !tool_calls.is_empty() && finish_reason != Some(StopReason::Length) {
@@ -300,19 +380,26 @@ pub fn stream_chat_completions<'a>(
         // Build the trailing Assistant + any reasoning sibling.
         let mut items: Vec<ConversationItem> = Vec::new();
         if first_choice_seen {
-            if !reasoning_acc.is_empty() {
+            let thought_signature = leftover_message_signature.and_then(|signature| {
+                signature_origin.map(|origin| {
+                    xai_grok_sampling_types::encode_thought_signature(origin, &signature)
+                })
+            });
+            if !reasoning_acc.is_empty() || thought_signature.is_some() {
                 // Some gateways (e.g. OpenRouter) omit
                 // `completion_tokens_details.reasoning_tokens` from the usage
                 // chunk. Fall back to a character-based estimate from the
                 // streamed reasoning text so token accounting stays non-zero.
                 if let Some(u) = usage.as_mut()
                     && u.reasoning_tokens == 0
+                    && !reasoning_acc.is_empty()
                 {
                     u.reasoning_tokens = estimate_reasoning_tokens(&reasoning_acc);
                 }
-                items.push(ConversationItem::Reasoning(
-                    xai_grok_sampling_types::synthesized_reasoning_item(reasoning_acc),
-                ));
+                let mut reasoning =
+                    xai_grok_sampling_types::synthesized_reasoning_item(reasoning_acc);
+                reasoning.encrypted_content = thought_signature;
+                items.push(ConversationItem::Reasoning(reasoning));
             }
             items.push(ConversationItem::Assistant(AssistantItem {
                 content: std::sync::Arc::<str>::from(content_acc),
@@ -398,6 +485,7 @@ mod tests {
             content: Some(text.to_string()),
             reasoning_content: None,
             reasoning: None,
+            extra_content: None,
             reasoning_details: Vec::new(),
             tool_calls: vec![],
             tool_call_id: None,
@@ -510,6 +598,7 @@ mod tests {
             content: None,
             reasoning_content: Some("thinking...".into()),
             reasoning: None,
+            extra_content: None,
             reasoning_details: Vec::new(),
             tool_calls: vec![],
             tool_call_id: None,
@@ -571,6 +660,177 @@ mod tests {
         }
     }
 
+    async fn events_for_finish(reason: FinishReason) -> Vec<SamplingEvent> {
+        let chunks: Vec<Result<ChatCompletionChunk, SamplingError>> =
+            vec![Ok(text_chunk("partial")), Ok(final_chunk(reason))];
+        collect(stream_chat_completions(
+            stream::iter(chunks).boxed(),
+            None,
+            rid(),
+            Duration::from_secs(60),
+        ))
+        .await
+    }
+
+    #[test]
+    fn unknown_finish_reasons_parse_instead_of_failing_the_chunk() {
+        let parsed: FinishReason = serde_json::from_str("\"some_future_reason\"").unwrap();
+        assert_eq!(parsed, FinishReason::Unknown);
+        let parsed: FinishReason = serde_json::from_str("\"sensitive\"").unwrap();
+        assert_eq!(StopReason::from(parsed), StopReason::ContentFilter);
+    }
+
+    #[tokio::test]
+    async fn unknown_finish_reason_completes_as_stop() {
+        let events = events_for_finish(FinishReason::Unknown).await;
+        match events.last().unwrap() {
+            SamplingEvent::Completed { response, .. } => {
+                assert_eq!(response.stop_reason, Some(StopReason::Stop));
+            }
+            other => panic!("expected Completed, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn provider_failure_finish_reason_fails_retryably() {
+        for reason in [
+            FinishReason::Error,
+            FinishReason::NetworkError,
+            FinishReason::InsufficientSystemResource,
+            FinishReason::Aborted,
+        ] {
+            let events = events_for_finish(reason).await;
+            assert!(
+                matches!(events.last(), Some(SamplingEvent::Failed { error, .. }) if error.is_retryable),
+                "{reason:?} must not commit a partial turn: {events:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn context_window_finish_reason_fails_as_context_overflow() {
+        let events = events_for_finish(FinishReason::ModelContextWindowExceeded).await;
+        match events.last().unwrap() {
+            SamplingEvent::Failed { error, .. } => assert!(
+                error
+                    .error_code
+                    .as_ref()
+                    .is_some_and(ApiErrorCode::is_size_overflow),
+                "{error:?}"
+            ),
+            other => panic!("expected Failed, got {other:?}"),
+        }
+    }
+
+    async fn streamed_thought_signature(
+        origin: Option<xai_grok_sampling_types::ModelProvider>,
+    ) -> Option<String> {
+        let mut signature_chunk = make_chunk(vec![ChatChunkDelta {
+            role: Some(Role::Assistant),
+            content: Some("ok".into()),
+            reasoning_content: None,
+            reasoning: None,
+            extra_content: Some(serde_json::json!({
+                "google": { "thought_signature": "sig-xyz" }
+            })),
+            reasoning_details: Vec::new(),
+            tool_calls: vec![],
+            tool_call_id: None,
+        }]);
+        signature_chunk.choices[0].finish_reason = None;
+        let chunks: Vec<Result<ChatCompletionChunk, SamplingError>> =
+            vec![Ok(signature_chunk), Ok(final_chunk(FinishReason::Stop))];
+        let events = collect(stream_chat_completions_for_provider(
+            stream::iter(chunks).boxed(),
+            None,
+            rid(),
+            Duration::from_secs(60),
+            origin,
+        ))
+        .await;
+        match events.last().unwrap() {
+            SamplingEvent::Completed { response, .. } => response
+                .reasoning_items()
+                .next()
+                .and_then(|r| r.encrypted_content.clone()),
+            other => panic!("expected Completed, got {other:?}"),
+        }
+    }
+
+    /// Google thought signatures are stored tagged with the provider that
+    /// produced them, so they cannot be replayed to a different provider.
+    #[tokio::test]
+    async fn thought_signature_is_tagged_with_its_provider() {
+        use xai_grok_sampling_types::{ModelProvider, decode_thought_signature};
+        let stored = streamed_thought_signature(Some(ModelProvider::Gemini))
+            .await
+            .expect("signature kept");
+        assert_eq!(
+            decode_thought_signature(&stored),
+            Some((ModelProvider::Gemini.as_str(), "sig-xyz"))
+        );
+        assert_eq!(streamed_thought_signature(None).await, None);
+    }
+
+    #[tokio::test]
+    async fn tool_call_extra_content_preserves_thought_signature() {
+        use xai_grok_sampling_types::{ModelProvider, decode_thought_signature};
+        let mut tool_chunk = make_chunk(vec![ChatChunkDelta {
+            role: Some(Role::Assistant),
+            content: None,
+            reasoning_content: None,
+            reasoning: None,
+            extra_content: None,
+            reasoning_details: Vec::new(),
+            tool_calls: vec![ChunkToolCallDelta {
+                index: 0,
+                id: Some("call_abc".into()),
+                kind: Some("function".into()),
+                function: Some(ToolCallFunctionDelta {
+                    name: Some("do_thing".into()),
+                    arguments: Some("{}".into()),
+                }),
+                extra_content: Some(serde_json::json!({
+                    "google": { "thought_signature": "sig-tool" }
+                })),
+            }],
+            tool_call_id: None,
+        }]);
+        tool_chunk.choices[0].finish_reason = None;
+        let raw = stream::iter::<Vec<Result<ChatCompletionChunk, SamplingError>>>(vec![
+            Ok(tool_chunk),
+            Ok(final_chunk(FinishReason::ToolCalls)),
+        ])
+        .boxed();
+        let events = collect(stream_chat_completions_for_provider(
+            raw,
+            None,
+            rid(),
+            Duration::from_secs(60),
+            Some(ModelProvider::Gemini),
+        ))
+        .await;
+        match events.last().unwrap() {
+            SamplingEvent::Completed { response, .. } => {
+                let calls = response.tool_calls();
+                assert_eq!(calls.len(), 1);
+                let stored = calls[0]
+                    .thought_signature
+                    .as_deref()
+                    .expect("tool-call signature");
+                assert_eq!(
+                    decode_thought_signature(stored),
+                    Some((ModelProvider::Gemini.as_str(), "sig-tool"))
+                );
+                assert!(
+                    response.reasoning_items().next().is_none(),
+                    "tool-call signatures must not land on the reasoning sibling"
+                );
+            }
+            other => panic!("expected Completed, got {other:?}"),
+        }
+    }
+
     /// OpenRouter streams reasoning as `delta.reasoning` (not the DeepSeek-style
     /// `reasoning_content`). The parser must fall back to it so thought chunks
     /// render and the reasoning sibling is preserved.
@@ -581,6 +841,7 @@ mod tests {
             content: None,
             reasoning_content: None,
             reasoning: Some("openrouter thinking".into()),
+            extra_content: None,
             reasoning_details: Vec::new(),
             tool_calls: vec![],
             tool_call_id: None,
@@ -642,6 +903,7 @@ mod tests {
                 content: None,
                 reasoning_content: None,
                 reasoning: Some(text.to_string()),
+                extra_content: None,
                 reasoning_details: Vec::new(),
                 tool_calls: vec![],
                 tool_call_id: None,
@@ -701,6 +963,7 @@ mod tests {
             content: None,
             reasoning_content: None,
             reasoning: None,
+            extra_content: None,
             reasoning_details: vec![OpenRouterReasoningDetail {
                 r#type: "reasoning.text".into(),
                 text: Some("details thinking".into()),
@@ -754,6 +1017,7 @@ mod tests {
             content: None,
             reasoning_content: None,
             reasoning: Some("x".repeat(400)),
+            extra_content: None,
             reasoning_details: Vec::new(),
             tool_calls: vec![],
             tool_call_id: None,
@@ -766,6 +1030,7 @@ mod tests {
             completion_tokens: 150,
             total_tokens: 250,
             prompt_tokens_details: None,
+            prompt_cache_hit_tokens: None,
             completion_tokens_details: None,
             cost_in_usd_ticks: None,
         });
@@ -829,6 +1094,7 @@ mod tests {
             content: None,
             reasoning_content: None,
             reasoning: None,
+            extra_content: None,
             reasoning_details: Vec::new(),
             tool_calls: vec![ChunkToolCallDelta {
                 index: 0,
@@ -838,6 +1104,7 @@ mod tests {
                     name: Some("do_thing".into()),
                     arguments: Some("{\"x\": \"trunc".into()),
                 }),
+                extra_content: None,
             }],
             tool_call_id: None,
         }]);
@@ -941,6 +1208,7 @@ mod tests {
             content: None,
             reasoning_content: None,
             reasoning: None,
+            extra_content: None,
             reasoning_details: Vec::new(),
             tool_calls: vec![ChunkToolCallDelta {
                 index: 0,
@@ -950,6 +1218,7 @@ mod tests {
                     name: Some("do_thing".into()),
                     arguments: Some("{\"x\":".into()),
                 }),
+                extra_content: None,
             }],
             tool_call_id: None,
         }]);
@@ -959,6 +1228,7 @@ mod tests {
             content: None,
             reasoning_content: None,
             reasoning: None,
+            extra_content: None,
             reasoning_details: Vec::new(),
             tool_calls: vec![ChunkToolCallDelta {
                 index: 0,
@@ -968,6 +1238,7 @@ mod tests {
                     name: None,
                     arguments: Some("1}".into()),
                 }),
+                extra_content: None,
             }],
             tool_call_id: None,
         }]);
@@ -1113,6 +1384,7 @@ mod tests {
             completion_tokens: 50,
             total_tokens: 150,
             prompt_tokens_details: None,
+            prompt_cache_hit_tokens: None,
             completion_tokens_details: None,
             cost_in_usd_ticks: None,
         });
@@ -1153,6 +1425,7 @@ mod tests {
                 completion_tokens: 5,
                 total_tokens: 15,
                 prompt_tokens_details: None,
+                prompt_cache_hit_tokens: None,
                 completion_tokens_details: None,
                 cost_in_usd_ticks: wire,
             });
@@ -1186,6 +1459,7 @@ mod tests {
             completion_tokens: 5,
             total_tokens: 15,
             prompt_tokens_details: None,
+            prompt_cache_hit_tokens: None,
             completion_tokens_details: None,
             cost_in_usd_ticks: Some(99),
         });
@@ -1195,6 +1469,7 @@ mod tests {
             completion_tokens: 6,
             total_tokens: 18,
             prompt_tokens_details: None,
+            prompt_cache_hit_tokens: None,
             completion_tokens_details: None,
             cost_in_usd_ticks: Some(0),
         });
@@ -1231,6 +1506,7 @@ mod tests {
             content: None,
             reasoning_content: None,
             reasoning: None,
+            extra_content: None,
             reasoning_details: Vec::new(),
             tool_calls: vec![ChunkToolCallDelta {
                 index,
@@ -1240,6 +1516,7 @@ mod tests {
                     name: name.map(Into::into),
                     arguments: args.map(Into::into),
                 }),
+                extra_content: None,
             }],
             tool_call_id: None,
         }])

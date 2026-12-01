@@ -58,6 +58,7 @@ async fn stream_text_and_thinking_tokens() {
                 candidates_token_count: Some(5),
                 total_token_count: Some(15),
                 cached_content_token_count: Some(2),
+                thoughts_token_count: None,
             }),
             model_version: Some("gemini-2.5-flash".to_string()),
         }),
@@ -210,4 +211,65 @@ async fn stream_function_call_events() {
     assert_eq!(assistant.tool_calls.len(), 1);
     assert_eq!(assistant.tool_calls[0].name, "calculator");
     assert_eq!(assistant.tool_calls[0].id.as_ref(), "call_calc_42");
+}
+
+#[tokio::test]
+async fn stream_function_call_preserves_thought_signature() {
+    use xai_grok_sampling_types::{ModelProvider, decode_thought_signature};
+    let chunks = vec![Ok(GenerateContentResponse {
+        candidates: vec![Candidate {
+            content: Some(Content {
+                role: Some("model".to_string()),
+                parts: vec![Part {
+                    function_call: Some(FunctionCall {
+                        name: "calculator".to_string(),
+                        args: serde_json::json!({ "expr": "2 + 2" }),
+                        id: Some("call_calc_42".to_string()),
+                    }),
+                    thought_signature: Some("sig-native".to_string()),
+                    ..Default::default()
+                }],
+            }),
+            finish_reason: Some(FinishReason::Stop),
+            finish_message: None,
+            index: Some(0),
+        }],
+        usage_metadata: None,
+        model_version: Some("gemini-2.5-flash".to_string()),
+    })];
+
+    let raw = stream::iter(chunks).boxed();
+    let events: Vec<SamplingEvent> = stream_google_ai_studio_for_provider(
+        raw,
+        None,
+        rid(),
+        Duration::from_secs(5),
+        Some(ModelProvider::Gemini),
+    )
+    .collect()
+    .await;
+
+    let completed = events
+        .iter()
+        .find_map(|e| match e {
+            SamplingEvent::Completed { response, .. } => Some(response),
+            _ => None,
+        })
+        .expect("Completed event");
+    let assistant = match &completed.items[0] {
+        ConversationItem::Assistant(a) => a,
+        other => panic!("expected assistant item, got {other:?}"),
+    };
+    let stored = assistant.tool_calls[0]
+        .thought_signature
+        .as_deref()
+        .expect("native functionCall signature");
+    assert_eq!(
+        decode_thought_signature(stored),
+        Some((ModelProvider::Gemini.as_str(), "sig-native"))
+    );
+    assert!(
+        completed.reasoning_items().next().is_none(),
+        "functionCall signatures must not land on the reasoning sibling"
+    );
 }

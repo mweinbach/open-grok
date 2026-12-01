@@ -1291,6 +1291,7 @@ async fn test_post_tool_hook_context_counts_toward_compaction() {
                         id: "call-hook".into(),
                         name: "test_tool".into(),
                         arguments: "{}".into(),
+                        thought_signature: None,
                     },
                 ]));
             actor

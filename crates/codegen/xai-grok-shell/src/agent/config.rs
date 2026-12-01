@@ -16,7 +16,8 @@ use xai_grok_sampler::{AuthScheme, SamplerConfig};
 use xai_grok_sampling_types::{
     CompactionAtTokens, CompactionsRemaining, ModelNotice, ModelProvider,
     REASONING_EFFORT_META_KEY, REASONING_EFFORTS_META_KEY, ReasoningEffort, ReasoningEffortOption,
-    ReasoningSummary, ToolMode, reasoning_effort_meta_value, reasoning_efforts_meta_value,
+    ReasoningSummary, ToolMode, effective_supports_backend_search, reasoning_effort_meta_value,
+    reasoning_efforts_meta_value,
 };
 use xai_grok_tools::types::compat::{
     COMPAT_CELLS, CompatConfig, CompatConfigToml, CompatRemoteKey, CompatSurface, CompatVendor,
@@ -4434,6 +4435,8 @@ struct DefaultModelJson {
     description: Option<String>,
     context_window: Option<NonZeroU64>,
     context_windows: Option<Vec<NonZeroU64>>,
+    #[serde(default)]
+    max_request_bytes: Option<NonZeroU64>,
     notice: Option<ModelNotice>,
     temperature: Option<f32>,
     top_p: Option<f32>,
@@ -4604,7 +4607,7 @@ fn default_models(
                 notice: m.notice.and_then(ModelNotice::normalized),
                 context_window,
                 context_windows,
-                max_request_bytes: None,
+                max_request_bytes: m.max_request_bytes,
                 auto_compact_threshold_percent: m.auto_compact_threshold_percent,
                 system_prompt_label: m.system_prompt_label,
                 temperature: m.temperature,
@@ -6831,7 +6834,11 @@ pub fn sampling_config_for_model(
                 codex_credentials.as_ref(),
             )) as xai_grok_sampler::SharedBearerResolver
         }),
-        supports_backend_search: info.supports_backend_search,
+        supports_backend_search: effective_supports_backend_search(
+            info.supports_backend_search,
+            info.provider,
+            api_backend,
+        ),
         supports_standalone_web_search: supports_standalone_web_search(info, uses_codex_oauth),
         // Preserve the live Codex `multi_agent_version` contract through the sampler.
         codex_multi_agent_v2: supports_codex_multi_agent_v2(info),
@@ -9226,6 +9233,39 @@ reasoning_effort = "low"
         let client = xai_grok_sampler::SamplingClient::new(config).expect("client should build");
         let info = client.auth_info();
         assert_eq!(info.auth_type, "bearer");
+    }
+    #[test]
+    fn gemini_hosted_search_only_on_google_ai_studio_backend() {
+        let mut model = test_model_entry(
+            "gemini:gemini-3.7-flash",
+            crate::gemini_models::GEMINI_API_BASE_URL,
+            Some("gemini-test-key"),
+            None,
+            None,
+        );
+        model.info.provider = ModelProvider::Gemini;
+        model.info.api_backend = ApiBackend::ChatCompletions;
+        model.info.supports_backend_search = true;
+        let chat = sampling_config_for_model(
+            &model,
+            resolve_credentials(&model, None),
+            None,
+            None,
+            None,
+            None,
+        );
+        assert!(!chat.supports_backend_search);
+
+        model.info.api_backend = ApiBackend::GoogleAiStudio;
+        let studio = sampling_config_for_model(
+            &model,
+            resolve_credentials(&model, None),
+            None,
+            None,
+            None,
+            None,
+        );
+        assert!(studio.supports_backend_search);
     }
     #[test]
     fn has_own_credentials_guards_session_vs_external_key() {
@@ -15976,8 +16016,24 @@ default = "grok-4.5"
         );
         assert!(!defaults.contains_key("k3"));
         assert!(!defaults.contains_key("k3-256k"));
+        assert!(!defaults.contains_key("k3.1-pro"));
         assert!(!defaults.contains_key("kimi-for-coding"));
         assert!(!defaults.contains_key("kimi-for-coding-highspeed"));
+        assert!(defaults.contains_key("kimi-k3.1-pro"));
+        assert!(defaults.contains_key("kimi-k3.1-pro-highspeed"));
+        assert_eq!(
+            defaults["kimi-k3"]
+                .info
+                .reasoning_efforts
+                .iter()
+                .map(|option| option.value)
+                .collect::<Vec<_>>(),
+            vec![
+                ReasoningEffort::Low,
+                ReasoningEffort::High,
+                ReasoningEffort::Max
+            ]
+        );
     }
 
     #[test]
@@ -15990,7 +16046,9 @@ default = "grok-4.5"
         for (slug, context_window) in [
             ("k3", 1_048_576u64),
             ("k3-256k", 262_144),
-            ("kimi-for-coding", 262_144),
+            ("k3.1-pro", 1_048_576),
+            ("k3.1-pro-highspeed", 1_048_576),
+            ("kimi-for-coding", 1_048_576),
             ("kimi-for-coding-highspeed", 262_144),
         ] {
             let entry = defaults.get(slug).expect("embedded Kimi Code model");
@@ -16006,6 +16064,10 @@ default = "grok-4.5"
                 entry.env_key.as_ref().and_then(EnvKeys::primary),
                 Some(crate::kimi_models::KIMI_CODE_API_KEY_ENV)
             );
+            assert_eq!(
+                entry.info.max_request_bytes,
+                std::num::NonZeroU64::new(2_097_152)
+            );
         }
         let k3 = defaults.get("k3").expect("embedded Code K3");
         assert!(k3.info.supports_reasoning_effort);
@@ -16017,13 +16079,8 @@ default = "grok-4.5"
     fn embedded_fireworks_models_are_curated_chat_only_with_provider_owned_credentials() {
         let defaults = default_model_entries(&EndpointsConfig::default());
         for (key, slug) in [
-            ("glm-5.2", "accounts/fireworks/models/glm-5p2"),
-            ("glm-5.2-fast", "accounts/fireworks/routers/glm-5p2-fast"),
-            (
-                "deepseek-v4-pro",
-                "accounts/fireworks/models/deepseek-v4-pro",
-            ),
-            ("kimi-k2.7-code", "accounts/fireworks/models/kimi-k2p7-code"),
+            ("glm-5.3", "accounts/fireworks/models/glm-5p3"),
+            ("glm-5.3-fast", "accounts/fireworks/routers/glm-5p3-fast"),
             ("fireworks:kimi-k3", "accounts/fireworks/models/kimi-k3"),
             (
                 "fireworks:kimi-k3-fast",
@@ -16039,12 +16096,15 @@ default = "grok-4.5"
                 crate::fireworks_models::FIREWORKS_API_BASE_URL
             );
             assert_eq!(entry.info.tool_mode, Some(ToolMode::Direct));
-            assert!(!entry.info.supports_reasoning_effort);
+            assert!(entry.info.supports_reasoning_effort);
             assert_eq!(
                 entry.env_key.as_ref().and_then(EnvKeys::primary),
                 Some(crate::fireworks_models::FIREWORKS_API_KEY_ENV)
             );
         }
+        assert!(!defaults.contains_key("glm-5.2"));
+        assert!(!defaults.contains_key("deepseek-v4-pro"));
+        assert!(!defaults.contains_key("kimi-k2.7-code"));
         assert_eq!(
             defaults["kimi-k3"].info.provider,
             ModelProvider::Kimi,
@@ -16079,7 +16139,8 @@ default = "grok-4.5"
         assert!(!pro.info.supports_backend_search);
         assert_eq!(flash.info.api_backend, ApiBackend::Responses);
         assert!(flash.info.supports_backend_search);
-        assert_eq!(flash.info.name.as_deref(), Some("DeepSeek V4 Flash 0731"));
+        assert_eq!(flash.info.name.as_deref(), Some("DeepSeek V4.1 Flash"));
+        assert_eq!(flash.info.model, "deepseek-flash");
     }
 
     #[test]
@@ -16426,8 +16487,27 @@ default = "grok-4.5"
         let entry = &resolved["kimi-k3"];
         assert_eq!(entry.info.context_window.get(), 1_048_576);
         assert_eq!(entry.info.reasoning_effort, Some(ReasoningEffort::Max));
-        assert_eq!(entry.info.reasoning_efforts.len(), 1);
-        assert_eq!(entry.info.reasoning_efforts[0].value, ReasoningEffort::Max);
+        // Kimi Platform documents K3 efforts as low / high / max (default max).
+        assert_eq!(
+            entry
+                .info
+                .reasoning_efforts
+                .iter()
+                .map(|effort| effort.value)
+                .collect::<Vec<_>>(),
+            vec![
+                ReasoningEffort::Low,
+                ReasoningEffort::High,
+                ReasoningEffort::Max
+            ]
+        );
+        assert!(
+            entry
+                .info
+                .reasoning_efforts
+                .iter()
+                .any(|effort| effort.value == ReasoningEffort::Max && effort.default)
+        );
         assert_eq!(entry.info.provider, ModelProvider::Kimi);
     }
     #[test]

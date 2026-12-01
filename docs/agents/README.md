@@ -25,6 +25,7 @@ This directory is for **contributors and AI coding agents** working on the Open 
 | [hooks-plugins-skills.md](hooks-plugins-skills.md) | Hooks discovery/events, plugins/marketplace, skills/commands session load |
 | [tui-and-config.md](tui-and-config.md) | Pager Action/Effect, config layers, slash commands, hooks, plugins, skills, MCP |
 | [providers.md](providers.md) | xAI / Codex / Kimi isolation, auth stores, compaction, safe extension checklist |
+| [provider-parity/](provider-parity/) | Per-provider doc-gap audit, cache/tools/compaction matrix, executable fix guides |
 | [development.md](development.md) | Build, test, release, PR hygiene |
 
 ## How to use these docs

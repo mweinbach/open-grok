@@ -67,7 +67,7 @@ pub fn estimate_item_tokens(item: &ConversationItem) -> u64 {
             for p in &u.content {
                 match p {
                     ContentPart::Text { text } => bytes += text.len(),
-                    ContentPart::Image { .. } => images += 1,
+                    ContentPart::Image { .. } | ContentPart::File { .. } => images += 1,
                 }
             }
             (bytes as u64) / xai_token_estimation::BYTES_PER_TOKEN

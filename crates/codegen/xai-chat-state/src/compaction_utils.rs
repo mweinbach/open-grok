@@ -138,10 +138,18 @@ pub(crate) fn strip_images(conversation: Vec<ConversationItem>) -> Vec<Conversat
         .map(|item| match item {
             ConversationItem::User(mut u) => {
                 for part in &mut u.content {
-                    if matches!(part, ContentPart::Image { .. }) {
-                        *part = ContentPart::Text {
-                            text: std::sync::Arc::<str>::from("[image]"),
-                        };
+                    match part {
+                        ContentPart::Image { .. } => {
+                            *part = ContentPart::Text {
+                                text: std::sync::Arc::<str>::from("[image]"),
+                            };
+                        }
+                        ContentPart::File { .. } => {
+                            *part = ContentPart::Text {
+                                text: std::sync::Arc::<str>::from("[file]"),
+                            };
+                        }
+                        ContentPart::Text { .. } => {}
                     }
                 }
                 ConversationItem::User(u)
@@ -578,6 +586,7 @@ fn codex_remote_compaction_v2_user(item: &ConversationItem) -> Option<Conversati
                 })
             }
             image @ ContentPart::Image { .. } => Some(image),
+            file @ ContentPart::File { .. } => Some(file),
         })
         .collect();
     (!user.content.is_empty()).then_some(ConversationItem::User(user))
@@ -599,6 +608,9 @@ fn truncate_codex_remote_compaction_v2_user(
     for part in user.content {
         match part {
             ContentPart::Image { url } => retained.push(ContentPart::Image { url }),
+            ContentPart::File { filename, url } => {
+                retained.push(ContentPart::File { filename, url })
+            }
             ContentPart::Text { text } => {
                 if remaining_text_tokens == 0 {
                     continue;
@@ -646,7 +658,7 @@ fn codex_remote_compaction_v2_user_text_tokens(item: &ConversationItem) -> u64 {
         .iter()
         .map(|part| match part {
             ContentPart::Text { text } => codex_remote_compaction_v2_text_tokens(text.len()),
-            ContentPart::Image { .. } => 0,
+            ContentPart::Image { .. } | ContentPart::File { .. } => 0,
         })
         .sum::<u64>()
         .max(1)
@@ -2453,6 +2465,7 @@ actual user question";
                 id: "call_AAA".into(),
                 name: "search_replace".to_string(),
                 arguments: "{}".into(),
+                thought_signature: None,
             }]),
             ConversationItem::tool_result("call_AAA", "ok"),
             ConversationItem::system_reminder("⚠️ SYSTEM REMINDER"),
@@ -2460,6 +2473,7 @@ actual user question";
                 id: "call_BBB".into(),
                 name: "search_replace".to_string(),
                 arguments: "{}".into(),
+                thought_signature: None,
             }]),
             ConversationItem::tool_result("call_BBB", "cancelled"),
         ];
@@ -2510,6 +2524,7 @@ actual user question";
                 id: "call_X".into(),
                 name: "edit".to_string(),
                 arguments: "{}".into(),
+                thought_signature: None,
             }]),
             ConversationItem::tool_result("call_X", "done"),
             ConversationItem::system_reminder("⚠️ SYSTEM REMINDER"),
@@ -2517,6 +2532,7 @@ actual user question";
                 id: "call_Y".into(),
                 name: "edit".to_string(),
                 arguments: "{}".into(),
+                thought_signature: None,
             }]),
             ConversationItem::tool_result("call_Y", "cancelled"),
         ];
@@ -2708,12 +2724,14 @@ actual user question";
                 id: "tc1".into(),
                 name: "read_file".to_string(),
                 arguments: "{}".into(),
+                thought_signature: None,
             }]),
             ConversationItem::tool_result("tc1", "a".repeat(5000).as_str()),
             ConversationItem::assistant_tool_calls(vec![ToolCall {
                 id: "tc2".into(),
                 name: "search_replace".to_string(),
                 arguments: "{}".into(),
+                thought_signature: None,
             }]),
             ConversationItem::tool_result("tc2", "ok"),
             ConversationItem::assistant("done"),
@@ -3203,6 +3221,7 @@ actual user question";
                 id: "call_VALID".into(),
                 name: "read_file".to_string(),
                 arguments: "{}".into(),
+                thought_signature: None,
             }]),
             ConversationItem::tool_result("call_VALID", "ok"),
         ];
@@ -3225,6 +3244,7 @@ actual user question";
                 id: "call_UNANSWERED".into(),
                 name: "run_cmd".to_string(),
                 arguments: "{}".into(),
+                thought_signature: None,
             }]),
         ];
         let result = sanitize_compacted_history(items);
@@ -3241,6 +3261,7 @@ actual user question";
                 id: "call_X".into(),
                 name: "read_file".to_string(),
                 arguments: "{}".into(),
+                thought_signature: None,
             }]),
         ];
         let result = sanitize_compacted_history(items);
@@ -3260,6 +3281,7 @@ actual user question";
                 id: "call_X".into(),
                 name: "edit".to_string(),
                 arguments: "{}".into(),
+                thought_signature: None,
             }]),
         ];
         let invalid = validate_compacted_history(&items);
@@ -3274,6 +3296,7 @@ actual user question";
                 id: "call_A".into(),
                 name: "edit".to_string(),
                 arguments: "{}".into(),
+                thought_signature: None,
             }]),
             ConversationItem::tool_result("call_A", "done"),
         ];
@@ -3289,6 +3312,7 @@ actual user question";
                 id: "call_A".into(),
                 name: "edit".to_string(),
                 arguments: "{}".into(),
+                thought_signature: None,
             }]),
             ConversationItem::tool_result("call_A", "done"),
             ConversationItem::assistant("All done."),
@@ -3302,6 +3326,7 @@ actual user question";
             id: id.into(),
             name: "read_file".to_string(),
             arguments: "{}".into(),
+            thought_signature: None,
         }
     }
     /// The bricked-session shape: the assistant line owning a batch of tool
@@ -3657,11 +3682,13 @@ actual user question";
                         id: "call_1".into(),
                         name: "read_file".to_string(),
                         arguments: r#"{"target_file":"src/main.rs"}"#.into(),
+                        thought_signature: None,
                     },
                     ToolCall {
                         id: "call_2".into(),
                         name: "read_file".to_string(),
                         arguments: r#"{"target_file":"src/lib.rs"}"#.into(),
+                        thought_signature: None,
                     },
                 ],
                 model_id: Some("grok-3".to_string()),
@@ -3696,11 +3723,13 @@ actual user question";
                         name: "edit_file".to_string(),
                         arguments: r#"{"target_file":"src/main.rs","new_string":"Hello, world!"}"#
                             .into(),
+                        thought_signature: None,
                     },
                     ToolCall {
                         id: "call_4".into(),
                         name: "run_terminal_cmd".to_string(),
                         arguments: r#"{"command":"cargo test"}"#.into(),
+                        thought_signature: None,
                     },
                 ],
                 model_id: Some("grok-3".to_string()),
@@ -4033,6 +4062,7 @@ The user asked to read main.rs and lib.rs. main.rs prints hello world, lib.rs ha
             .iter()
             .filter_map(|part| match part {
                 ContentPart::Image { url } => Some(url.as_ref()),
+                ContentPart::File { url, .. } => Some(url.as_ref()),
                 ContentPart::Text { .. } => None,
             })
             .collect()
@@ -4515,6 +4545,7 @@ The user asked to read main.rs and lib.rs. main.rs prints hello world, lib.rs ha
                     id: "tc1".into(),
                     name: "grep".into(),
                     arguments: "{}".into(),
+                    thought_signature: None,
                 }],
                 model_id: None,
                 model_fingerprint: None,
@@ -4594,6 +4625,7 @@ The user asked to read main.rs and lib.rs. main.rs prints hello world, lib.rs ha
                     id: "tc1".into(),
                     name: "grep".into(),
                     arguments: "{}".into(),
+                    thought_signature: None,
                 }],
                 model_id: None,
                 model_fingerprint: None,
@@ -4682,6 +4714,7 @@ The user asked to read main.rs and lib.rs. main.rs prints hello world, lib.rs ha
                     id: "tc1".into(),
                     name: "ls".into(),
                     arguments: "{}".into(),
+                    thought_signature: None,
                 }],
                 model_id: None,
                 model_fingerprint: None,
@@ -4710,7 +4743,7 @@ The user asked to read main.rs and lib.rs. main.rs prints hello world, lib.rs ha
                 assert_eq!(u.content.len(), 2);
                 match &u.content[1] {
                     ContentPart::Text { text } => assert_eq!(text.as_ref(), "[image]"),
-                    ContentPart::Image { .. } => {
+                    ContentPart::Image { .. } | ContentPart::File { .. } => {
                         panic!("image should have been stripped")
                     }
                 }
@@ -4790,6 +4823,7 @@ The user asked to read main.rs and lib.rs. main.rs prints hello world, lib.rs ha
                 id: "c1".into(),
                 name: "read_file".to_string(),
                 arguments: r#"{"target_file":"a.rs"}"#.into(),
+                thought_signature: None,
             }]),
             ConversationItem::tool_result("c1", "fn main() {}"),
         ];
@@ -4831,6 +4865,7 @@ The user asked to read main.rs and lib.rs. main.rs prints hello world, lib.rs ha
                 id: "c1".into(),
                 name: "read_file".to_string(),
                 arguments: r#"{"target_file":"a.rs"}"#.into(),
+                thought_signature: None,
             }]),
             ConversationItem::tool_result("c1", "fn main() {}"),
         ];
@@ -4875,6 +4910,7 @@ The user asked to read main.rs and lib.rs. main.rs prints hello world, lib.rs ha
                     id: "c1".into(),
                     name: "grep".to_string(),
                     arguments: "{}".into(),
+                    thought_signature: None,
                 }]),
                 ConversationItem::tool_result("c1", "match"),
             ]
@@ -4910,6 +4946,7 @@ The user asked to read main.rs and lib.rs. main.rs prints hello world, lib.rs ha
                 id: "c1".into(),
                 name: "read_file".to_string(),
                 arguments: r#"{"target_file":"a.rs"}"#.into(),
+                thought_signature: None,
             }]),
             ConversationItem::tool_result("c1", "fn main() {}"),
             // Trailing, no matching ToolResult — results never arrived.
@@ -4917,6 +4954,7 @@ The user asked to read main.rs and lib.rs. main.rs prints hello world, lib.rs ha
                 id: "c2".into(),
                 name: "grep".to_string(),
                 arguments: "{}".into(),
+                thought_signature: None,
             }]),
         ];
         let result = prepare_conversation_for_verbatim_summarization(conv, false);
@@ -4940,6 +4978,7 @@ The user asked to read main.rs and lib.rs. main.rs prints hello world, lib.rs ha
                 id: "c1".into(),
                 name: "read_file".to_string(),
                 arguments: "{}".into(),
+                thought_signature: None,
             }]),
             ConversationItem::tool_result("c1", "ok"),
         ];
@@ -4993,6 +5032,7 @@ The user asked to read main.rs and lib.rs. main.rs prints hello world, lib.rs ha
                 id: "c1".into(),
                 name: "read_file".to_string(),
                 arguments: big.into(),
+                thought_signature: None,
             }]),
             ConversationItem::tool_result("c1", "result-old"),
             ConversationItem::user("recent"),
@@ -5018,6 +5058,7 @@ The user asked to read main.rs and lib.rs. main.rs prints hello world, lib.rs ha
                 id: "c1".into(),
                 name: "read_file".to_string(),
                 arguments: "{}".into(),
+                thought_signature: None,
             }]),
             ConversationItem::tool_result("c1", huge.as_str()), // triggering result
         ];

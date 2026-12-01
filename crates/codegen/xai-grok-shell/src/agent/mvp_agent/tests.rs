@@ -80,11 +80,13 @@ fn replay_recovers_xai_function_envelope_exec_and_wait_transport_ids() {
         id: std::sync::Arc::from("call-exec"),
         name: xai_grok_code_mode_protocol::PUBLIC_TOOL_NAME.to_string(),
         arguments: std::sync::Arc::from(r#"{"source":"return 42"}"#),
+        thought_signature: None,
     };
     let wait = xai_grok_sampling_types::ToolCall {
         id: std::sync::Arc::from("call-wait"),
         name: xai_grok_code_mode_protocol::WAIT_TOOL_NAME.to_string(),
         arguments: std::sync::Arc::from(r#"{"cell_id":"cell-1"}"#),
+        thought_signature: None,
     };
     let conversation =
         vec![xai_grok_sampling_types::ConversationItem::assistant_tool_calls(vec![exec, wait])];
@@ -601,6 +603,7 @@ fn harness_pair(id: &str) -> Vec<xai_grok_sampling_types::conversation::Conversa
             id: id.into(),
             name: "task".into(),
             arguments: "{}".into(),
+            thought_signature: None,
         }]),
         ConversationItem::tool_result(id, "<subagent_result>\nsubagent_id: skeptic-1"),
     ]

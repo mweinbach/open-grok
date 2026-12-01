@@ -36,6 +36,10 @@ pub struct MessagesRequest {
     pub output_config: Option<OutputConfig>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub metadata: Option<Metadata>,
+    /// Automatic prompt-cache control (Anthropic / Kimi-compat). Explicit
+    /// breakpoints still live on individual blocks.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache_control: Option<CacheControl>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -92,12 +96,23 @@ pub struct TextBlock {
 pub struct CacheControl {
     #[serde(rename = "type")]
     pub r#type: String, // "ephemeral"
+    /// Anthropic `5m` / `1h`. Omitted for implicit-only hosts.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ttl: Option<String>,
 }
 
 impl CacheControl {
     pub fn ephemeral() -> Self {
         Self {
             r#type: "ephemeral".to_owned(),
+            ttl: None,
+        }
+    }
+
+    pub fn ephemeral_with_ttl(ttl: impl Into<String>) -> Self {
+        Self {
+            r#type: "ephemeral".to_owned(),
+            ttl: Some(ttl.into()),
         }
     }
 }
@@ -163,6 +178,10 @@ pub struct ToolParam {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
     pub input_schema: serde_json::Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache_control: Option<CacheControl>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub defer_loading: Option<bool>,
 }
 
 /// Tool choice (Anthropic Messages API format)

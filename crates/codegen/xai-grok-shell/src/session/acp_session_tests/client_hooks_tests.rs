@@ -98,6 +98,7 @@ fn batch_call(id: &str, name: &str, arguments: &str) -> ToolCallResponse {
         id: id.to_string(),
         kind: "function".to_string(),
         function: crate::sampling::types::ToolCallFunction::new(name, arguments),
+        extra_content: None,
     }
 }
 
@@ -594,6 +595,7 @@ async fn pre_tool_use_resolves_meta_dispatch_tool_name_end_to_end() {
                     "use_tool",
                     r#"{"tool_name":"linear__save_issue","tool_input":{}}"#,
                 ),
+                extra_content: None,
             };
 
             let mut deferred = Vec::new();
@@ -670,6 +672,7 @@ async fn subagent_inherits_parent_pre_tool_use_client_hook() {
                     "run_terminal_command",
                     "{}",
                 ),
+                extra_content: None,
             };
             let tool_call_id = acp::ToolCallId::new("call_1");
             let envelope = subagent.make_hook_envelope(
@@ -755,6 +758,7 @@ async fn pre_tool_use_slow_callback_does_not_starve_a_deny() {
                     "run_terminal_command",
                     "{}",
                 ),
+                extra_content: None,
             };
             let tool_call_id = acp::ToolCallId::new("call_1");
             let envelope = actor.make_hook_envelope(
@@ -817,6 +821,7 @@ async fn post_tool_use_and_failure_never_double_fire() {
                     "todo_write",
                     r#"{"todos":[{"id":"t1","content":"do","status":"completed"}]}"#,
                 ),
+                extra_content: None,
             };
 
             // Failure: no workspace session is bound, so the dispatch hard-errors.
@@ -1021,6 +1026,7 @@ fn outer_exec_call() -> ConversationItem {
         id: "outer-exec".into(),
         name: "exec".into(),
         arguments: r#"{"source":"await tools.mock_replacement_tool({})"}"#.into(),
+        thought_signature: None,
     }])
 }
 
@@ -1464,6 +1470,8 @@ async fn nested_and_normal_dispatch_share_file_locks_and_release_on_cancel() {
                     function: crate::sampling::types::ToolCallFunction::new(
                         "blocking_path_tool", serde_json::json!({"path":"/tmp/lock-a","label":"normal"}).to_string(),
                     ),
+                    extra_content: None,
+
                 };
                 actor.execute_tool_calls(vec![call], None).await
             })
@@ -1763,6 +1771,8 @@ async fn mcp_error_result_fires_only_failure_and_delivers_original_output() {
                 id: "call_mcp_err".to_string(),
                 kind: "function".to_string(),
                 function: crate::sampling::types::ToolCallFunction::new("mock_error_tool", "{}"),
+                extra_content: None,
+
             };
             actor
                 .execute_tool_calls(vec![call], None)
@@ -1816,6 +1826,8 @@ async fn post_tool_use_failure_additional_context_reaches_model() {
                     "todo_write",
                     r#"{"todos":[{"id":"t1","content":"do","status":"completed"}]}"#,
                 ),
+                extra_content: None,
+
             };
             actor
                 .chat_state_handle
@@ -1824,6 +1836,8 @@ async fn post_tool_use_failure_additional_context_reaches_model() {
                         id: failing_call.id.as_str().into(),
                         name: failing_call.function.name.clone(),
                         arguments: failing_call.function.arguments.as_str().into(),
+                        thought_signature: None,
+
                     },
                 ]));
 
@@ -1874,6 +1888,7 @@ async fn pre_tool_use_deny_feeds_reason_back_and_continues_turn() {
                     "todo_write",
                     r#"{"todos":[{"id":"t1","content":"do","status":"completed"}]}"#,
                 ),
+                extra_content: None,
             };
 
             let result = tokio::time::timeout(

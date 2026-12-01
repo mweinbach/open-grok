@@ -124,6 +124,8 @@ impl ChatStateActor {
             x_grok_cache_affinity_id: None,
             trace,
             prompt_cache_key: None,
+            prompt_cache_options: None,
+            cached_content: None,
             reasoning_effort: self.state.sampling_config.reasoning_effort,
             service_tier: self.state.sampling_config.service_tier.clone(),
             json_schema: None,

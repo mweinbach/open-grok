@@ -447,22 +447,24 @@ impl WebSearchSourceConfig {
         }
     }
 
-    /// The default source for `target` when nothing is selected: Codex and
-    /// Meta keep native search, while other providers use xAI web search.
+    /// The default source for `target` when nothing is selected: providers
+    /// with a hosted search dialect keep native search, while others use
+    /// xAI web search.
     pub fn default_for(target: WebSearchSourceTarget) -> WebSearchSource {
         match target {
-            WebSearchSourceTarget::Codex | WebSearchSourceTarget::Meta => WebSearchSource::Native,
+            WebSearchSourceTarget::Codex
+            | WebSearchSourceTarget::Meta
+            | WebSearchSourceTarget::DeepSeek
+            | WebSearchSourceTarget::Gemini
+            | WebSearchSourceTarget::OpenRouter => WebSearchSource::Native,
             WebSearchSourceTarget::Xai
             | WebSearchSourceTarget::KimiPlatform
             | WebSearchSourceTarget::KimiCode
             | WebSearchSourceTarget::Fireworks
-            | WebSearchSourceTarget::DeepSeek
             | WebSearchSourceTarget::Wafer
             | WebSearchSourceTarget::Zai
             | WebSearchSourceTarget::Runinfra
-            | WebSearchSourceTarget::Gemini
             | WebSearchSourceTarget::OpenCodeGo
-            | WebSearchSourceTarget::OpenRouter
             | WebSearchSourceTarget::Custom => WebSearchSource::Xai,
         }
     }
@@ -557,38 +559,59 @@ impl WebSearchCandidates {
     /// The effective source for `target`, folding in the legacy Perplexity
     /// toggle (Kimi default) and the legacy explicit-web-search-model rule
     /// (an explicitly configured xAI model used to opt Codex in).
+    ///
+    /// Callers that know the current model's hosted-search capability should
+    /// prefer [`Self::effective_source_for_model`].
     pub fn effective_source_for(&self, target: WebSearchSourceTarget) -> WebSearchSource {
-        if let Some(explicit) = self.source.explicit_for(target) {
-            return explicit;
-        }
-        match target {
-            WebSearchSourceTarget::KimiPlatform | WebSearchSourceTarget::KimiCode => {
-                if self.legacy_perplexity_enabled && self.perplexity.is_some() {
-                    WebSearchSource::Perplexity
-                } else {
-                    WebSearchSource::Xai
+        self.effective_source_for_model(target, true)
+    }
+
+    /// Like [`Self::effective_source_for`], but Native without hosted search
+    /// falls back to the xAI client tool when that candidate is available.
+    /// DeepSeek V4 Pro and Gemini Chat Completions are the canonical cases:
+    /// Native would otherwise mean no hosted tools and no client search.
+    pub fn effective_source_for_model(
+        &self,
+        target: WebSearchSourceTarget,
+        supports_backend_search: bool,
+    ) -> WebSearchSource {
+        let source = if let Some(explicit) = self.source.explicit_for(target) {
+            explicit
+        } else {
+            match target {
+                WebSearchSourceTarget::KimiPlatform | WebSearchSourceTarget::KimiCode => {
+                    if self.legacy_perplexity_enabled && self.perplexity.is_some() {
+                        WebSearchSource::Perplexity
+                    } else {
+                        WebSearchSource::Xai
+                    }
                 }
-            }
-            WebSearchSourceTarget::Codex => {
-                if !self.implicit_xai_default && self.xai_available() {
-                    WebSearchSource::Xai
-                } else {
-                    WebSearchSource::Native
+                WebSearchSourceTarget::Codex => {
+                    if !self.implicit_xai_default && self.xai_available() {
+                        WebSearchSource::Xai
+                    } else {
+                        WebSearchSource::Native
+                    }
                 }
+                WebSearchSourceTarget::Meta
+                | WebSearchSourceTarget::DeepSeek
+                | WebSearchSourceTarget::Gemini
+                | WebSearchSourceTarget::OpenRouter => WebSearchSource::Native,
+                // The legacy Perplexity toggle is a Kimi-only alias; Fireworks
+                // requires an explicit Perplexity selection.
+                WebSearchSourceTarget::Xai
+                | WebSearchSourceTarget::Fireworks
+                | WebSearchSourceTarget::Wafer
+                | WebSearchSourceTarget::Zai
+                | WebSearchSourceTarget::Runinfra
+                | WebSearchSourceTarget::OpenCodeGo
+                | WebSearchSourceTarget::Custom => WebSearchSource::Xai,
             }
-            WebSearchSourceTarget::Meta => WebSearchSource::Native,
-            // The legacy Perplexity toggle is a Kimi-only alias; Fireworks
-            // requires an explicit Perplexity selection.
-            WebSearchSourceTarget::Xai
-            | WebSearchSourceTarget::Fireworks
-            | WebSearchSourceTarget::DeepSeek
-            | WebSearchSourceTarget::Wafer
-            | WebSearchSourceTarget::Zai
-            | WebSearchSourceTarget::Runinfra
-            | WebSearchSourceTarget::Gemini
-            | WebSearchSourceTarget::OpenCodeGo
-            | WebSearchSourceTarget::OpenRouter
-            | WebSearchSourceTarget::Custom => WebSearchSource::Xai,
+        };
+        if source == WebSearchSource::Native && !supports_backend_search && self.xai_available() {
+            WebSearchSource::Xai
+        } else {
+            source
         }
     }
 
@@ -602,14 +625,28 @@ impl WebSearchCandidates {
     /// Resolve the client `web_search` backend a session on `provider`
     /// should register. `Disabled` means no client search tool (the
     /// provider's native declaration, if any, still applies).
+    ///
+    /// Assumes the selected model can host Native search. Use
+    /// [`Self::resolved_config_for_model`] when the catalog flag is known.
     pub fn resolved_config_for(
         &self,
         provider: xai_grok_sampling_types::ModelProvider,
     ) -> xai_grok_tools::implementations::web_search::WebSearchConfig {
+        self.resolved_config_for_model(provider, true)
+    }
+
+    /// Like [`Self::resolved_config_for`], using the current model's
+    /// `supports_backend_search` flag so Native-without-hosted-search can
+    /// fall back to the xAI client tool.
+    pub fn resolved_config_for_model(
+        &self,
+        provider: xai_grok_sampling_types::ModelProvider,
+        supports_backend_search: bool,
+    ) -> xai_grok_tools::implementations::web_search::WebSearchConfig {
         use xai_grok_sampling_types::ModelProvider;
         use xai_grok_tools::implementations::web_search::WebSearchConfig;
         let target = WebSearchSourceTarget::for_provider(provider, self.kimi_endpoint);
-        match self.effective_source_for(target) {
+        match self.effective_source_for_model(target, supports_backend_search) {
             WebSearchSource::Native => match provider {
                 // Native hosted search is a server-side declaration, not a
                 // client tool. Providers without it still resolve disabled.
@@ -652,13 +689,23 @@ impl WebSearchCandidates {
         &self,
         provider: xai_grok_sampling_types::ModelProvider,
     ) -> bool {
+        self.native_hosted_web_search_suppressed_for_model(provider, true)
+    }
+
+    pub fn native_hosted_web_search_suppressed_for_model(
+        &self,
+        provider: xai_grok_sampling_types::ModelProvider,
+        supports_backend_search: bool,
+    ) -> bool {
         matches!(
             provider,
             xai_grok_sampling_types::ModelProvider::Codex
                 | xai_grok_sampling_types::ModelProvider::DeepSeek
                 | xai_grok_sampling_types::ModelProvider::Meta
+                | xai_grok_sampling_types::ModelProvider::Gemini
+                | xai_grok_sampling_types::ModelProvider::OpenRouter
         ) && !matches!(
-            self.resolved_config_for(provider),
+            self.resolved_config_for_model(provider, supports_backend_search),
             xai_grok_tools::implementations::web_search::WebSearchConfig::Disabled
         )
     }
@@ -1154,6 +1201,31 @@ mod tests {
         assert_eq!(
             fg_budget(&local.to_bash_params_json(None, None)),
             Some(30_000),
+        );
+    }
+
+    #[test]
+    fn native_search_providers_default_to_hosted_search() {
+        for target in [
+            WebSearchSourceTarget::Codex,
+            WebSearchSourceTarget::Meta,
+            WebSearchSourceTarget::DeepSeek,
+            WebSearchSourceTarget::Gemini,
+            WebSearchSourceTarget::OpenRouter,
+        ] {
+            assert_eq!(
+                WebSearchSourceConfig::default_for(target),
+                WebSearchSource::Native,
+                "{target:?}"
+            );
+        }
+        assert_eq!(
+            WebSearchSourceConfig::default_for(WebSearchSourceTarget::Fireworks),
+            WebSearchSource::Xai
+        );
+        assert_eq!(
+            WebSearchSourceConfig::default_for(WebSearchSourceTarget::Custom),
+            WebSearchSource::Xai
         );
     }
 }

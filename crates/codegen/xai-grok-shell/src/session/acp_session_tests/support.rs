@@ -827,6 +827,7 @@ pub(crate) fn read_file_call(id: &str) -> ToolCallResponse {
             "read_file",
             serde_json::json!({ "target_file": "/tmp/permission-hook.txt" }).to_string(),
         ),
+        extra_content: None,
     }
 }
 #[cfg(test)]
@@ -847,6 +848,7 @@ pub(crate) fn search_replace_call_at(id: &str, path: &str) -> ToolCallResponse {
             })
             .to_string(),
         ),
+        extra_content: None,
     }
 }
 #[cfg(test)]

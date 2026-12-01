@@ -1281,6 +1281,17 @@ impl ModelsManager {
             );
             return Ok(false);
         }
+        // A transient `/models` failure yields the curated fallback; never let
+        // it replace a live listing resolved for the same credential.
+        let current = self.inner.zai_catalog.read().clone();
+        let keeps_live_catalog = !refreshed.is_authoritative()
+            && current.as_ref().is_some_and(|current| {
+                current.is_authoritative() && client.catalog_matches_current_credential(current)
+            });
+        if keeps_live_catalog {
+            tracing::info!("kept live Z AI model catalog instead of the curated fallback");
+            return Ok(false);
+        }
         let count = refreshed.entries().len();
         let authoritative = refreshed.is_authoritative();
         *self.inner.zai_catalog.write() = Some(refreshed);
@@ -1352,6 +1363,17 @@ impl ModelsManager {
             tracing::debug!(
                 "discarded RunInfra model query completed after catalog clear or credential change"
             );
+            return Ok(false);
+        }
+        // A transient `/models` failure yields the curated fallback; never let
+        // it replace a live listing resolved for the same credential.
+        let current = self.inner.runinfra_catalog.read().clone();
+        let keeps_live_catalog = !refreshed.is_authoritative()
+            && current.as_ref().is_some_and(|current| {
+                current.is_authoritative() && client.catalog_matches_current_credential(current)
+            });
+        if keeps_live_catalog {
+            tracing::info!("kept live RunInfra model catalog instead of the curated fallback");
             return Ok(false);
         }
         let count = refreshed.entries().len();

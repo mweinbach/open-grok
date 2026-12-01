@@ -258,6 +258,7 @@ mod tests {
                 id: "tc1".into(),
                 name: "bash".into(),
                 arguments: "{}".into(),
+                thought_signature: None,
             });
         }
         let conv = vec![
@@ -308,6 +309,7 @@ mod tests {
                 id: "exec1".into(),
                 name: "exec".into(),
                 arguments: "tools.notify('working')".into(),
+                thought_signature: None,
             });
         }
         let conv = vec![

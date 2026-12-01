@@ -31,38 +31,41 @@ pub struct CuratedFireworksModel {
     pub name: &'static str,
     pub description: &'static str,
     pub fallback_context_window: u64,
+    pub accepts_images: bool,
+    pub fast_router: bool,
+    pub reasoning_menu: FireworksReasoningMenu,
+}
+
+/// Per-row Fireworks reasoning menus. GLM 5.3 does not accept `medium`;
+/// Kimi K3 silently promotes it to `high`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FireworksReasoningMenu {
+    Glm53,
+    KimiK3,
 }
 
 /// The only Fireworks models Open Grok exposes. A `/models` response may
 /// enrich these entries but can neither add nor remove them.
-pub const CURATED_FIREWORKS_MODELS: [CuratedFireworksModel; 6] = [
+pub const CURATED_FIREWORKS_MODELS: [CuratedFireworksModel; 4] = [
     CuratedFireworksModel {
-        key: "glm-5.2",
-        slug: "accounts/fireworks/models/glm-5p2",
-        name: "GLM 5.2",
-        description: "Zhipu's GLM 5.2 frontier model on Fireworks AI",
+        key: "glm-5.3",
+        slug: "accounts/fireworks/models/glm-5p3",
+        name: "GLM 5.3",
+        description: "Zhipu's GLM 5.3 frontier model on Fireworks AI",
         fallback_context_window: 1_040_000,
+        accepts_images: false,
+        fast_router: false,
+        reasoning_menu: FireworksReasoningMenu::Glm53,
     },
     CuratedFireworksModel {
-        key: "glm-5.2-fast",
-        slug: "accounts/fireworks/routers/glm-5p2-fast",
-        name: "GLM 5.2 Fast",
-        description: "GLM 5.2 on Fireworks AI's low-latency router",
+        key: "glm-5.3-fast",
+        slug: "accounts/fireworks/routers/glm-5p3-fast",
+        name: "GLM 5.3 Fast",
+        description: "GLM 5.3 on Fireworks AI's low-latency router",
         fallback_context_window: 1_040_000,
-    },
-    CuratedFireworksModel {
-        key: "deepseek-v4-pro",
-        slug: "accounts/fireworks/models/deepseek-v4-pro",
-        name: "DeepSeek V4 Pro",
-        description: "DeepSeek V4 Pro on Fireworks AI",
-        fallback_context_window: 1_040_000,
-    },
-    CuratedFireworksModel {
-        key: "kimi-k2.7-code",
-        slug: "accounts/fireworks/models/kimi-k2p7-code",
-        name: "Kimi K2.7 Code",
-        description: "Moonshot's Kimi K2.7 coding model on Fireworks AI",
-        fallback_context_window: 262_144,
+        accepts_images: false,
+        fast_router: true,
+        reasoning_menu: FireworksReasoningMenu::Glm53,
     },
     CuratedFireworksModel {
         key: "fireworks:kimi-k3",
@@ -70,6 +73,9 @@ pub const CURATED_FIREWORKS_MODELS: [CuratedFireworksModel; 6] = [
         name: "Kimi K3",
         description: "Moonshot's Kimi K3 flagship model on Fireworks AI",
         fallback_context_window: 1_040_000,
+        accepts_images: true,
+        fast_router: false,
+        reasoning_menu: FireworksReasoningMenu::KimiK3,
     },
     CuratedFireworksModel {
         key: "fireworks:kimi-k3-fast",
@@ -77,6 +83,9 @@ pub const CURATED_FIREWORKS_MODELS: [CuratedFireworksModel; 6] = [
         name: "Kimi K3 Fast",
         description: "Kimi K3 on Fireworks AI's low-latency router",
         fallback_context_window: 1_040_000,
+        accepts_images: true,
+        fast_router: true,
+        reasoning_menu: FireworksReasoningMenu::KimiK3,
     },
 ];
 
@@ -162,13 +171,18 @@ fn curated_model_entry(
         .or_else(|| NonZeroU64::new(curated.fallback_context_window))
         .expect("non-zero Fireworks fallback context window");
     info.supports_reasoning_effort = true;
-    info.reasoning_efforts = fireworks_reasoning_efforts();
-    info.reasoning_effort = Some(ReasoningEffort::Medium);
-    info.service_tiers = vec![ModelServiceTier {
-        id: SERVICE_TIER_FAST_REQUEST_VALUE.to_owned(),
-        name: "Fast".to_owned(),
-        description: Some("Fireworks priority processing".to_owned()),
-    }];
+    let (efforts, default_effort) = fireworks_reasoning_efforts(curated.reasoning_menu);
+    info.reasoning_efforts = efforts;
+    info.reasoning_effort = Some(default_effort);
+    info.service_tiers = if curated.fast_router {
+        Vec::new()
+    } else {
+        vec![ModelServiceTier {
+            id: SERVICE_TIER_FAST_REQUEST_VALUE.to_owned(),
+            name: "Priority".to_owned(),
+            description: Some("Fireworks priority processing".to_owned()),
+        }]
+    };
     info.supported_in_api = true;
     ModelEntry {
         info,
@@ -179,21 +193,39 @@ fn curated_model_entry(
     }
 }
 
-fn fireworks_reasoning_efforts() -> Vec<ReasoningEffortOption> {
-    [
-        (ReasoningEffort::Low, "Low", false),
-        (ReasoningEffort::Medium, "Medium", true),
-        (ReasoningEffort::High, "High", false),
-    ]
-    .into_iter()
-    .map(|(value, label, default)| ReasoningEffortOption {
-        id: value.as_str().to_owned(),
-        value,
-        label: label.to_owned(),
-        description: None,
-        default,
-    })
-    .collect()
+fn fireworks_reasoning_efforts(
+    menu: FireworksReasoningMenu,
+) -> (Vec<ReasoningEffortOption>, ReasoningEffort) {
+    let rows: &[(ReasoningEffort, &str, bool)] = match menu {
+        FireworksReasoningMenu::Glm53 => &[
+            (ReasoningEffort::None, "Off", false),
+            (ReasoningEffort::High, "High", false),
+            (ReasoningEffort::Max, "Max", true),
+        ],
+        FireworksReasoningMenu::KimiK3 => &[
+            (ReasoningEffort::None, "Off", false),
+            (ReasoningEffort::Low, "Low", false),
+            (ReasoningEffort::High, "High", true),
+            (ReasoningEffort::Max, "Max", false),
+        ],
+    };
+    let default = rows
+        .iter()
+        .find(|(_, _, is_default)| *is_default)
+        .map(|(value, _, _)| *value)
+        .unwrap_or(ReasoningEffort::High);
+    let efforts = rows
+        .iter()
+        .copied()
+        .map(|(value, label, is_default)| ReasoningEffortOption {
+            id: value.as_str().to_owned(),
+            value,
+            label: label.to_owned(),
+            description: None,
+            default: is_default,
+        })
+        .collect();
+    (efforts, default)
 }
 
 #[derive(Clone, Debug)]
@@ -401,7 +433,19 @@ mod tests {
                 curated.fallback_context_window
             );
             assert!(entry.info.supports_reasoning_effort);
-            assert_eq!(entry.info.reasoning_effort, Some(ReasoningEffort::Medium));
+            let expected_efforts: Vec<ReasoningEffort> = match curated.reasoning_menu {
+                FireworksReasoningMenu::Glm53 => vec![
+                    ReasoningEffort::None,
+                    ReasoningEffort::High,
+                    ReasoningEffort::Max,
+                ],
+                FireworksReasoningMenu::KimiK3 => vec![
+                    ReasoningEffort::None,
+                    ReasoningEffort::Low,
+                    ReasoningEffort::High,
+                    ReasoningEffort::Max,
+                ],
+            };
             assert_eq!(
                 entry
                     .info
@@ -409,14 +453,15 @@ mod tests {
                     .iter()
                     .map(|option| option.value)
                     .collect::<Vec<_>>(),
-                vec![
-                    ReasoningEffort::Low,
-                    ReasoningEffort::Medium,
-                    ReasoningEffort::High,
-                ]
+                expected_efforts
             );
-            assert_eq!(entry.info.service_tiers.len(), 1);
-            assert!(entry.info.service_tiers[0].is_fast());
+            if curated.fast_router {
+                assert!(entry.info.service_tiers.is_empty());
+            } else {
+                assert_eq!(entry.info.service_tiers.len(), 1);
+                assert_eq!(entry.info.service_tiers[0].name, "Priority");
+                assert!(entry.info.service_tiers[0].is_fast());
+            }
             assert_eq!(
                 entry.env_key.as_ref().and_then(EnvKeys::primary),
                 Some(FIREWORKS_API_KEY_ENV)
@@ -432,8 +477,8 @@ mod tests {
             .entries();
 
         assert_eq!(
-            entries["glm-5.2-fast"].info.model,
-            "accounts/fireworks/routers/glm-5p2-fast"
+            entries["glm-5.3-fast"].info.model,
+            "accounts/fireworks/routers/glm-5p3-fast"
         );
         assert_eq!(
             entries["fireworks:kimi-k3"].info.model,
@@ -443,9 +488,14 @@ mod tests {
             entries["fireworks:kimi-k3-fast"].info.model,
             "accounts/fireworks/routers/kimi-k3-fast"
         );
-        assert!(entries["glm-5.2-fast"].info.service_tiers[0].is_fast());
-        assert!(entries["fireworks:kimi-k3-fast"].info.service_tiers[0].is_fast());
-        for key in ["glm-5.2", "glm-5.2-fast"] {
+        assert!(entries["glm-5.3-fast"].info.service_tiers.is_empty());
+        assert!(
+            entries["fireworks:kimi-k3-fast"]
+                .info
+                .service_tiers
+                .is_empty()
+        );
+        for key in ["glm-5.3", "glm-5.3-fast"] {
             assert!(
                 !crate::model_image_input::acp_accepts_images(key, &entries[key].info.model),
                 "{key} must be text-only"
@@ -464,7 +514,7 @@ mod tests {
             FireworksModelsResponse {
                 data: vec![
                     FireworksWireModel {
-                        id: "accounts/fireworks/models/glm-5p2".to_owned(),
+                        id: "accounts/fireworks/models/glm-5p3".to_owned(),
                         context_length: Some(262_144),
                     },
                     FireworksWireModel {
@@ -476,7 +526,7 @@ mod tests {
             "catalog-key",
         );
         let entries = catalog.entries();
-        assert_eq!(entries["glm-5.2"].info.context_window.get(), 262_144);
+        assert_eq!(entries["glm-5.3"].info.context_window.get(), 262_144);
         assert_eq!(
             entries.len(),
             CURATED_FIREWORKS_MODELS.len(),
@@ -510,7 +560,7 @@ mod tests {
             Json(serde_json::json!({
                 "object": "list",
                 "data": [{
-                    "id": "accounts/fireworks/models/deepseek-v4-pro",
+                    "id": "accounts/fireworks/models/glm-5p3",
                     "context_length": 1_048_576
                 }]
             }))
@@ -527,14 +577,8 @@ mod tests {
         let client = FireworksModelsClient::with_base_url(format!("http://{address}/inference/v1"));
         let catalog = client.query_with_key("model-query-canary").await.unwrap();
         let entries = catalog.entries();
-        assert_eq!(
-            entries["deepseek-v4-pro"].info.context_window.get(),
-            1_048_576
-        );
-        assert_eq!(
-            entries["deepseek-v4-pro"].info.provider,
-            ModelProvider::Fireworks
-        );
+        assert_eq!(entries["glm-5.3"].info.context_window.get(), 1_048_576);
+        assert_eq!(entries["glm-5.3"].info.provider, ModelProvider::Fireworks);
         assert_eq!(entries.len(), CURATED_FIREWORKS_MODELS.len());
         assert_eq!(
             capture.0.lock().unwrap().as_deref(),

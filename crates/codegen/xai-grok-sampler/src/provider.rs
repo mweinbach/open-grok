@@ -36,6 +36,16 @@ pub(crate) const CODEX_THREAD_ID_HEADER: &str = "thread-id";
 pub(crate) const CODEX_CLIENT_REQUEST_ID_HEADER: &str = "x-client-request-id";
 pub(crate) const X_CODEX_TURN_METADATA_HEADER: &str = "x-codex-turn-metadata";
 pub(crate) const RESPONSES_LITE_HEADER: &str = "x-openai-internal-codex-responses-lite";
+pub(crate) const FIREWORKS_SESSION_AFFINITY_HEADER: &str = "x-session-affinity";
+pub(crate) const RUNINFRA_SESSION_ID_HEADER: &str = "x-session-id";
+pub(crate) const OPENROUTER_SESSION_ID_HEADER: &str = "x-session-id";
+pub(crate) const X_OPENCODE_SESSION_HEADER: &str = "x-opencode-session";
+
+/// Fallback `x-opencode-session` for requests that carry no session id.
+fn process_opencode_session_id() -> &'static str {
+    static ID: OnceLock<String> = OnceLock::new();
+    ID.get_or_init(|| format!("open-grok-{}", uuid::Uuid::new_v4()))
+}
 
 pub(crate) const MULTI_AGENT_MODE_OPEN_TAG: &str = "<multi_agent_mode>";
 pub(crate) const MULTI_AGENT_MODE_CLOSE_TAG: &str = "</multi_agent_mode>";
@@ -55,6 +65,10 @@ pub struct ResponsesRequestPolicy {
     pub codex_permissions: Option<CodexPermissions>,
     pub session_id: Option<String>,
     pub turn_id: Option<String>,
+    /// Catalog/request service-tier id. Used to JSON-patch `ultrafast`.
+    pub service_tier: Option<String>,
+    /// When true, Codex emits `prompt_cache_options` `{mode:implicit,ttl:30m}`.
+    pub emit_prompt_cache_options: bool,
 }
 
 /// Request metadata available to providers that use the xAI proxy contract.
@@ -77,8 +91,18 @@ pub struct ProviderRequestHeaders<'a> {
 
 impl ProviderRequestHeaders<'_> {
     fn apply_x_grok(self, builder: RequestBuilder) -> RequestBuilder {
+        // A session-scoped conversation id (main turns and forks send the
+        // session id) follows the prompt-cache affinity so Chat Completions,
+        // which has no body cache key, stays sticky to the warmed prefix. An
+        // explicitly labeled auxiliary conversation (`btw-*`, `recap-*`) keeps
+        // its own id; it routes through `prompt_cache_key` instead.
+        let session_scoped = self.conv_id.is_empty() || self.conv_id == self.session_id;
+        let conv_id = match self.cache_affinity_id.filter(|value| !value.is_empty()) {
+            Some(affinity) if session_scoped => affinity,
+            _ => self.conv_id,
+        };
         let mut builder = builder
-            .header("x-grok-conv-id", self.conv_id)
+            .header("x-grok-conv-id", conv_id)
             .header("x-grok-req-id", self.req_id)
             .header("x-grok-model-override", self.model_id)
             .header("x-grok-session-id", self.session_id)
@@ -197,21 +221,73 @@ pub trait ProviderAdapter: std::fmt::Debug + Send + Sync {
     }
 
     /// Apply the provider's session identity headers for prompt-cache
-    /// affinity. No-op for providers whose backends do not key caching on a
-    /// session identity (xAI uses `x-grok-session-id` via the request
-    /// metadata policy instead).
+    /// affinity. Channels are declared on [`ProviderProfile::cache_policy`]
+    /// so a live model switch cannot copy Codex or `x-grok-*` headers onto
+    /// Fireworks, Go, or RunInfra.
     fn apply_session_affinity_headers(
         &self,
         builder: RequestBuilder,
         session_id: Option<&str>,
     ) -> RequestBuilder {
-        let _ = session_id;
+        let affinity = self.profile().cache_policy.affinity;
+        let Some(session_id) = session_id.filter(|value| !value.is_empty()) else {
+            // OpenCode Go rejects any request without `x-opencode-session`
+            // (`MissingSessionID`), including session-less auxiliary calls.
+            // Those get one stable per-process id, which also keeps their
+            // sticky routing consistent.
+            if affinity.opencode_go_session {
+                return builder.header(X_OPENCODE_SESSION_HEADER, process_opencode_session_id());
+            }
+            return builder;
+        };
+        let mut builder = builder;
+        if affinity.codex_session_headers {
+            builder = builder
+                .header(CODEX_SESSION_ID_HEADER, session_id)
+                .header(CODEX_THREAD_ID_HEADER, session_id)
+                .header(CODEX_CLIENT_REQUEST_ID_HEADER, session_id);
+        }
+        if affinity.fireworks_session {
+            builder = builder.header(FIREWORKS_SESSION_AFFINITY_HEADER, session_id);
+        }
+        if affinity.openrouter_session {
+            builder = builder.header(OPENROUTER_SESSION_ID_HEADER, session_id);
+        }
+        if affinity.runinfra_session {
+            builder = builder.header(RUNINFRA_SESSION_ID_HEADER, session_id);
+        }
+        if affinity.opencode_go_session {
+            builder = builder.header(X_OPENCODE_SESSION_HEADER, session_id);
+        }
         builder
     }
 
+    /// Strip or keep Chat Completions cache fields according to the profile.
+    fn apply_shared_chat_cache_policy(&self, request: &mut ChatCompletionRequest) {
+        let policy = self.profile().cache_policy;
+        if !policy.affinity.prompt_cache_key {
+            request.prompt_cache_key = None;
+        }
+        if policy.affinity.openrouter_session {
+            if request
+                .session_id
+                .as_deref()
+                .is_none_or(|value| value.is_empty())
+            {
+                request.session_id = request.prompt_cache_key.clone();
+            }
+        } else {
+            request.session_id = None;
+        }
+    }
+
     /// Apply provider-owned request constraints after shared defaults. Most
-    /// OpenAI-compatible providers need no rewrite.
-    fn sanitize_chat_request(&self, _request: &mut ChatCompletionRequest) {}
+    /// OpenAI-compatible providers need no rewrite beyond the shared cache
+    /// policy.
+    fn sanitize_chat_request(&self, request: &mut ChatCompletionRequest) {
+        self.apply_shared_chat_cache_policy(request);
+        request.plugins = None;
+    }
 
     fn patch_responses_request(&self, request_body: &mut Value, policy: ResponsesRequestPolicy) {
         match self.profile().responses_dialect() {
@@ -220,25 +296,19 @@ pub trait ProviderAdapter: std::fmt::Debug + Send + Sync {
             Some(ResponsesDialect::DeepSeek) => {
                 patch_deepseek_responses_request(request_body, policy)
             }
-            Some(ResponsesDialect::Meta) => patch_meta_responses_request(request_body),
+            Some(ResponsesDialect::Meta) => patch_meta_responses_request(request_body, policy),
             Some(ResponsesDialect::OpenAi) => patch_openai_responses_request(request_body, policy),
         }
     }
 
     /// Return the provider-owned cache key derived from stable request state.
     fn prompt_cache_key(&self, session_id: Option<&str>) -> Option<String> {
-        match self.profile().responses_dialect() {
-            None
-            | Some(
-                ResponsesDialect::Xai
-                | ResponsesDialect::DeepSeek
-                | ResponsesDialect::Meta
-                | ResponsesDialect::OpenAi,
-            ) => None,
-            Some(ResponsesDialect::Codex) => session_id
-                .filter(|session_id| !session_id.is_empty())
-                .map(str::to_owned),
+        if !self.profile().cache_policy.affinity.prompt_cache_key {
+            return None;
         }
+        session_id
+            .filter(|session_id| !session_id.is_empty())
+            .map(str::to_owned)
     }
 
     fn supports_turn_state(&self, backend: &ApiBackend) -> bool {
@@ -379,25 +449,6 @@ impl ProviderAdapter for CodexProvider {
     fn provider(&self) -> ModelProvider {
         ModelProvider::Codex
     }
-
-    /// codex-rs sends `session-id`, `thread-id`, and `x-client-request-id`
-    /// (all derived from the stable thread id) on every Responses request.
-    /// The backend requires one of the session identity headers before it
-    /// serves the per-conversation prompt cache keyed by `prompt_cache_key`,
-    /// so Open Grok maps its stable session id onto all three.
-    fn apply_session_affinity_headers(
-        &self,
-        builder: RequestBuilder,
-        session_id: Option<&str>,
-    ) -> RequestBuilder {
-        let Some(session_id) = session_id.filter(|value| !value.is_empty()) else {
-            return builder;
-        };
-        builder
-            .header(CODEX_SESSION_ID_HEADER, session_id)
-            .header(CODEX_THREAD_ID_HEADER, session_id)
-            .header(CODEX_CLIENT_REQUEST_ID_HEADER, session_id)
-    }
 }
 
 #[derive(Debug)]
@@ -409,6 +460,7 @@ impl ProviderAdapter for KimiProvider {
     }
 
     fn sanitize_chat_request(&self, request: &mut ChatCompletionRequest) {
+        self.apply_shared_chat_cache_policy(request);
         // Kimi's coding models own their sampling policy. Moonshot documents
         // temperature/top_p as fixed for this lane, so do not forward either
         // user or global defaults. Penalty tuning is likewise provider-owned
@@ -418,6 +470,11 @@ impl ProviderAdapter for KimiProvider {
         request.frequency_penalty = None;
         request.presence_penalty = None;
         request.service_tier = None;
+        request.search_parameters = None;
+        for message in &mut request.messages {
+            message.model_id = None;
+        }
+        request.reasoning_effort = request.reasoning_effort.and_then(map_kimi_effort);
     }
 }
 
@@ -433,6 +490,7 @@ impl ProviderAdapter for FireworksProvider {
     }
 
     fn sanitize_chat_request(&self, request: &mut ChatCompletionRequest) {
+        self.apply_shared_chat_cache_policy(request);
         request.reasoning_effort = None;
         // Fireworks validates the chat schema strictly and rejects the whole
         // request with 400 "Extra inputs are not permitted" when a replayed
@@ -462,10 +520,74 @@ impl ProviderAdapter for DeepSeekProvider {
     }
 
     fn sanitize_chat_request(&self, request: &mut ChatCompletionRequest) {
+        self.apply_shared_chat_cache_policy(request);
         for message in &mut request.messages {
             message.model_id = None;
         }
         request.service_tier = None;
+        if matches!(
+            request.response_format.as_ref(),
+            Some(xai_grok_sampling_types::rs::ResponseFormat::JsonSchema { .. })
+        ) {
+            request.response_format = Some(xai_grok_sampling_types::rs::ResponseFormat::JsonObject);
+        }
+        apply_deepseek_chat_thinking_contract(request);
+    }
+}
+
+/// DeepSeek Chat Completions documents the effort set none/low/high/max.
+fn normalize_deepseek_effort(effort: ReasoningEffort) -> ReasoningEffort {
+    match effort {
+        ReasoningEffort::None => ReasoningEffort::None,
+        ReasoningEffort::Minimal | ReasoningEffort::Low => ReasoningEffort::Low,
+        ReasoningEffort::Medium | ReasoningEffort::High | ReasoningEffort::Xhigh => {
+            ReasoningEffort::High
+        }
+        ReasoningEffort::Max | ReasoningEffort::Ultra => ReasoningEffort::Max,
+    }
+}
+
+/// Thinking-mode wire rules for DeepSeek Chat Completions:
+///
+/// - A forced `tool_choice` (`required` or a named function) is HTTP 400 while
+///   thinking is on, so thinking is switched off for that request (`thinking`
+///   wins over `reasoning_effort` on DeepSeek, so both are set).
+/// - With tools in thinking mode, every prior assistant turn must carry
+///   `reasoning_content`; turns that lack it (cross-provider history,
+///   synthetic backend-tool summaries) get an empty string.
+fn apply_deepseek_chat_thinking_contract(request: &mut ChatCompletionRequest) {
+    use xai_grok_sampling_types::{ChatThinkingType, Role, ToolChoice};
+
+    request.reasoning_effort = request.reasoning_effort.map(normalize_deepseek_effort);
+    let forced_tool_choice = match request.tool_choice.as_ref() {
+        Some(ToolChoice::Function { .. }) => true,
+        Some(ToolChoice::Preset(preset)) => preset.eq_ignore_ascii_case("required"),
+        None => false,
+    };
+    if forced_tool_choice {
+        request.reasoning_effort = Some(ReasoningEffort::None);
+        request.thinking = Some(ChatThinkingMode {
+            thinking_type: ChatThinkingType::Disabled,
+            clear_thinking: None,
+        });
+        return;
+    }
+    let thinking_disabled = request.reasoning_effort == Some(ReasoningEffort::None)
+        || request
+            .thinking
+            .as_ref()
+            .is_some_and(|mode| mode.thinking_type == ChatThinkingType::Disabled);
+    let has_tools = request
+        .tools
+        .as_ref()
+        .is_some_and(|tools| !tools.is_empty());
+    if thinking_disabled || !has_tools {
+        return;
+    }
+    for message in &mut request.messages {
+        if message.role == Role::Assistant && message.reasoning_content.is_none() {
+            message.reasoning_content = Some(String::new());
+        }
     }
 }
 
@@ -487,10 +609,21 @@ impl ProviderAdapter for OpenCodeGoProvider {
     }
 
     fn sanitize_chat_request(&self, request: &mut ChatCompletionRequest) {
+        self.apply_shared_chat_cache_policy(request);
         for message in &mut request.messages {
             message.model_id = None;
         }
         request.service_tier = None;
+    }
+
+    fn apply_default_headers(&self, headers: &mut HeaderMap, config: &SamplerConfig) {
+        self.sanitize_headers(headers);
+        if config.api_backend != ApiBackend::Messages {
+            return;
+        }
+        headers
+            .entry("anthropic-version")
+            .or_insert_with(|| HeaderValue::from_static(ANTHROPIC_VERSION));
     }
 }
 
@@ -504,10 +637,33 @@ impl ProviderAdapter for WaferProvider {
     }
 
     fn sanitize_chat_request(&self, request: &mut ChatCompletionRequest) {
-        request.reasoning_effort = None;
+        self.apply_shared_chat_cache_policy(request);
         request.service_tier = None;
         for message in &mut request.messages {
             message.model_id = None;
+        }
+        // Wafer's documented effort set is none/low/medium/high/xhigh/max;
+        // fold Open Grok's extra tiers onto it.
+        request.reasoning_effort = request.reasoning_effort.map(|effort| match effort {
+            ReasoningEffort::Minimal => ReasoningEffort::Low,
+            ReasoningEffort::Ultra => ReasoningEffort::Max,
+            other => other,
+        });
+        // Thinking-mode tool loops expect `reasoning_content` on replayed
+        // assistant tool-call turns (e.g. after a mid-session switch from a
+        // non-reasoning model). Never backfill when reasoning is off.
+        if request
+            .reasoning_effort
+            .is_some_and(|effort| effort != ReasoningEffort::None)
+        {
+            for message in &mut request.messages {
+                if message.role == xai_grok_sampling_types::Role::Assistant
+                    && !message.tool_calls.is_empty()
+                    && message.reasoning_content.is_none()
+                {
+                    message.reasoning_content = Some(String::new());
+                }
+            }
         }
     }
 }
@@ -526,6 +682,7 @@ impl ProviderAdapter for ZaiProvider {
     }
 
     fn sanitize_chat_request(&self, request: &mut ChatCompletionRequest) {
+        self.apply_shared_chat_cache_policy(request);
         request.service_tier = None;
         for message in &mut request.messages {
             message.model_id = None;
@@ -536,6 +693,39 @@ impl ProviderAdapter for ZaiProvider {
             .reasoning_effort
             .is_some()
             .then(ChatThinkingMode::enabled);
+        if request
+            .tools
+            .as_ref()
+            .is_some_and(|tools| !tools.is_empty())
+        {
+            request.tool_choice = Some(xai_grok_sampling_types::ToolChoice::auto());
+            request.tool_stream = Some(true);
+        } else {
+            request.tool_choice = None;
+            request.tool_stream = None;
+        }
+        if matches!(
+            request.response_format.as_ref(),
+            Some(xai_grok_sampling_types::rs::ResponseFormat::JsonSchema { .. })
+        ) {
+            // Z AI 400s `json_schema`. Drop it rather than guess a json_object
+            // payload the vendor may still reject.
+            request.response_format = None;
+        }
+        if let Some(effort) = request.reasoning_effort {
+            let model = request.model.as_deref().unwrap_or("");
+            if model.contains("glm-5.3")
+                && matches!(
+                    effort,
+                    ReasoningEffort::Medium
+                        | ReasoningEffort::None
+                        | ReasoningEffort::Minimal
+                        | ReasoningEffort::Xhigh
+                )
+            {
+                request.reasoning_effort = Some(ReasoningEffort::High);
+            }
+        }
     }
 }
 
@@ -552,25 +742,19 @@ impl ProviderAdapter for RuninfraProvider {
     }
 
     fn sanitize_chat_request(&self, request: &mut ChatCompletionRequest) {
+        self.apply_shared_chat_cache_policy(request);
         request.service_tier = None;
         for message in &mut request.messages {
             message.model_id = None;
         }
-        if request.model.as_deref() == Some("deepseek-v4-flash")
-            && let Some(effort) = request.reasoning_effort
-        {
-            request.reasoning_effort = Some(normalize_runinfra_deepseek_v4_flash_effort(effort));
+        if let Some(effort) = request.reasoning_effort {
+            let model = request.model.as_deref().unwrap_or("");
+            if (model.contains("glm-5-3") || model.contains("glm-5.3"))
+                && effort == ReasoningEffort::None
+            {
+                request.reasoning_effort = Some(ReasoningEffort::Low);
+            }
         }
-    }
-}
-
-fn normalize_runinfra_deepseek_v4_flash_effort(effort: ReasoningEffort) -> ReasoningEffort {
-    match effort {
-        ReasoningEffort::High
-        | ReasoningEffort::Xhigh
-        | ReasoningEffort::Max
-        | ReasoningEffort::Ultra => ReasoningEffort::Max,
-        other => other,
     }
 }
 
@@ -608,6 +792,7 @@ impl ProviderAdapter for GeminiProvider {
     }
 
     fn sanitize_chat_request(&self, request: &mut ChatCompletionRequest) {
+        self.apply_shared_chat_cache_policy(request);
         request.service_tier = None;
         request.thinking = None;
         for message in &mut request.messages {
@@ -616,6 +801,10 @@ impl ProviderAdapter for GeminiProvider {
         request.reasoning_effort = request
             .reasoning_effort
             .and_then(|effort| normalize_gemini_reasoning_effort(request.model.as_deref(), effort));
+        if gemini_omits_sampling_params(request.model.as_deref()) {
+            request.temperature = None;
+            request.top_p = None;
+        }
     }
 }
 
@@ -625,6 +814,7 @@ impl ProviderAdapter for OpenRouterProvider {
     }
 
     fn sanitize_chat_request(&self, request: &mut ChatCompletionRequest) {
+        self.apply_shared_chat_cache_policy(request);
         request.service_tier = None;
         request.thinking = None;
         let effort = request.reasoning_effort.take().or_else(|| {
@@ -646,6 +836,11 @@ impl ProviderAdapter for OpenRouterProvider {
                 message.reasoning_content = None;
             }
         }
+        apply_openrouter_deferred_tools(request);
+    }
+
+    fn patch_responses_request(&self, request_body: &mut Value, _policy: ResponsesRequestPolicy) {
+        patch_openrouter_responses_request(request_body);
     }
 }
 
@@ -659,12 +854,17 @@ impl ProviderAdapter for CustomProvider {
     /// Grok-internal routing (`service_tier`), a per-message model override, or
     /// provider-specific `thinking` / nested `reasoning` extensions.
     fn sanitize_chat_request(&self, request: &mut ChatCompletionRequest) {
+        self.apply_shared_chat_cache_policy(request);
         request.service_tier = None;
         request.thinking = None;
         request.reasoning = None;
+        request.tool_stream = None;
+        request.reasoning_effort = None;
+        request.plugins = None;
         for message in &mut request.messages {
             message.model_id = None;
             message.reasoning = None;
+            message.extra_content = None;
         }
     }
 
@@ -694,7 +894,39 @@ fn normalize_openrouter_reasoning_effort(effort: ReasoningEffort) -> ReasoningEf
 }
 
 fn gemini_rejects_minimal(model: Option<&str>) -> bool {
-    matches!(model, Some("gemini-3.7-flash" | "gemini-3.1-pro-preview"))
+    model.is_some_and(|id| {
+        let lower = id.to_ascii_lowercase();
+        lower.contains("3.1-pro") || lower.contains("3.7-flash")
+    })
+}
+
+fn gemini_keeps_xhigh(model: Option<&str>) -> bool {
+    model.is_some_and(|id| {
+        let lower = id.to_ascii_lowercase();
+        lower.contains("hydrogen") || lower.contains("neon")
+    })
+}
+
+fn gemini_omits_sampling_params(model: Option<&str>) -> bool {
+    model.is_some_and(|id| {
+        let lower = id.to_ascii_lowercase();
+        lower.contains("gemini-4")
+            || lower.contains("gemini-3.6")
+            || lower.contains("gemini-3.7")
+            || lower.contains("gemini-3.8")
+            || lower.contains("gemini-3.9")
+    })
+}
+
+fn map_kimi_effort(effort: ReasoningEffort) -> Option<ReasoningEffort> {
+    match effort {
+        ReasoningEffort::None => None,
+        ReasoningEffort::Minimal | ReasoningEffort::Low => Some(ReasoningEffort::Low),
+        ReasoningEffort::Medium | ReasoningEffort::High => Some(ReasoningEffort::High),
+        ReasoningEffort::Xhigh | ReasoningEffort::Max | ReasoningEffort::Ultra => {
+            Some(ReasoningEffort::Max)
+        }
+    }
 }
 
 fn normalize_gemini_reasoning_effort(
@@ -705,6 +937,11 @@ fn normalize_gemini_reasoning_effort(
         // Gemini 3 cannot turn thinking fully off; omit so the model default applies.
         ReasoningEffort::None => None,
         ReasoningEffort::Minimal if gemini_rejects_minimal(model) => Some(ReasoningEffort::Low),
+        ReasoningEffort::Xhigh | ReasoningEffort::Max | ReasoningEffort::Ultra
+            if gemini_keeps_xhigh(model) =>
+        {
+            Some(ReasoningEffort::Xhigh)
+        }
         ReasoningEffort::Xhigh | ReasoningEffort::Max | ReasoningEffort::Ultra => {
             Some(ReasoningEffort::High)
         }
@@ -966,6 +1203,20 @@ fn patch_codex_responses_request(request_body: &mut Value, policy: ResponsesRequ
             text.entry("verbosity")
                 .or_insert_with(|| Value::String(verbosity.to_owned()));
         }
+    }
+
+    if let Some(tier) = policy
+        .service_tier
+        .as_deref()
+        .and_then(xai_grok_sampling_types::service_tier_wire_value)
+    {
+        request_body["service_tier"] = Value::String(tier.to_owned());
+    }
+    if policy.emit_prompt_cache_options {
+        request_body["prompt_cache_options"] = serde_json::json!({
+            "mode": "implicit",
+            "ttl": "30m",
+        });
     }
 
     if !policy.multi_agent_v2 {
@@ -1419,6 +1670,120 @@ fn openai_responses_effort(effort: ReasoningEffort) -> Option<&'static str> {
     }
 }
 
+/// OpenRouter Responses is OpenAI-shaped but **not** Custom BYO: keep
+/// `prompt_cache_key`, pin `store: false`, and drop continuity fields.
+fn patch_openrouter_responses_request(request_body: &mut Value) {
+    if let Some(body) = request_body.as_object_mut() {
+        body.insert("store".to_owned(), Value::Bool(false));
+        for field in ["previous_response_id", "background", "conversation"] {
+            body.remove(field);
+        }
+    }
+    apply_openrouter_deferred_tools_json(request_body);
+}
+
+fn apply_openrouter_deferred_tools(request: &mut ChatCompletionRequest) {
+    let has_tool_search = request
+        .extra_tool_entries
+        .iter()
+        .any(|entry| entry.get("type").and_then(Value::as_str) == Some("openrouter:tool_search"));
+    if !has_tool_search {
+        return;
+    }
+    let Some(tools) = request.tools.as_mut() else {
+        return;
+    };
+    if tools.len() <= 8 {
+        return;
+    }
+    for tool in tools.iter_mut() {
+        if openrouter_keeps_tool_loaded(&tool.function.name) {
+            tool.function.defer_loading = None;
+        } else {
+            tool.function.defer_loading = Some(true);
+        }
+    }
+}
+
+fn openrouter_keeps_tool_loaded(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "bash"
+            | "grep"
+            | "read"
+            | "read_file"
+            | "edit"
+            | "search_replace"
+            | "glob"
+            | "list_dir"
+            | "exec"
+            | "wait"
+    ) || lower.contains("tool_search")
+        || lower.ends_with("_search")
+}
+
+fn apply_openrouter_deferred_tools_json(request_body: &mut Value) {
+    let Some(tools) = request_body.get_mut("tools").and_then(Value::as_array_mut) else {
+        return;
+    };
+    let has_tool_search = tools
+        .iter()
+        .any(|tool| tool.get("type").and_then(Value::as_str) == Some("openrouter:tool_search"));
+    if !has_tool_search {
+        return;
+    }
+    let function_count = tools
+        .iter()
+        .filter(|tool| {
+            matches!(
+                tool.get("type").and_then(Value::as_str),
+                Some("function") | None
+            )
+        })
+        .count();
+    if function_count <= 8 {
+        return;
+    }
+    for tool in tools.iter_mut() {
+        let ty = tool
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        if ty == "openrouter:tool_search" {
+            continue;
+        }
+        let name = tool
+            .get("name")
+            .and_then(Value::as_str)
+            .or_else(|| {
+                tool.get("function")
+                    .and_then(Value::as_object)
+                    .and_then(|function| function.get("name"))
+                    .and_then(Value::as_str)
+            })
+            .unwrap_or("")
+            .to_owned();
+        if openrouter_keeps_tool_loaded(&name) {
+            if let Some(object) = tool.as_object_mut() {
+                object.remove("defer_loading");
+                if let Some(function) = object.get_mut("function").and_then(Value::as_object_mut) {
+                    function.remove("defer_loading");
+                }
+            }
+            continue;
+        }
+        if let Some(object) = tool.as_object_mut() {
+            if let Some(function) = object.get_mut("function").and_then(Value::as_object_mut) {
+                function.insert("defer_loading".to_owned(), Value::Bool(true));
+            } else if ty == "function" || object.get("name").is_some() {
+                object.insert("defer_loading".to_owned(), Value::Bool(true));
+            }
+        }
+    }
+}
+
 /// Shape a Responses request for a user-supplied endpoint that speaks the
 /// vanilla OpenAI Responses protocol.
 ///
@@ -1447,6 +1812,8 @@ fn patch_openai_responses_request(request_body: &mut Value, policy: ResponsesReq
         "service_tier",
         "stream_options",
         "truncation",
+        "plugins",
+        "prompt_cache_options",
     ] {
         body.remove(field);
     }
@@ -1474,30 +1841,64 @@ fn patch_openai_responses_request(request_body: &mut Value, policy: ResponsesReq
     {
         body.remove("reasoning");
     }
-    if body
-        .get("include")
-        .and_then(Value::as_array)
-        .is_some_and(Vec::is_empty)
-    {
-        body.remove("include");
+    if let Some(include) = body.get_mut("include").and_then(Value::as_array_mut) {
+        include.retain(|item| item.as_str() != Some("reasoning.encrypted_content"));
+        if include.is_empty() {
+            body.remove("include");
+        }
     }
 }
 
-fn patch_meta_responses_request(request_body: &mut Value) {
-    if let Some(body) = request_body.as_object_mut() {
-        body.remove("include");
-        body.remove("prompt_cache_key");
-        body.remove("prompt_cache_retention");
-        body.remove("store");
-        if let Some(input) = body.get_mut("input").and_then(Value::as_array_mut) {
-            input.retain(|item| item.get("type").and_then(Value::as_str) != Some("reasoning"));
+/// Meta's documented Responses effort set is low/medium/high/xhigh/max.
+/// `ReasoningEffort::to_responses_api` collapses Max/Ultra onto Xhigh, so
+/// restore the advertised wire token from `local_effort` after serialize.
+fn meta_responses_effort(effort: ReasoningEffort) -> &'static str {
+    match effort {
+        ReasoningEffort::None | ReasoningEffort::Minimal | ReasoningEffort::Low => "low",
+        ReasoningEffort::Medium => "medium",
+        ReasoningEffort::High => "high",
+        ReasoningEffort::Xhigh => "xhigh",
+        ReasoningEffort::Max | ReasoningEffort::Ultra => "max",
+    }
+}
+
+fn patch_meta_responses_request(request_body: &mut Value, policy: ResponsesRequestPolicy) {
+    let Some(body) = request_body.as_object_mut() else {
+        return;
+    };
+    // Meta's default `store` is true. Pin false for ZDR and keep encrypted
+    // CoT in `include` plus the prompt-cache body key.
+    body.insert("store".to_owned(), Value::Bool(false));
+    body.remove("prompt_cache_retention");
+    match body.get_mut("include") {
+        Some(Value::Array(include)) => {
+            if !include
+                .iter()
+                .any(|item| item.as_str() == Some("reasoning.encrypted_content"))
+            {
+                include.push(Value::String("reasoning.encrypted_content".to_owned()));
+            }
+        }
+        _ => {
+            body.insert(
+                "include".to_owned(),
+                serde_json::json!(["reasoning.encrypted_content"]),
+            );
         }
     }
-    if let Some(reasoning) = request_body
-        .get_mut("reasoning")
-        .and_then(Value::as_object_mut)
-    {
-        reasoning.remove("summary");
+    if let Some(effort) = policy.local_effort {
+        let wire = meta_responses_effort(effort);
+        match body.get_mut("reasoning").and_then(Value::as_object_mut) {
+            Some(reasoning) => {
+                reasoning.insert("effort".to_owned(), Value::String(wire.to_owned()));
+            }
+            None => {
+                body.insert(
+                    "reasoning".to_owned(),
+                    serde_json::json!({ "effort": wire }),
+                );
+            }
+        }
     }
 }
 
@@ -2078,8 +2479,11 @@ mod tests {
                 }
                 ModelProvider::Meta => {
                     assert_eq!(request["input"], original["input"]);
-                    assert_eq!(request["reasoning"]["effort"], "xhigh");
-                    assert!(request["reasoning"].get("summary").is_none());
+                    assert_eq!(request["reasoning"]["effort"], "max");
+                    assert_eq!(
+                        request["reasoning"]["summary"],
+                        original["reasoning"]["summary"]
+                    );
                 }
                 // The BYO Responses route clamps to OpenAI's documented effort
                 // set and drops the Codex-only summary preference.
@@ -2087,6 +2491,11 @@ mod tests {
                     assert_eq!(request["input"], original["input"]);
                     assert_eq!(request["reasoning"]["effort"], "high");
                     assert!(request["reasoning"].get("summary").is_none());
+                }
+                ModelProvider::OpenRouter => {
+                    assert_eq!(request["store"], false);
+                    assert_eq!(request["input"], original["input"]);
+                    assert_eq!(request["reasoning"], original["reasoning"]);
                 }
                 _ => assert_eq!(request, original),
             }
@@ -2107,6 +2516,28 @@ mod tests {
     }
 
     #[test]
+    fn deepseek_rewrites_json_schema_to_json_object() {
+        let mut request = ChatCompletionRequest::new(
+            "deepseek-v4-pro",
+            vec![xai_grok_sampling_types::types::ChatRequestMessage::user(
+                "hi",
+            )],
+        );
+        request.response_format = Some(xai_grok_sampling_types::rs::ResponseFormat::JsonSchema {
+            json_schema: xai_grok_sampling_types::rs::ResponseFormatJsonSchema {
+                description: None,
+                name: "schema".to_string(),
+                schema: Some(serde_json::json!({"type": "object"})),
+                strict: Some(true),
+            },
+        });
+        provider_adapter(ModelProvider::DeepSeek).sanitize_chat_request(&mut request);
+        let wire = serde_json::to_value(&request).expect("serializes");
+        assert_eq!(wire["response_format"]["type"], "json_object");
+        assert!(wire["response_format"].get("json_schema").is_none());
+    }
+
+    #[test]
     fn prompt_cache_and_event_policy_follow_provider_profile() {
         let xai = provider_adapter(ModelProvider::Xai);
         let codex = provider_adapter(ModelProvider::Codex);
@@ -2114,7 +2545,10 @@ mod tests {
         let fireworks = provider_adapter(ModelProvider::Fireworks);
         let deepseek = provider_adapter(ModelProvider::DeepSeek);
         let meta = provider_adapter(ModelProvider::Meta);
-        assert_eq!(xai.prompt_cache_key(Some("session")), None);
+        assert_eq!(
+            xai.prompt_cache_key(Some("session")),
+            Some("session".to_owned())
+        );
         assert_eq!(
             codex.prompt_cache_key(Some("session")),
             Some("session".to_owned())
@@ -2129,7 +2563,10 @@ mod tests {
         assert!(!kimi.normalizes_response_events());
         assert!(kimi.validate_backend(&ApiBackend::ChatCompletions).is_ok());
         assert!(kimi.validate_backend(&ApiBackend::Responses).is_err());
-        assert_eq!(fireworks.prompt_cache_key(Some("session")), None);
+        assert_eq!(
+            fireworks.prompt_cache_key(Some("session")),
+            Some("session".to_owned())
+        );
         assert!(!fireworks.supports_turn_state(&ApiBackend::Responses));
         assert!(!fireworks.sends_doom_loop_opt_in());
         assert!(!fireworks.normalizes_response_events());
@@ -2151,7 +2588,10 @@ mod tests {
         );
         assert!(deepseek.validate_backend(&ApiBackend::Responses).is_ok());
         assert!(deepseek.validate_backend(&ApiBackend::Messages).is_err());
-        assert_eq!(meta.prompt_cache_key(Some("session")), None);
+        assert_eq!(
+            meta.prompt_cache_key(Some("session")),
+            Some("session".to_owned())
+        );
         assert!(!meta.supports_turn_state(&ApiBackend::Responses));
         assert!(!meta.sends_doom_loop_opt_in());
         assert!(meta.normalizes_response_events());
@@ -2246,23 +2686,48 @@ mod tests {
             provider_adapter(ModelProvider::Meta)
                 .patch_responses_request(&mut request, ResponsesRequestPolicy::default());
             assert_eq!(request["reasoning"]["effort"], effort);
-            assert!(request["reasoning"].get("summary").is_none());
-            assert!(request.get("include").is_none());
-            assert!(request.get("prompt_cache_key").is_none());
+            assert_eq!(request["reasoning"]["summary"], "concise");
+            assert_eq!(request["include"][0], "reasoning.encrypted_content");
+            assert_eq!(request["prompt_cache_key"], "must-not-send");
             assert!(request.get("prompt_cache_retention").is_none());
-            assert!(request.get("store").is_none());
+            assert_eq!(request["store"], false);
             let input = request["input"].as_array().expect("input array");
-            assert_eq!(input.len(), 5);
-            assert!(
-                input
-                    .iter()
-                    .all(|item| item.get("type").and_then(Value::as_str) != Some("reasoning"))
-            );
+            assert_eq!(input.len(), 6);
+            assert_eq!(input[1]["type"], "reasoning");
             assert_eq!(input[0]["role"], "user");
-            assert_eq!(input[1]["role"], "assistant");
-            assert_eq!(input[2]["type"], "function_call");
-            assert_eq!(input[3]["type"], "function_call_output");
-            assert_eq!(input[4]["role"], "user");
+            assert_eq!(input[2]["role"], "assistant");
+            assert_eq!(input[3]["type"], "function_call");
+            assert_eq!(input[4]["type"], "function_call_output");
+            assert_eq!(input[5]["role"], "user");
+        }
+    }
+
+    #[test]
+    fn meta_responses_maps_local_effort_including_max() {
+        for (effort, expected) in [
+            (ReasoningEffort::None, "low"),
+            (ReasoningEffort::Minimal, "low"),
+            (ReasoningEffort::Low, "low"),
+            (ReasoningEffort::Medium, "medium"),
+            (ReasoningEffort::High, "high"),
+            (ReasoningEffort::Xhigh, "xhigh"),
+            (ReasoningEffort::Max, "max"),
+            (ReasoningEffort::Ultra, "max"),
+        ] {
+            let mut request = serde_json::json!({
+                "reasoning": {"effort": "xhigh", "summary": "concise"},
+                "store": true,
+            });
+            provider_adapter(ModelProvider::Meta).patch_responses_request(
+                &mut request,
+                ResponsesRequestPolicy {
+                    local_effort: Some(effort),
+                    ..Default::default()
+                },
+            );
+            assert_eq!(request["reasoning"]["effort"], expected, "{effort:?}");
+            assert_eq!(request["reasoning"]["summary"], "concise");
+            assert_eq!(request["store"], false);
         }
     }
 
@@ -2328,7 +2793,7 @@ mod tests {
             request.thinking.is_none(),
             "a provider-specific thinking extension must not reach an unknown server"
         );
-        assert_eq!(request.reasoning_effort, Some(ReasoningEffort::High));
+        assert_eq!(request.reasoning_effort, None);
         assert_eq!(request.temperature, Some(0.7));
         assert!(
             request
@@ -2459,12 +2924,12 @@ mod tests {
             },
         );
 
-        // Stateless full-input replay: the endpoint's own encrypted reasoning
-        // round-trips, and `store: false` survives so a vanilla OpenAI host
-        // does not start persisting the conversation.
+        // Stateless full-input replay. Custom endpoints must not be asked for
+        // encrypted CoT they cannot decrypt; `store: false` survives so a
+        // vanilla OpenAI host does not persist the conversation.
         assert_eq!(request["input"].as_array().expect("input").len(), 2);
         assert_eq!(request["store"], false);
-        assert_eq!(request["include"][0], "reasoning.encrypted_content");
+        assert!(request.get("include").is_none());
         assert_eq!(request["reasoning"]["effort"], "high");
         assert!(request["reasoning"].get("summary").is_none());
         for field in [
@@ -2547,7 +3012,7 @@ mod tests {
         );
         assert_eq!(request.temperature, Some(0.7));
         assert_eq!(request.top_p, Some(0.95));
-        assert_eq!(request.reasoning_effort, None);
+        assert_eq!(request.reasoning_effort, Some(ReasoningEffort::High));
         assert_eq!(request.service_tier, None);
         let wire = serde_json::to_value(&request).expect("serializes");
         assert!(wire["messages"][0].get("model_id").is_none());
@@ -2603,6 +3068,33 @@ mod tests {
         );
         assert_eq!(wire["tools"][0]["type"], "function");
         assert_eq!(wire["tools"][0]["function"]["name"], "lookup");
+        assert_eq!(wire["tool_choice"], "auto");
+        assert_eq!(wire["tool_stream"], true);
+    }
+
+    #[test]
+    fn zai_drops_json_schema_and_remaps_illegal_glm53_efforts() {
+        let mut request = ChatCompletionRequest::new(
+            "glm-5.3-flash",
+            vec![xai_grok_sampling_types::types::ChatRequestMessage::user(
+                "hi",
+            )],
+        );
+        request.reasoning_effort = Some(ReasoningEffort::Medium);
+        request.response_format = Some(xai_grok_sampling_types::rs::ResponseFormat::JsonSchema {
+            json_schema: xai_grok_sampling_types::rs::ResponseFormatJsonSchema {
+                description: None,
+                name: "schema".to_string(),
+                schema: Some(serde_json::json!({"type": "object"})),
+                strict: Some(true),
+            },
+        });
+        provider_adapter(ModelProvider::Zai).sanitize_chat_request(&mut request);
+        assert_eq!(request.reasoning_effort, Some(ReasoningEffort::High));
+        assert!(request.response_format.is_none());
+        let wire = serde_json::to_value(&request).expect("serializes");
+        assert!(wire.get("response_format").is_none());
+        assert_eq!(wire["reasoning_effort"], "high");
     }
 
     #[test]
@@ -2631,13 +3123,13 @@ mod tests {
     }
 
     #[test]
-    fn runinfra_keeps_reasoning_and_rewrites_deepseek_v4_flash_effort() {
+    fn runinfra_keeps_reasoning_and_clamps_glm_flash_none() {
         use xai_grok_sampling_types::types::{ChatRequestMessage, ToolDefinition};
 
-        let assistant = ChatRequestMessage::assistant("previous turn", "deepseek-v4-flash", None);
-        let mut request = ChatCompletionRequest::new("deepseek-v4-flash", vec![assistant]);
+        let assistant = ChatRequestMessage::assistant("previous turn", "glm-5-3-flash", None);
+        let mut request = ChatCompletionRequest::new("glm-5-3-flash", vec![assistant]);
         request.temperature = Some(0.7);
-        request.reasoning_effort = Some(ReasoningEffort::High);
+        request.reasoning_effort = Some(ReasoningEffort::None);
         request.service_tier = Some("priority".to_owned());
         request.tools = Some(vec![ToolDefinition::function(
             "lookup",
@@ -2658,27 +3150,19 @@ mod tests {
                 .all(|message| message.model_id.is_none())
         );
         assert_eq!(request.service_tier, None);
-        assert_eq!(request.reasoning_effort, Some(ReasoningEffort::Max));
+        assert_eq!(request.reasoning_effort, Some(ReasoningEffort::Low));
         assert!(request.thinking.is_none());
         assert_eq!(request.temperature, Some(0.7));
         let wire = serde_json::to_value(&request).expect("serializes");
-        assert_eq!(wire["reasoning_effort"], "max");
+        assert_eq!(wire["reasoning_effort"], "low");
         assert!(wire.get("thinking").is_none());
         assert_eq!(wire["tools"][0]["function"]["name"], "lookup");
 
-        let mut other =
-            ChatCompletionRequest::new("qwen3-8-27b", vec![ChatRequestMessage::user("hi")]);
-        other.reasoning_effort = Some(ReasoningEffort::High);
-        provider_adapter(ModelProvider::Runinfra).sanitize_chat_request(&mut other);
-        assert_eq!(other.reasoning_effort, Some(ReasoningEffort::High));
-        assert_eq!(
-            normalize_runinfra_deepseek_v4_flash_effort(ReasoningEffort::None),
-            ReasoningEffort::None
-        );
-        assert_eq!(
-            normalize_runinfra_deepseek_v4_flash_effort(ReasoningEffort::Xhigh),
-            ReasoningEffort::Max
-        );
+        let mut flash =
+            ChatCompletionRequest::new("deepseek-v4-1-flash", vec![ChatRequestMessage::user("hi")]);
+        flash.reasoning_effort = Some(ReasoningEffort::High);
+        provider_adapter(ModelProvider::Runinfra).sanitize_chat_request(&mut flash);
+        assert_eq!(flash.reasoning_effort, Some(ReasoningEffort::High));
     }
 
     #[test]
@@ -2712,7 +3196,7 @@ mod tests {
         assert_eq!(request.service_tier, None);
         assert!(request.thinking.is_none());
         assert_eq!(request.reasoning_effort, Some(ReasoningEffort::Low));
-        assert_eq!(request.temperature, Some(0.7));
+        assert_eq!(request.temperature, None);
         let wire = serde_json::to_value(&request).expect("serializes");
         assert_eq!(wire["reasoning_effort"], "low");
         assert!(wire.get("thinking").is_none());
@@ -3005,5 +3489,182 @@ mod tests {
         assert_eq!(request.top_p, None);
         assert_eq!(request.frequency_penalty, None);
         assert_eq!(request.presence_penalty, None);
+    }
+
+    fn deepseek_tool_request() -> ChatCompletionRequest {
+        use xai_grok_sampling_types::types::{ChatRequestMessage, ToolDefinition};
+        ChatCompletionRequest::new(
+            "deepseek-v4-pro",
+            vec![
+                ChatRequestMessage::user("hi"),
+                ChatRequestMessage::assistant("prior answer", "other-provider-model", None),
+            ],
+        )
+        .with_tools(vec![ToolDefinition::function(
+            "lookup",
+            Some("Look something up"),
+            serde_json::json!({"type": "object", "properties": {}}),
+        )])
+    }
+
+    #[test]
+    fn wafer_normalizes_effort_and_backfills_tool_turn_reasoning() {
+        use xai_grok_sampling_types::types::{ChatRequestMessage, ToolCallRequest};
+        let mut tool_turn = ChatRequestMessage::assistant("", "other-model", None);
+        tool_turn.tool_calls = vec![ToolCallRequest::function("lookup", "{}").with_id("call_1")];
+        let plain_turn = ChatRequestMessage::assistant("text", "other-model", None);
+        let mut request =
+            ChatCompletionRequest::new("GLM-5.3", vec![tool_turn.clone(), plain_turn.clone()]);
+        request.reasoning_effort = Some(ReasoningEffort::Ultra);
+        provider_adapter(ModelProvider::Wafer).sanitize_chat_request(&mut request);
+        assert_eq!(request.reasoning_effort, Some(ReasoningEffort::Max));
+        assert_eq!(request.messages[0].reasoning_content.as_deref(), Some(""));
+        assert!(request.messages[1].reasoning_content.is_none());
+
+        let mut request = ChatCompletionRequest::new("GLM-5.3", vec![tool_turn]);
+        request.reasoning_effort = Some(ReasoningEffort::None);
+        provider_adapter(ModelProvider::Wafer).sanitize_chat_request(&mut request);
+        assert!(request.messages[0].reasoning_content.is_none());
+    }
+
+    #[test]
+    fn deepseek_thinking_with_tools_backfills_reasoning_content() {
+        let mut request = deepseek_tool_request();
+        request.reasoning_effort = Some(ReasoningEffort::Xhigh);
+        provider_adapter(ModelProvider::DeepSeek).sanitize_chat_request(&mut request);
+        assert_eq!(request.reasoning_effort, Some(ReasoningEffort::High));
+        assert_eq!(
+            request.messages[1].reasoning_content.as_deref(),
+            Some(""),
+            "assistant turns need reasoning_content in thinking mode with tools"
+        );
+        assert!(request.messages[0].reasoning_content.is_none());
+    }
+
+    #[test]
+    fn deepseek_forced_tool_choice_disables_thinking() {
+        use xai_grok_sampling_types::{ChatThinkingType, ToolChoice};
+        let mut request = deepseek_tool_request();
+        request.reasoning_effort = Some(ReasoningEffort::Max);
+        request.tool_choice = Some(ToolChoice::Preset("required".to_owned()));
+        provider_adapter(ModelProvider::DeepSeek).sanitize_chat_request(&mut request);
+        assert_eq!(request.reasoning_effort, Some(ReasoningEffort::None));
+        assert_eq!(
+            request.thinking.as_ref().map(|mode| mode.thinking_type),
+            Some(ChatThinkingType::Disabled)
+        );
+        assert!(request.messages[1].reasoning_content.is_none());
+    }
+
+    #[test]
+    fn kimi_maps_reasoning_effort_to_low_high_max() {
+        let mut request = ChatCompletionRequest::new(
+            "k3.1-pro",
+            vec![
+                xai_grok_sampling_types::types::ChatRequestMessage::assistant(
+                    "prior", "k3.1-pro", None,
+                ),
+            ],
+        );
+        request.reasoning_effort = Some(ReasoningEffort::Medium);
+        provider_adapter(ModelProvider::Kimi).sanitize_chat_request(&mut request);
+        assert_eq!(request.reasoning_effort, Some(ReasoningEffort::High));
+        assert!(
+            request
+                .messages
+                .iter()
+                .all(|message| message.model_id.is_none())
+        );
+        let wire = serde_json::to_value(&request).expect("serializes");
+        assert_eq!(wire["reasoning_effort"], "high");
+
+        request.reasoning_effort = Some(ReasoningEffort::None);
+        provider_adapter(ModelProvider::Kimi).sanitize_chat_request(&mut request);
+        assert!(request.reasoning_effort.is_none());
+        let wire = serde_json::to_value(&request).expect("serializes");
+        assert!(wire.get("reasoning_effort").is_none());
+    }
+
+    #[test]
+    fn openrouter_responses_keeps_prompt_cache_key_and_pins_store_false() {
+        let mut request = serde_json::json!({
+            "input": [{"type": "message", "role": "user", "content": "hi"}],
+            "prompt_cache_key": "session-identity",
+            "previous_response_id": "resp_1",
+            "background": true,
+            "conversation": "conv_1",
+            "store": true,
+        });
+        provider_adapter(ModelProvider::OpenRouter)
+            .patch_responses_request(&mut request, ResponsesRequestPolicy::default());
+        assert_eq!(request["store"], false);
+        assert_eq!(request["prompt_cache_key"], "session-identity");
+        assert!(request.get("previous_response_id").is_none());
+        assert!(request.get("background").is_none());
+        assert!(request.get("conversation").is_none());
+    }
+
+    #[test]
+    fn openrouter_defers_non_core_function_tools_when_tool_search_is_present() {
+        use xai_grok_sampling_types::types::ToolDefinition;
+
+        let mut tools = vec![
+            ToolDefinition::function(
+                "bash",
+                None::<String>,
+                serde_json::json!({"type": "object"}),
+            ),
+            ToolDefinition::function(
+                "read",
+                None::<String>,
+                serde_json::json!({"type": "object"}),
+            ),
+        ];
+        for i in 0..8 {
+            tools.push(ToolDefinition::function(
+                format!("extra_{i}"),
+                None::<String>,
+                serde_json::json!({"type": "object"}),
+            ));
+        }
+        let mut request = ChatCompletionRequest::new("openrouter/test", Vec::new());
+        request.tools = Some(tools);
+        request.extra_tool_entries = vec![serde_json::json!({ "type": "openrouter:tool_search" })];
+        provider_adapter(ModelProvider::OpenRouter).sanitize_chat_request(&mut request);
+        let tools = request.tools.as_ref().unwrap();
+        assert_eq!(
+            tools
+                .iter()
+                .find(|t| t.function.name == "bash")
+                .unwrap()
+                .function
+                .defer_loading,
+            None
+        );
+        assert_eq!(
+            tools
+                .iter()
+                .find(|t| t.function.name == "extra_0")
+                .unwrap()
+                .function
+                .defer_loading,
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn codex_ultrafast_and_prompt_cache_options_are_json_patched() {
+        let mut request = base_request();
+        provider_adapter(ModelProvider::Codex).patch_responses_request(
+            &mut request,
+            ResponsesRequestPolicy {
+                service_tier: Some("ultrafast".to_owned()),
+                emit_prompt_cache_options: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(request["service_tier"], "ultrafast");
+        assert_eq!(request["prompt_cache_options"]["mode"], "implicit");
+        assert_eq!(request["prompt_cache_options"]["ttl"], "30m");
     }
 }

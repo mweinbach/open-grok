@@ -189,6 +189,8 @@ async fn pre_tool_use_rewrite_may_not_change_which_tool_runs() {
                     "use_tool",
                     r#"{"tool_name":"linear__list_issues","tool_input":{}}"#,
                 ),
+                extra_content: None,
+
             };
             let result = prepare_call(&actor, call).await;
             assert!(

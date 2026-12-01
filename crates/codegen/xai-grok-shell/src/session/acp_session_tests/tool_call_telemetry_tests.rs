@@ -22,6 +22,7 @@ fn search_call(id: &str, path: &str) -> crate::sampling::types::ToolCallResponse
             "search_code",
             serde_json::json!({"pattern": "needle-keep", "path": path}).to_string(),
         ),
+        extra_content: None,
     }
 }
 
@@ -198,6 +199,7 @@ fn tool_call(
         id: id.to_owned(),
         kind: "function".to_owned(),
         function: crate::sampling::types::ToolCallFunction::new(name, args.to_string()),
+        extra_content: None,
     }
 }
 

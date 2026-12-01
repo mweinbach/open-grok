@@ -35,7 +35,9 @@ use crate::retry::{
     self as retry_mod, RetryDecision, classify_error, clone_error, resolve_max_retries,
 };
 use crate::stream::responses::stream_responses_tracked;
-use crate::stream::{stream_chat_completions, stream_google_ai_studio, stream_messages};
+use crate::stream::{
+    stream_chat_completions_for_provider, stream_google_ai_studio_for_provider, stream_messages,
+};
 use crate::types::RequestId;
 
 /// Default per-chunk idle timeout when neither config nor caller
@@ -575,7 +577,13 @@ async fn run_one_attempt(
                 Err(e) => return AttemptOutcome::InitFailed { error: e },
             };
             let (teed, captured) = tee_errors(raw);
-            let l2 = stream_chat_completions(teed, metadata, request_id.clone(), idle_timeout);
+            let l2 = stream_chat_completions_for_provider(
+                teed,
+                metadata,
+                request_id.clone(),
+                idle_timeout,
+                Some(client.provider()),
+            );
             drive_l2(
                 l2,
                 request_id,
@@ -657,7 +665,13 @@ async fn run_one_attempt(
                 Err(e) => return AttemptOutcome::InitFailed { error: e },
             };
             let (teed, captured) = tee_errors(raw);
-            let l2 = stream_google_ai_studio(teed, metadata, request_id.clone(), idle_timeout);
+            let l2 = stream_google_ai_studio_for_provider(
+                teed,
+                metadata,
+                request_id.clone(),
+                idle_timeout,
+                Some(client.provider()),
+            );
             drive_l2(
                 l2,
                 request_id,
@@ -1245,6 +1259,7 @@ mod tests {
             id: "call_1".into(),
             name: "do_thing".into(),
             arguments: arguments.into(),
+            thought_signature: None,
         }];
         event
     }

@@ -193,6 +193,7 @@ fn xai_function_exec_history_request() -> ConversationRequest {
             id: "call-xai-exec".into(),
             name: "exec".into(),
             arguments: r#"{"source":"return 42"}"#.into(),
+            thought_signature: None,
         }]),
         ConversationItem::custom_tool_output(
             CustomToolOutputItem::text("call-xai-exec", "progress").with_name("exec"),
@@ -1858,11 +1859,21 @@ async fn deepseek_flash_responses_uses_stateless_wire_and_provider_key() {
         tool.get("type").and_then(serde_json::Value::as_str) == Some("function")
             && tool.get("name").and_then(serde_json::Value::as_str) == Some("lookup")
     }));
-    let hosted_search = tools
+    // DeepSeek Flash ignores OpenAI `web_search`; its native server tools are
+    // `deepseek_web_search` + `deepseek_read_url`, which cannot be combined
+    // with `web_search`.
+    let tool_types: Vec<&str> = tools
         .iter()
-        .find(|tool| tool.get("type").and_then(serde_json::Value::as_str) == Some("web_search"))
-        .expect("DeepSeek native web_search declaration");
-    assert!(hosted_search.get("external_web_access").is_none());
+        .filter_map(|tool| tool.get("type").and_then(serde_json::Value::as_str))
+        .collect();
+    assert!(
+        tool_types.contains(&"deepseek_web_search") && tool_types.contains(&"deepseek_read_url"),
+        "DeepSeek native search declarations: {body}"
+    );
+    assert!(
+        !tool_types.contains(&"web_search"),
+        "OpenAI web_search must not be combined with DeepSeek search: {body}"
+    );
     assert!(
         !body.to_string().contains("x_search"),
         "xAI hosted tools must not cross into DeepSeek: {body}"

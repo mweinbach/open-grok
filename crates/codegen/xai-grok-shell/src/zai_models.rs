@@ -37,7 +37,9 @@ const KNOWN_REASONING_MODEL_PREFIXES: &[&str] =
 /// Kept current with Z AI's published GLM text model lineup; the dynamic
 /// catalog overrides this once a query succeeds.
 const FALLBACK_MODEL_IDS: &[&str] = &[
+    "glm-5.4",
     "glm-5.3",
+    "glm-5.3-flash",
     "glm-5.2",
     "glm-5-turbo",
     "glm-5.1",
@@ -113,7 +115,8 @@ fn is_known_reasoning_model(model_id: &str) -> bool {
 /// return a window; these values come from Z.AI's published GLM docs.
 fn curated_limits(model_id: &str) -> (u64, Option<u32>) {
     let lower = model_id.to_ascii_lowercase();
-    if lower.starts_with("glm-5.3") || lower.starts_with("glm-5.2") {
+    if lower.starts_with("glm-5.4") || lower.starts_with("glm-5.3") || lower.starts_with("glm-5.2")
+    {
         return (1_000_000, Some(131_072));
     }
     if lower.starts_with("glm-4-32b") || lower.contains("128k") {
@@ -125,7 +128,7 @@ fn curated_limits(model_id: &str) -> (u64, Option<u32>) {
         || lower.starts_with("glm-4.5")
         || lower.starts_with("glm-4")
     {
-        return (200_000, None);
+        return (200_000, Some(131_072));
     }
     (200_000, None)
 }
@@ -176,45 +179,70 @@ fn log_catalog_refreshed(
 /// Effort menu for GLM reasoning models. Z AI documents low/medium/high/max
 /// for `reasoning_effort`; high is the balanced default and max matches Z
 /// AI's quickstart for the hardest tasks.
-fn zai_reasoning_efforts() -> Vec<ReasoningEffortOption> {
-    [
-        (
-            ReasoningEffort::Low,
-            "Faster responses with lighter reasoning",
-            false,
-        ),
-        (
-            ReasoningEffort::Medium,
-            "Balanced reasoning for everyday coding",
-            false,
-        ),
-        (
-            ReasoningEffort::High,
-            "Z AI's recommended reasoning level for coding",
-            true,
-        ),
-        (
-            ReasoningEffort::Max,
-            "Maximum thinking depth for difficult tasks",
-            false,
-        ),
-    ]
-    .into_iter()
-    .map(|(value, description, default)| ReasoningEffortOption {
-        id: value.as_str().to_owned(),
-        value,
-        label: match value {
-            ReasoningEffort::Low => "Low",
-            ReasoningEffort::Medium => "Medium",
-            ReasoningEffort::High => "High",
-            ReasoningEffort::Max => "Max",
-            _ => unreachable!("Z AI exposes only low/medium/high/max"),
-        }
-        .to_owned(),
-        description: Some(description.to_owned()),
-        default,
-    })
-    .collect()
+fn zai_reasoning_efforts_for(model_id: &str) -> Vec<ReasoningEffortOption> {
+    let lower = model_id.to_ascii_lowercase();
+    let glm53_family = lower.starts_with("glm-5.3");
+    let rows: &[(ReasoningEffort, &str, &str, bool)] = if glm53_family {
+        &[
+            (
+                ReasoningEffort::Low,
+                "Low",
+                "Faster responses with lighter reasoning",
+                false,
+            ),
+            (
+                ReasoningEffort::High,
+                "High",
+                "Z AI's recommended reasoning level for coding",
+                false,
+            ),
+            (
+                ReasoningEffort::Max,
+                "Max",
+                "Maximum thinking depth for difficult tasks",
+                true,
+            ),
+        ]
+    } else {
+        &[
+            (
+                ReasoningEffort::Low,
+                "Low",
+                "Faster responses with lighter reasoning",
+                false,
+            ),
+            (
+                ReasoningEffort::Medium,
+                "Medium",
+                "Balanced reasoning for everyday coding",
+                false,
+            ),
+            (
+                ReasoningEffort::High,
+                "High",
+                "Z AI's recommended reasoning level for coding",
+                true,
+            ),
+            (
+                ReasoningEffort::Max,
+                "Max",
+                "Maximum thinking depth for difficult tasks",
+                false,
+            ),
+        ]
+    };
+    rows.iter()
+        .copied()
+        .map(
+            |(value, label, description, default)| ReasoningEffortOption {
+                id: value.as_str().to_owned(),
+                value,
+                label: label.to_owned(),
+                description: Some(description.to_owned()),
+                default,
+            },
+        )
+        .collect()
 }
 
 fn model_entry(model_id: &str, base_url: &str) -> ModelEntry {
@@ -241,9 +269,14 @@ fn model_entry_with_context(
     if is_known_reasoning_model(model_id) {
         // The menu is authoritative (gate + default derive from it), so the
         // legacy fallback ladder without `max` never applies to GLM.
-        info.reasoning_efforts = zai_reasoning_efforts();
+        info.reasoning_efforts = zai_reasoning_efforts_for(model_id);
         info.supports_reasoning_effort = true;
-        info.reasoning_effort = Some(ReasoningEffort::High);
+        info.reasoning_effort = info
+            .reasoning_efforts
+            .iter()
+            .find(|option| option.default)
+            .map(|option| option.value)
+            .or(Some(ReasoningEffort::High));
     } else {
         info.supports_reasoning_effort = false;
         info.reasoning_effort = None;
@@ -277,7 +310,12 @@ fn fallback_entries(base_url: &str) -> IndexMap<String, ModelEntry> {
 #[derive(Clone, Debug)]
 pub(crate) struct ZaiModelsCatalog {
     entries: IndexMap<String, ModelEntry>,
-    credential_fingerprint: Option<String>,
+    /// Fingerprint of the credential this catalog was resolved for. The
+    /// curated fallback is bound too, so a refresh that fell back still
+    /// passes the manager's credential check and keeps the picker populated.
+    credential_fingerprint: String,
+    /// True only for a non-empty live `/models` listing.
+    authoritative: bool,
     /// True when at least one `/models` row carried a positive context field.
     wire_context_present: bool,
 }
@@ -286,17 +324,24 @@ impl ZaiModelsCatalog {
     fn dynamic(entries: IndexMap<String, ModelEntry>, api_key: &str) -> Self {
         Self {
             entries,
-            credential_fingerprint: Some(credential_fingerprint(api_key)),
+            credential_fingerprint: credential_fingerprint(api_key),
+            authoritative: true,
             wire_context_present: false,
         }
     }
 
-    fn fallback(base_url: &str) -> Self {
+    fn fallback_for_credential(base_url: &str, api_key: &str) -> Self {
         Self {
             entries: fallback_entries(base_url),
-            credential_fingerprint: None,
+            credential_fingerprint: credential_fingerprint(api_key),
+            authoritative: false,
             wire_context_present: false,
         }
+    }
+
+    #[cfg(test)]
+    fn fallback(base_url: &str) -> Self {
+        Self::fallback_for_credential(base_url, "test-fallback-key")
     }
 
     pub(crate) fn entries(&self) -> IndexMap<String, ModelEntry> {
@@ -304,7 +349,7 @@ impl ZaiModelsCatalog {
     }
 
     pub(crate) fn is_authoritative(&self) -> bool {
-        self.credential_fingerprint.is_some()
+        self.authoritative
     }
 }
 
@@ -358,7 +403,7 @@ impl ZaiModelsClient {
                         "error": error.to_string(),
                     })),
                 );
-                let catalog = ZaiModelsCatalog::fallback(&self.base_url);
+                let catalog = ZaiModelsCatalog::fallback_for_credential(&self.base_url, api_key);
                 log_catalog_refreshed(&catalog.entries, false, false);
                 catalog
             }
@@ -370,12 +415,7 @@ impl ZaiModelsClient {
     }
 
     pub(crate) fn catalog_matches_current_credential(&self, catalog: &ZaiModelsCatalog) -> bool {
-        // The curated fallback has no fingerprint and is always considered
-        // stale relative to a live credential so a successful dynamic query
-        // can replace it.
-        let Some(fingerprint) = catalog.credential_fingerprint.as_ref() else {
-            return false;
-        };
+        let fingerprint = &catalog.credential_fingerprint;
         api_key_for_base_url(&self.base_url)
             .map(|key| credential_fingerprint(&key))
             .is_some_and(|current| &current == fingerprint)
@@ -444,7 +484,7 @@ impl ZaiModelsClient {
         if entries.is_empty() {
             // Treat an empty but well-formed response as "no listing"; use the
             // fallback so the picker stays usable.
-            ZaiModelsCatalog::fallback(&self.base_url)
+            ZaiModelsCatalog::fallback_for_credential(&self.base_url, api_key)
         } else {
             let mut catalog = ZaiModelsCatalog::dynamic(entries, api_key);
             catalog.wire_context_present = wire_context_present;
@@ -583,6 +623,15 @@ mod tests {
                 "{key} must advertise text-only image input"
             );
         }
+        let flash = &catalog.entries()["zai:glm-5.3-flash"];
+        assert!(crate::model_image_input::acp_accepts_images(
+            "zai:glm-5.3-flash",
+            &flash.info.model
+        ));
+        assert!(crate::model_image_input::acp_accepts_images(
+            "zai:glm-5.4",
+            &catalog.entries()["zai:glm-5.4"].info.model
+        ));
     }
 
     #[test]
@@ -692,6 +741,27 @@ mod tests {
         let glm_5_3 = &entries["zai:glm-5.3"];
         assert_eq!(glm_5_3.info.context_window.get(), 1_000_000);
         assert_eq!(glm_5_3.info.max_completion_tokens, Some(131_072));
+        assert_eq!(
+            glm_5_3
+                .info
+                .reasoning_efforts
+                .iter()
+                .map(|option| option.value)
+                .collect::<Vec<_>>(),
+            [
+                ReasoningEffort::Low,
+                ReasoningEffort::High,
+                ReasoningEffort::Max
+            ]
+        );
+        assert_eq!(glm_5_3.info.reasoning_effort, Some(ReasoningEffort::Max));
+        let flash = &entries["zai:glm-5.3-flash"];
+        assert_eq!(flash.info.context_window.get(), 1_000_000);
+        assert_eq!(flash.info.max_completion_tokens, Some(131_072));
+        assert_eq!(flash.info.reasoning_effort, Some(ReasoningEffort::Max));
+        let glm_5_4 = &entries["zai:glm-5.4"];
+        assert_eq!(glm_5_4.info.context_window.get(), 1_000_000);
+        assert_eq!(glm_5_4.info.max_completion_tokens, Some(131_072));
         assert_eq!(entries["zai:glm-5.1"].info.context_window.get(), 200_000);
         assert_eq!(entries["zai:glm-4.6"].info.context_window.get(), 200_000);
         assert_eq!(
@@ -702,7 +772,10 @@ mod tests {
             entries["zai:glm-4-32b-0414-128k"].info.context_window.get(),
             128_000
         );
-        assert_eq!(entries["zai:glm-5.1"].info.max_completion_tokens, None);
+        assert_eq!(
+            entries["zai:glm-5.1"].info.max_completion_tokens,
+            Some(131_072)
+        );
         assert_eq!(
             entries["zai:glm-4-32b-0414-128k"]
                 .info
@@ -810,7 +883,7 @@ mod tests {
         assert_eq!(curated_limits("GLM-5.3"), (1_000_000, Some(131_072)));
         assert_eq!(curated_limits("GLM-4-32B-0414-128K"), (128_000, None));
         assert_eq!(curated_limits("custom-128k-local"), (128_000, None));
-        assert_eq!(curated_limits("glm-5.1"), (200_000, None));
+        assert_eq!(curated_limits("glm-5.1"), (200_000, Some(131_072)));
         assert_eq!(curated_limits("glm-ocr"), (200_000, None));
     }
 
@@ -858,6 +931,12 @@ mod tests {
     async fn query_falls_back_when_models_endpoint_unavailable() {
         let client = ZaiModelsClient::with_base_url("http://127.0.0.1:1/v4");
         let catalog = client.query_with_fallback("test-key").await;
+        // The fallback is bound to the credential that produced it, so the
+        // manager's credential check installs it instead of discarding it.
+        assert_eq!(
+            catalog.credential_fingerprint,
+            credential_fingerprint("test-key")
+        );
         // Unreachable endpoint → curated fallback, non-authoritative.
         assert!(!catalog.is_authoritative());
         assert!(catalog.entries().contains_key("zai:glm-5.2"));

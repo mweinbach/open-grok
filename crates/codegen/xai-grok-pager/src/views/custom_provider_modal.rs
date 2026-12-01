@@ -107,8 +107,8 @@ pub struct WireFormatChoice {
     pub auth_scheme: &'static str,
 }
 
-/// The three supported protocols, in display order.
-pub const WIRE_FORMATS: [WireFormatChoice; 3] = [
+/// The four supported protocols, in display order.
+pub const WIRE_FORMATS: [WireFormatChoice; 4] = [
     WireFormatChoice {
         canonical: "chat_completions",
         label: "OpenAI Chat Completions",
@@ -126,6 +126,12 @@ pub const WIRE_FORMATS: [WireFormatChoice; 3] = [
         label: "Anthropic Messages",
         hint: "GET /v1/models - sends the key as `x-api-key`.",
         auth_scheme: "x_api_key",
+    },
+    WireFormatChoice {
+        canonical: "google_ai_studio",
+        label: "Google AI Studio (Gemini)",
+        hint: "GET /v1beta/models - sends the key as `x-goog-api-key`.",
+        auth_scheme: "x_goog_api_key",
     },
 ];
 
@@ -653,7 +659,7 @@ impl CustomProviderModalState {
                     (self.format_index + WIRE_FORMATS.len() - 1) % WIRE_FORMATS.len();
                 WizardIntent::Changed
             }
-            KeyCode::Char(digit @ ('1' | '2' | '3')) => {
+            KeyCode::Char(digit @ ('1' | '2' | '3' | '4')) => {
                 self.format_index = digit as usize - '1' as usize;
                 WizardIntent::Changed
             }

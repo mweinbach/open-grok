@@ -36,6 +36,12 @@ fn normalize_model_slug(model: &str) -> String {
     {
         return format!("glm-5.{rest}");
     }
+    // RunInfra hyphen series: `glm-5-3-flash` → `glm-5.3-flash`.
+    if let Some(rest) = slug.strip_prefix("glm-5-")
+        && rest.starts_with(|c: char| c.is_ascii_digit())
+    {
+        return format!("glm-5.{rest}");
+    }
     slug.to_owned()
 }
 
@@ -61,7 +67,15 @@ fn is_glm5_text_family(slug: &str) -> bool {
     let Some(after_dot) = rest.strip_prefix('.') else {
         return false;
     };
-    after_dot.starts_with('1') || after_dot.starts_with('2') || after_dot.starts_with('3')
+    let series_end = after_dot
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(after_dot.len());
+    let series = &after_dot[..series_end];
+    let suffix = after_dot[series_end..].trim_start_matches(['.', '-', '_']);
+    if suffix.starts_with("flash") {
+        return false;
+    }
+    matches!(series, "1" | "2" | "3")
 }
 
 /// ACP `meta.acceptsImages` / `meta.inputModalities` for a catalog entry.
@@ -93,6 +107,10 @@ mod tests {
             "zai:glm-5.3",
             "accounts/fireworks/models/glm-5p2",
             "accounts/fireworks/routers/glm-5p2-fast",
+            "accounts/fireworks/models/glm-5p3",
+            "accounts/fireworks/routers/glm-5p3-fast",
+            "glm-5-3",
+            "runinfra:glm-5-3",
         ] {
             assert!(is_text_only_glm5_model(id), "{id} should be text-only");
             assert!(!model_accepts_images(id), "{id} must reject image input");
@@ -106,6 +124,11 @@ mod tests {
             "glm-5v-turbo",
             "glm-5.2v",
             "glm-5.2-vl",
+            "glm-5.3-flash",
+            "glm-5-3-flash",
+            "runinfra:glm-5-3-flash",
+            "glm-5.3-flashx",
+            "glm-5.4",
             "glm-4.6",
             "glm-4.5v",
             "grok-4.6",
@@ -128,6 +151,13 @@ mod tests {
             "accounts/fireworks/models/glm-5p2"
         ));
         assert!(acp_accepts_images("grok-4.6", "grok-4.6"));
+        assert!(acp_accepts_images("zai:glm-5.3-flash", "glm-5.3-flash"));
+        assert!(!acp_accepts_images("zai:glm-5.3", "glm-5.3"));
+        assert!(acp_accepts_images(
+            "runinfra:glm-5-3-flash",
+            "glm-5-3-flash"
+        ));
+        assert!(!acp_accepts_images("runinfra:glm-5-3", "glm-5-3"));
     }
 
     #[test]

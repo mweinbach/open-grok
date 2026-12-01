@@ -62,6 +62,7 @@ fn search_replace_call(id: &str, path: &str) -> ToolCallResponse {
             "search_replace",
             format!(r#"{{"file_path":"{path}","old_string":"a","new_string":"b"}}"#),
         ),
+        extra_content: None,
     }
 }
 fn pre_tool_use_registry(script: &str) -> xai_grok_hooks::discovery::HookRegistry {

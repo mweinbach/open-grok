@@ -209,6 +209,7 @@ fn wait_call(id: &str) -> crate::sampling::types::ToolCallResponse {
             "wait_agent",
             r#"{"timeout_ms":0}"#,
         ),
+        extra_content: None,
     }
 }
 

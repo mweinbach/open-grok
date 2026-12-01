@@ -237,7 +237,7 @@ fn strip_images(item: &mut ConversationItem) -> usize {
     let mut dropped = 0;
     let mut replace = |parts: &mut Vec<ContentPart>| {
         for part in parts.iter_mut() {
-            if matches!(part, ContentPart::Image { .. }) {
+            if matches!(part, ContentPart::Image { .. } | ContentPart::File { .. }) {
                 *part = ContentPart::Text {
                     text: Arc::from("[... image omitted ...]"),
                 };
@@ -345,6 +345,7 @@ mod tests {
                     id: Arc::from(format!("call-{step}")),
                     name: "read_file".to_owned(),
                     arguments: Arc::from(format!("{{\"path\":\"src/file{step}.rs\"}}")),
+                    thought_signature: None,
                 });
             }
             items.push(assistant);
@@ -363,7 +364,7 @@ mod tests {
         items.iter().all(|item| match item {
             ConversationItem::User(user) => user.content.iter().all(|part| match part {
                 ContentPart::Text { text } => json.contains(text.as_ref()),
-                ContentPart::Image { .. } => true,
+                ContentPart::Image { .. } | ContentPart::File { .. } => true,
             }),
             _ => true,
         })

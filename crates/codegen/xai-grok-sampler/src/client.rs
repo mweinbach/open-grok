@@ -850,6 +850,7 @@ fn retain_codex_compact_request_fields(request_body: &mut serde_json::Value) -> 
                 | "reasoning"
                 | "service_tier"
                 | "prompt_cache_key"
+                | "prompt_cache_options"
                 | "text"
                 | "client_metadata"
         )
@@ -880,6 +881,7 @@ fn retain_codex_remote_compaction_v2_request_fields(
                 | "reasoning"
                 | "service_tier"
                 | "prompt_cache_key"
+                | "prompt_cache_options"
                 | "text"
                 | "include"
                 | "store"
@@ -991,12 +993,28 @@ fn splice_extra_tool_entries(
     }
 }
 
+fn splice_plugins(request_body: &mut serde_json::Value, plugins: Vec<serde_json::Value>) {
+    if plugins.is_empty() {
+        return;
+    }
+    request_body["plugins"] = serde_json::Value::Array(plugins);
+}
+
 fn extract_retry_after(headers: &reqwest::header::HeaderMap) -> Option<u64> {
-    headers
+    let seconds = headers
         .get(reqwest::header::RETRY_AFTER)
         .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.parse::<u64>().ok())
-        .map(|s| s.min(120))
+        .and_then(|s| s.parse::<u64>().ok());
+    // OpenAI-compatible gateways (OpenRouter among them) may send only the
+    // millisecond variant; round it up to whole seconds.
+    let millis = || {
+        headers
+            .get("retry-after-ms")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .map(|ms| ms.div_ceil(1000))
+    };
+    seconds.or_else(millis).map(|s| s.min(120))
 }
 
 fn extract_should_retry(headers: &reqwest::header::HeaderMap) -> Option<bool> {
@@ -1508,6 +1526,22 @@ fn auth_rejected(message: String, sent_bearer: Option<&str>) -> SamplingError {
     }
 }
 
+/// Fill a missing Gemini cache-create model from the client's selected default
+/// so `cachedContents.create` never silently falls back to a hardcoded slug.
+fn apply_google_cached_content_client_model(
+    request: &mut ConversationRequest,
+    default_model: &str,
+) {
+    if request
+        .model
+        .as_deref()
+        .map(str::trim)
+        .is_none_or(str::is_empty)
+    {
+        request.model = Some(default_model.to_owned());
+    }
+}
+
 impl SamplingClient {
     /// Construct a sampling client from a [`SamplerConfig`].
     ///
@@ -1624,11 +1658,27 @@ impl SamplingClient {
             }
         }
 
-        let http = if config.force_http1 {
-            tracing::info!("Using HTTP/1.1 for sampling client (force_http1=true)");
-            crate::shared_http::client_http1().map_err(SamplingError::Http)?
-        } else {
-            crate::shared_http::client().map_err(SamplingError::Http)?
+        // Custom endpoints are user-supplied hosts. reqwest strips
+        // `Authorization` on a cross-host redirect but replays every other
+        // header, so a 3xx could forward `x-api-key` / `x-goog-api-key` to a
+        // host the user never configured. Custom sampling never follows
+        // redirects; discovery already refuses them (`custom_providers`).
+        let no_redirect = config.provider == ModelProvider::Custom;
+        let http = match (config.force_http1, no_redirect) {
+            (true, true) => {
+                tracing::info!(
+                    "Using redirect-free HTTP/1.1 for sampling client (force_http1=true)"
+                );
+                crate::shared_http::client_http1_no_redirect().map_err(SamplingError::Http)?
+            }
+            (true, false) => {
+                tracing::info!("Using HTTP/1.1 for sampling client (force_http1=true)");
+                crate::shared_http::client_http1().map_err(SamplingError::Http)?
+            }
+            (false, true) => {
+                crate::shared_http::client_no_redirect().map_err(SamplingError::Http)?
+            }
+            (false, false) => crate::shared_http::client().map_err(SamplingError::Http)?,
         };
 
         tracing::info!(
@@ -1943,6 +1993,81 @@ impl SamplingClient {
         format!("{base}/{model_path}")
     }
 
+    fn google_cached_contents_endpoint(&self) -> String {
+        let base = self.base_url.trim_end_matches('/');
+        let base = base
+            .strip_suffix("/openai")
+            .unwrap_or(base)
+            .trim_end_matches('/');
+        format!("{base}/cachedContents")
+    }
+
+    /// Create an explicit Gemini `cachedContents` resource (2.5 / 3 only).
+    pub async fn create_google_cached_content(
+        &self,
+        mut request: ConversationRequest,
+        ttl: &str,
+    ) -> Result<xai_grok_sampling_types::google_ai_studio::CachedContent> {
+        xai_grok_sampling_types::scope_reasoning_payloads_for_route(
+            &mut request.items,
+            self.defaults.provider,
+            ApiBackend::GoogleAiStudio,
+        );
+        apply_google_cached_content_client_model(&mut request, &self.defaults.model);
+        let model = request
+            .model
+            .as_deref()
+            .unwrap_or(self.defaults.model.as_str());
+        if !xai_grok_sampling_types::google_ai_studio::gemini_supports_explicit_cache(Some(model)) {
+            return Err(SamplingError::InvalidConfiguration(
+                "Gemini 4 does not support explicit cachedContents",
+            ));
+        }
+        let url = self.google_cached_contents_endpoint();
+        let body =
+            xai_grok_sampling_types::conversation::cached_contents_create_request_from_conversation(
+                &request,
+                ttl,
+                &self.defaults.model,
+            );
+        let SentRequest {
+            builder,
+            sent_bearer,
+        } = self.post(&url);
+        let response = builder.json(&body).send().await.map_err(|e| {
+            tracing::debug!("HTTP request failed: {}", e);
+            e
+        })?;
+        let status = response.status();
+        let model_metadata = extract_model_metadata(response.headers());
+        let retry_after_secs = extract_retry_after(response.headers());
+        let should_retry = extract_should_retry(response.headers());
+        if status == reqwest::StatusCode::UNAUTHORIZED {
+            self.record_401_attribution(
+                crate::attribution::SamplingConsumer::GoogleAiStudio,
+                sent_bearer.as_deref(),
+            );
+            let bytes = response.bytes().await.unwrap_or_default();
+            let server_message = user_facing_api_error_message(status, bytes.as_ref());
+            return Err(auth_rejected(
+                format!("Unauthorized (401) from {url}: {server_message}"),
+                sent_bearer.as_deref(),
+            ));
+        }
+        let bytes = response.bytes().await?;
+        if !status.is_success() {
+            return Err(SamplingError::Api {
+                status,
+                message: user_facing_api_error_message(status, bytes.as_ref()),
+                model_metadata,
+                retry_after_secs,
+                should_retry,
+                error_code: parse_error_code(bytes.as_ref()),
+            });
+        }
+        serde_json::from_slice(&bytes).map_err(SamplingError::Serialization)
+    }
+
     async fn acquire_provider_request_permit(&self) -> Option<OwnedSemaphorePermit> {
         acquire_provider_request_permit_from(self.defaults.provider, fireworks_request_gate()).await
     }
@@ -2058,9 +2183,18 @@ impl SamplingClient {
         // not grant gateway-specific wire capabilities.
         if self.defaults.provider != ModelProvider::OpenRouter {
             request.reasoning = None;
+            request.plugins = None;
             for message in &mut request.messages {
                 message.reasoning = None;
             }
+        }
+        if request.prompt_cache_key.is_none() {
+            request.prompt_cache_key = self.provider_adapter.prompt_cache_key(
+                request
+                    .x_grok_cache_affinity_id
+                    .as_deref()
+                    .or(request.x_grok_session_id.as_deref()),
+            );
         }
         self.provider_adapter.sanitize_chat_request(&mut request);
         if let Some(reasoning_effort) = fireworks_reasoning_effort {
@@ -2126,7 +2260,8 @@ impl SamplingClient {
         &self,
         request: ChatCompletionRequest,
     ) -> Result<ChatCompletionResponse> {
-        let payload = self.apply_defaults(request)?;
+        let mut payload = self.apply_defaults(request)?;
+        let extra_tool_entries = std::mem::take(&mut payload.extra_tool_entries);
         let _provider_request_permit = self.acquire_provider_request_permit().await;
         let x_grok_conv_id = &payload.x_grok_conv_id.clone().unwrap_or_default();
         let x_grok_req_id = &payload.x_grok_req_id.clone().unwrap_or_default();
@@ -2148,16 +2283,19 @@ impl SamplingClient {
             agent_id: payload.x_grok_agent_id.as_deref().unwrap_or_default(),
             deployment_id: payload.x_grok_deployment_id.as_deref(),
             user_id: payload.x_grok_user_id.as_deref(),
-            cache_affinity_id: None,
+            cache_affinity_id: payload.x_grok_cache_affinity_id.as_deref(),
         };
         let SentRequest {
             builder,
             sent_bearer,
         } = self.post(self.endpoint("chat/completions"));
+        let mut body = serde_json::to_value(&payload).map_err(SamplingError::Serialization)?;
+        splice_extra_tool_entries(&mut body, extra_tool_entries);
+        splice_plugins(&mut body, payload.plugins.clone().unwrap_or_default());
         let http_request = self
             .provider_adapter
             .apply_request_headers(builder, grok_headers)
-            .json(&payload);
+            .json(&body);
 
         let response = http_request.send().await.map_err(|e| {
             // Log at debug level; errors are surfaced to the caller.
@@ -2187,7 +2325,8 @@ impl SamplingClient {
         BoxStream<'static, Result<ChatCompletionChunk>>,
         Option<ResponseModelMetadata>,
     )> {
-        let payload = self.apply_defaults(request)?;
+        let mut payload = self.apply_defaults(request)?;
+        let extra_tool_entries = std::mem::take(&mut payload.extra_tool_entries);
         let provider_request_permit = self.acquire_provider_request_permit().await;
         let x_grok_conv_id = &payload.x_grok_conv_id.clone().unwrap_or_default();
         let x_grok_req_id = &payload.x_grok_req_id.clone().unwrap_or_default();
@@ -2214,17 +2353,21 @@ impl SamplingClient {
             agent_id: payload.x_grok_agent_id.as_deref().unwrap_or_default(),
             deployment_id: payload.x_grok_deployment_id.as_deref(),
             user_id: payload.x_grok_user_id.as_deref(),
-            cache_affinity_id: None,
+            cache_affinity_id: payload.x_grok_cache_affinity_id.as_deref(),
         };
         let SentRequest {
             builder,
             sent_bearer,
         } = self.post(self.endpoint("chat/completions"));
+        let mut body =
+            serde_json::to_value(&streaming_request).map_err(SamplingError::Serialization)?;
+        splice_extra_tool_entries(&mut body, extra_tool_entries);
+        splice_plugins(&mut body, payload.plugins.clone().unwrap_or_default());
         let http_request = self
             .provider_adapter
             .apply_request_headers(builder, grok_headers)
             .header(ACCEPT, HeaderValue::from_static("text/event-stream"))
-            .json(&streaming_request);
+            .json(&body);
 
         let built_request = http_request.build().map_err(|e| {
             tracing::error!("Failed to build HTTP request: {}", e);
@@ -2430,6 +2573,9 @@ impl SamplingClient {
                 codex_permissions: self.defaults.codex_permissions.clone(),
                 session_id: request.x_grok_session_id.clone(),
                 turn_id: request.x_grok_turn_idx.clone(),
+                service_tier: request.service_tier.clone(),
+                emit_prompt_cache_options: self.defaults.provider == ModelProvider::Codex
+                    || request.prompt_cache_options.is_some(),
             },
         );
         if remote_v2 {
@@ -2726,10 +2872,13 @@ impl SamplingClient {
             request.inner.store = Some(false);
         }
 
-        // Include encrypted reasoning content if not specified
-        let includes = request.inner.include.get_or_insert_with(Vec::new);
-        if !includes.contains(&rs::IncludeEnum::ReasoningEncryptedContent) {
-            includes.push(rs::IncludeEnum::ReasoningEncryptedContent);
+        // Encrypted CoT round-trips only on profiles that require it. Custom
+        // and DeepSeek must not be injected an `include` they cannot decrypt.
+        if self.provider_adapter.profile().requires_encrypted_reasoning {
+            let includes = request.inner.include.get_or_insert_with(Vec::new);
+            if !includes.contains(&rs::IncludeEnum::ReasoningEncryptedContent) {
+                includes.push(rs::IncludeEnum::ReasoningEncryptedContent);
+            }
         }
 
         // codex-rs keys HTTP prompt caching by the stable session ID. Keep
@@ -2810,6 +2959,7 @@ impl SamplingClient {
         })?;
         let extra_tool_entries = std::mem::take(&mut request.extra_tool_entries);
         splice_extra_tool_entries(&mut request_body, extra_tool_entries);
+        splice_plugins(&mut request_body, std::mem::take(&mut request.plugins));
         let native_multi_agent = has_native_multi_agent_tools(&request_body);
         // async-openai's ReasoningTextContent struct omits the `type`
         // discriminator that the Responses API requires on input. Patch
@@ -2848,6 +2998,9 @@ impl SamplingClient {
                 codex_permissions: self.defaults.codex_permissions.clone(),
                 session_id: request.x_grok_session_id.clone(),
                 turn_id: request.x_grok_turn_idx.clone(),
+                service_tier: request.service_tier.clone(),
+                emit_prompt_cache_options: self.defaults.provider == ModelProvider::Codex
+                    || request.emit_prompt_cache_options,
             },
         );
         validate_responses_wire_body_for_provider(&request_body, self.defaults.provider)?;
@@ -3019,6 +3172,7 @@ impl SamplingClient {
             request_body["stream_tool_calls"] = serde_json::json!(true);
         }
         splice_extra_tool_entries(&mut request_body, extra_tool_entries);
+        splice_plugins(&mut request_body, std::mem::take(&mut request.plugins));
         let native_multi_agent = has_native_multi_agent_tools(&request_body);
         xai_grok_sampling_types::patch_reasoning_text_types(&mut request_body);
         xai_grok_sampling_types::strip_sentinel_web_search_actions(&mut request_body);
@@ -3053,6 +3207,9 @@ impl SamplingClient {
                 codex_permissions: self.defaults.codex_permissions.clone(),
                 session_id: request.x_grok_session_id.clone(),
                 turn_id: request.x_grok_turn_idx.clone(),
+                service_tier: request.service_tier.clone(),
+                emit_prompt_cache_options: self.defaults.provider == ModelProvider::Codex
+                    || request.emit_prompt_cache_options,
             },
         );
         validate_responses_wire_body_for_provider(&request_body, self.defaults.provider)?;
@@ -3683,6 +3840,15 @@ impl SamplingClient {
 
     /// Apply default configuration to a ConversationRequest.
     fn apply_conversation_defaults(&self, request: &mut ConversationRequest) -> Result<()> {
+        // Opaque reasoning (Google thought signatures, Responses/Messages
+        // encrypted reasoning) is provider- and wire-private; drop whatever
+        // the selected route cannot accept before any conversion reads it.
+        xai_grok_sampling_types::scope_reasoning_payloads_for_route(
+            &mut request.items,
+            self.defaults.provider,
+            self.api_backend(),
+        );
+
         if request.model.is_none() {
             request.model = Some(self.defaults.model.clone());
         }
@@ -3754,6 +3920,21 @@ impl SamplingClient {
         Ok(())
     }
 
+    /// Reasoning models that require encrypted CoT cannot round-trip on Chat
+    /// Completions. Non-reasoning Chat Completions rows on the same profile
+    /// (if any remain) still go through.
+    fn reject_chat_completions_without_encrypted_reasoning(&self) -> Result<()> {
+        if self.provider_adapter.profile().requires_encrypted_reasoning
+            && (self.defaults.reasoning_effort.is_some()
+                || self.defaults.api_backend == ApiBackend::Responses)
+        {
+            return Err(SamplingError::InvalidConfiguration(
+                "this model requires encrypted reasoning, which Chat Completions cannot carry; use the Responses API",
+            ));
+        }
+        Ok(())
+    }
+
     /// Normalize native Responses Code Mode history before converting it to a
     /// function-only API. The provider is the explicit catalog-selected
     /// profile carried by this client, never inferred from model or URL.
@@ -3788,9 +3969,16 @@ impl SamplingClient {
     )> {
         self.apply_conversation_defaults(&mut request)?;
         self.project_function_backend_conversation(&mut request)?;
+        self.reject_chat_completions_without_encrypted_reasoning()?;
+        request.hosted_tools = xai_grok_sampling_types::hosted_tools_for_provider(
+            &request.hosted_tools,
+            self.defaults.provider,
+        );
 
+        let extra_tools = xai_grok_sampling_types::extra_tool_entries(&request.hosted_tools);
         let trace = request.trace.take();
         let mut chat_request: ChatCompletionRequest = request.into();
+        chat_request.extra_tool_entries = extra_tools;
         if let Some(trace) = trace {
             chat_request.trace = Some(trace);
         }
@@ -3807,9 +3995,16 @@ impl SamplingClient {
     ) -> Result<ChatCompletionResponse> {
         self.apply_conversation_defaults(&mut request)?;
         self.project_function_backend_conversation(&mut request)?;
+        self.reject_chat_completions_without_encrypted_reasoning()?;
+        request.hosted_tools = xai_grok_sampling_types::hosted_tools_for_provider(
+            &request.hosted_tools,
+            self.defaults.provider,
+        );
 
+        let extra_tools = xai_grok_sampling_types::extra_tool_entries(&request.hosted_tools);
         let trace = request.trace.take();
         let mut chat_request: ChatCompletionRequest = request.into();
+        chat_request.extra_tool_entries = extra_tools;
         if let Some(trace) = trace {
             chat_request.trace = Some(trace);
         }
@@ -3888,6 +4083,11 @@ impl SamplingClient {
         wrapper.x_grok_transient_retry = x_grok_transient_retry;
         wrapper.x_grok_agent_id = x_grok_agent_id;
         wrapper.extra_tool_entries = extra_tools;
+        wrapper.plugins =
+            xai_grok_sampling_types::openrouter_plugins_for_request(&request).unwrap_or_default();
+        wrapper.service_tier = request.service_tier.clone();
+        wrapper.emit_prompt_cache_options = self.defaults.provider == ModelProvider::Codex
+            || request.prompt_cache_options.is_some();
         wrapper.named_custom_tool_outputs = named_custom_tool_outputs;
         wrapper.original_detail_custom_output_images = original_detail_custom_output_images;
         wrapper.raw_input_replacements = raw_input_replacements;
@@ -3942,6 +4142,11 @@ impl SamplingClient {
         wrapper.x_grok_transient_retry = x_grok_transient_retry;
         wrapper.x_grok_agent_id = x_grok_agent_id;
         wrapper.extra_tool_entries = extra_tools;
+        wrapper.plugins =
+            xai_grok_sampling_types::openrouter_plugins_for_request(&request).unwrap_or_default();
+        wrapper.service_tier = request.service_tier.clone();
+        wrapper.emit_prompt_cache_options = self.defaults.provider == ModelProvider::Codex
+            || request.prompt_cache_options.is_some();
         wrapper.named_custom_tool_outputs = named_custom_tool_outputs;
         wrapper.original_detail_custom_output_images = original_detail_custom_output_images;
         wrapper.raw_input_replacements = raw_input_replacements;
@@ -3974,7 +4179,15 @@ impl SamplingClient {
         let x_grok_transient_retry = request.x_grok_transient_retry.clone();
         let x_grok_agent_id = request.x_grok_agent_id.clone();
 
-        let messages_request = build_messages_request(&request);
+        let mut messages_request = build_messages_request(&request);
+        if matches!(
+            self.provider_adapter.profile().cache_policy.mode,
+            xai_grok_sampling_types::CacheMode::Automatic
+                | xai_grok_sampling_types::CacheMode::ImplicitAndExplicit
+        ) {
+            messages_request.cache_control =
+                Some(xai_grok_sampling_types::messages::CacheControl::ephemeral_with_ttl("5m"));
+        }
 
         let mut wrapper = MessagesRequestWrapper::new(messages_request);
         wrapper.x_grok_conv_id = x_grok_conv_id;
@@ -4004,6 +4217,10 @@ impl SamplingClient {
     )> {
         self.apply_conversation_defaults(&mut request)?;
         self.project_function_backend_conversation(&mut request)?;
+        request.hosted_tools = xai_grok_sampling_types::hosted_tools_for_provider(
+            &request.hosted_tools,
+            self.defaults.provider,
+        );
         self.create_google_ai_studio_stream(request).await
     }
 
@@ -4025,7 +4242,15 @@ impl SamplingClient {
         let x_grok_transient_retry = request.x_grok_transient_retry.clone();
         let x_grok_agent_id = request.x_grok_agent_id.clone();
 
-        let messages_request = build_messages_request(&request);
+        let mut messages_request = build_messages_request(&request);
+        if matches!(
+            self.provider_adapter.profile().cache_policy.mode,
+            xai_grok_sampling_types::CacheMode::Automatic
+                | xai_grok_sampling_types::CacheMode::ImplicitAndExplicit
+        ) {
+            messages_request.cache_control =
+                Some(xai_grok_sampling_types::messages::CacheControl::ephemeral_with_ttl("5m"));
+        }
 
         let mut wrapper = MessagesRequestWrapper::new(messages_request);
         wrapper.x_grok_conv_id = x_grok_conv_id;
@@ -4062,8 +4287,13 @@ impl SamplingClient {
         let result = match self.api_backend() {
             ApiBackend::ChatCompletions => {
                 let (raw, meta) = self.conversation_stream(request).await?;
-                let events =
-                    crate::stream::stream_chat_completions(raw, meta, request_id, idle_timeout);
+                let events = crate::stream::stream_chat_completions_for_provider(
+                    raw,
+                    meta,
+                    request_id,
+                    idle_timeout,
+                    Some(self.defaults.provider),
+                );
                 crate::stream::collect_response(events).await
             }
             ApiBackend::Responses => {
@@ -4087,8 +4317,13 @@ impl SamplingClient {
             }
             ApiBackend::GoogleAiStudio => {
                 let (raw, meta) = self.conversation_stream_google_ai_studio(request).await?;
-                let events =
-                    crate::stream::stream_google_ai_studio(raw, meta, request_id, idle_timeout);
+                let events = crate::stream::stream_google_ai_studio_for_provider(
+                    raw,
+                    meta,
+                    request_id,
+                    idle_timeout,
+                    Some(self.defaults.provider),
+                );
                 crate::stream::collect_response(events).await
             }
         };
@@ -4806,14 +5041,20 @@ mod tests {
             reasoning: None,
             thinking: None,
             service_tier: None,
+            prompt_cache_key: None,
+            session_id: None,
+            tool_stream: None,
             x_grok_conv_id: None,
             x_grok_req_id: None,
             x_grok_session_id: None,
+            x_grok_cache_affinity_id: None,
             x_grok_turn_idx: None,
             x_grok_transient_retry: None,
             x_grok_agent_id: None,
             x_grok_deployment_id: None,
             x_grok_user_id: None,
+            extra_tool_entries: Vec::new(),
+            plugins: None,
             trace: None,
         };
 
@@ -4886,6 +5127,19 @@ mod tests {
             "Fri, 31 Dec 2025 23:59:59 GMT".parse().unwrap(),
         );
         assert_eq!(extract_retry_after(&headers), None);
+    }
+
+    #[test]
+    fn extract_retry_after_reads_millisecond_variant() {
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert("retry-after-ms", "1500".parse().unwrap());
+        assert_eq!(extract_retry_after(&headers), Some(2));
+        headers.insert(reqwest::header::RETRY_AFTER, "7".parse().unwrap());
+        assert_eq!(
+            extract_retry_after(&headers),
+            Some(7),
+            "seconds header wins"
+        );
     }
 
     #[test]
@@ -5425,6 +5679,98 @@ mod tests {
                 "empty session id must not synthesize affinity header {name}"
             );
         }
+
+        // OpenCode Go rejects requests without `x-opencode-session`, so a
+        // session-less call still sends one stable per-process id.
+        let opencode_session = || {
+            anonymous
+                .apply_for_provider(http.post("https://example.test"), ModelProvider::OpenCodeGo)
+                .build()
+                .expect("OpenCode Go request should build")
+                .headers()
+                .get("x-opencode-session")
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_owned)
+        };
+        let first = opencode_session().expect("OpenCode Go always sends a session header");
+        assert!(!first.is_empty());
+        assert_eq!(opencode_session().as_deref(), Some(first.as_str()));
+    }
+
+    #[test]
+    fn session_affinity_headers_follow_each_provider_cache_policy() {
+        // Main turns and forks send the session id as their conversation id.
+        let headers = GrokRequestHeaders {
+            conv_id: "session-1",
+            req_id: "req-1",
+            model_id: "model-1",
+            session_id: "session-1",
+            turn_idx: Some("7"),
+            transient_retry: Some("7"),
+            agent_id: "agent-1",
+            deployment_id: None,
+            user_id: None,
+            cache_affinity_id: Some("fork-affinity"),
+        };
+        let http = reqwest::Client::new();
+        let request = |provider| {
+            headers
+                .apply_for_provider(http.post("https://example.test"), provider)
+                .build()
+                .expect("request builds")
+        };
+
+        let go = request(ModelProvider::OpenCodeGo);
+        assert_eq!(
+            go.headers()
+                .get("x-opencode-session")
+                .and_then(|value| value.to_str().ok()),
+            Some("fork-affinity")
+        );
+        let fireworks = request(ModelProvider::Fireworks);
+        assert_eq!(
+            fireworks
+                .headers()
+                .get("x-session-affinity")
+                .and_then(|value| value.to_str().ok()),
+            Some("fork-affinity")
+        );
+        let runinfra = request(ModelProvider::Runinfra);
+        assert_eq!(
+            runinfra
+                .headers()
+                .get("x-session-id")
+                .and_then(|value| value.to_str().ok()),
+            Some("fork-affinity")
+        );
+        let xai = request(ModelProvider::Xai);
+        assert_eq!(
+            xai.headers()
+                .get("x-grok-conv-id")
+                .and_then(|value| value.to_str().ok()),
+            Some("fork-affinity")
+        );
+        assert!(go.headers().get("x-session-affinity").is_none());
+        assert!(fireworks.headers().get("x-opencode-session").is_none());
+        assert!(xai.headers().get("session-id").is_none());
+
+        // A labeled auxiliary conversation keeps its own id; it rides the
+        // parent cache through the body `prompt_cache_key` instead.
+        let side_question = GrokRequestHeaders {
+            conv_id: "btw-1",
+            ..headers
+        };
+        let side_question = side_question
+            .apply_for_provider(http.post("https://example.test"), ModelProvider::Xai)
+            .build()
+            .expect("request builds");
+        assert_eq!(
+            side_question
+                .headers()
+                .get("x-grok-conv-id")
+                .and_then(|value| value.to_str().ok()),
+            Some("btw-1")
+        );
     }
 
     #[test]
@@ -7334,6 +7680,30 @@ mod tests {
             client.google_ai_studio_endpoint("models/gemini-2.5-pro", true),
             "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse"
         );
+        assert_eq!(
+            client.google_cached_contents_endpoint(),
+            "https://generativelanguage.googleapis.com/v1beta/cachedContents"
+        );
+    }
+
+    #[test]
+    fn google_cached_content_create_fills_missing_model_from_client_defaults() {
+        let mut request =
+            ConversationRequest::from_items(vec![xai_grok_sampling_types::ConversationItem::user(
+                "hi",
+            )]);
+        apply_google_cached_content_client_model(&mut request, "gemini-3-flash");
+        let body =
+            xai_grok_sampling_types::conversation::cached_contents_create_request_from_conversation(
+                &request,
+                "3600s",
+                "gemini-3-flash",
+            );
+        assert_eq!(body.model, "models/gemini-3-flash");
+
+        request.model = Some("gemini-3.6-flash".to_owned());
+        apply_google_cached_content_client_model(&mut request, "gemini-3-flash");
+        assert_eq!(request.model.as_deref(), Some("gemini-3.6-flash"));
     }
 
     #[test]

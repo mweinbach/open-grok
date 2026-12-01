@@ -679,6 +679,7 @@ mod tests {
                 id: "inherited-pending-call".into(),
                 name: "run_terminal_command".to_owned(),
                 arguments: "{}".into(),
+                thought_signature: None,
             }]),
             ConversationItem::tool_result("inherited-direct-result", "exit: 0"),
             ConversationItem::custom_tool_output(CustomToolOutputItem::text(
