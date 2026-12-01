@@ -802,6 +802,12 @@ mod tests {
                     assert_eq!(request["reasoning"]["effort"], "max");
                     assert!(request["reasoning"].get("summary").is_none());
                 }
+                ModelProvider::Kimi => {
+                    assert_eq!(request["input"], original["input"]);
+                    assert_eq!(request["store"], false);
+                    assert_eq!(request["reasoning"]["effort"], "max");
+                    assert!(request["reasoning"].get("summary").is_none());
+                }
                 ModelProvider::DeepSeek => {
                     assert_eq!(request["input"], original["input"]);
                     assert_eq!(request["reasoning"]["effort"], "max");
@@ -810,6 +816,11 @@ mod tests {
                 ModelProvider::Meta => {
                     assert_eq!(request["input"], original["input"]);
                     assert_eq!(request["reasoning"]["effort"], "xhigh");
+                    assert!(request["reasoning"].get("summary").is_none());
+                }
+                ModelProvider::OpenCodeGo => {
+                    assert_eq!(request["input"], original["input"]);
+                    assert_eq!(request["reasoning"]["effort"], "max");
                     assert!(request["reasoning"].get("summary").is_none());
                 }
                 ModelProvider::Custom => {

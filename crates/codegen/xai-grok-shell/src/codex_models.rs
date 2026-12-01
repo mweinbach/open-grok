@@ -22,8 +22,9 @@ use std::sync::Arc;
 use std::time::Duration;
 use url::Url;
 use xai_grok_sampling_types::{
-    ApiBackend, ModelProvider, ModelServiceTier, ReasoningEffort, ReasoningEffortOption,
-    ReasoningSummary, SERVICE_TIER_FAST_NAME, SERVICE_TIER_FAST_REQUEST_VALUE, ToolMode,
+    ApiBackend, ModelProvider, ModelServiceTier, ModelWireCapabilities, ReasoningEffort,
+    ReasoningEffortOption, ReasoningSummary, RemoteCompactionKind, SERVICE_TIER_FAST_NAME,
+    SERVICE_TIER_FAST_REQUEST_VALUE, ToolMode, ToolSearchCapability,
 };
 use xai_tool_types::SubagentContextMode;
 
@@ -36,10 +37,6 @@ const CODEX_MODELS_CACHE_TTL: Duration = Duration::from_secs(300);
 const CODEX_MODELS_REFRESH_TIMEOUT: Duration = Duration::from_secs(5);
 const REFRESH_TIMED_OUT: &str = "Codex models refresh timed out";
 const DEFAULT_EFFECTIVE_CONTEXT_WINDOW_PERCENT: i64 = 95;
-
-const fn default_true() -> bool {
-    true
-}
 
 /// Full build version used in Codex request headers.
 pub(crate) fn codex_client_version() -> Version {
@@ -98,6 +95,29 @@ pub(crate) struct CodexCatalogModel {
     /// projection. Needed because upstream clamps against the raw window.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     resolved_context_window: Option<i64>,
+    /// Whether this model accepts `detail: "original"` on `input_image` parts
+    /// (openai/codex#41856).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) supports_image_detail_original: Option<bool>,
+    /// Whether this model advertises OpenAI Responses native `tool_search` /
+    /// deferred tool loading.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) supports_tool_search: Option<bool>,
+    /// Whether upstream codex-rs prefers Responses WebSocket transport.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) prefer_websockets: Option<bool>,
+    /// Whether the model advertises parallel tool call support.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) supports_parallel_tool_calls: Option<bool>,
+    /// Whether the model supports experimental context features.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) supports_experimental_context: Option<bool>,
+    /// Optional upstream reasoning summary format identifier.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) reasoning_summary_format: Option<String>,
+    /// Optional upstream truncation policy descriptor (forward-compatible).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) truncation_policy: Option<serde_json::Value>,
     pub(crate) entry: ModelEntry,
 }
 
@@ -215,8 +235,11 @@ struct CodexWireModel {
     supported_reasoning_levels: Vec<CodexWireReasoningLevel>,
     /// Whether the model accepts the Responses `reasoning.summary` member.
     /// Older catalogs omitted this field and Codex defaults it to supported.
-    #[serde(default = "default_true")]
-    supports_reasoning_summary_parameter: bool,
+    #[serde(default)]
+    supports_reasoning_summary_parameter: Option<bool>,
+    /// Upstream alias used in newer codex-rs `/models` payloads.
+    #[serde(default)]
+    supports_reasoning_summaries: Option<bool>,
     /// Model-selected summary detail. Missing values default to `detailed` so
     /// supported Codex models expose useful reasoning summaries by default.
     #[serde(default)]
@@ -232,6 +255,8 @@ struct CodexWireModel {
     #[serde(default)]
     max_context_window: Option<i64>,
     #[serde(default)]
+    max_output_tokens: Option<i64>,
+    #[serde(default)]
     auto_compact_token_limit: Option<i64>,
     #[serde(default)]
     comp_hash: Option<String>,
@@ -239,6 +264,20 @@ struct CodexWireModel {
     effective_context_window_percent: i64,
     #[serde(default)]
     supports_search_tool: bool,
+    #[serde(default)]
+    supports_image_detail_original: Option<bool>,
+    #[serde(default)]
+    supports_tool_search: Option<bool>,
+    #[serde(default)]
+    prefer_websockets: Option<bool>,
+    #[serde(default)]
+    supports_parallel_tool_calls: Option<bool>,
+    #[serde(default)]
+    supports_experimental_context: Option<bool>,
+    #[serde(default)]
+    reasoning_summary_format: Option<String>,
+    #[serde(default)]
+    truncation_policy: Option<serde_json::Value>,
     #[serde(default)]
     tool_mode: Option<String>,
     /// Optional server-selected subagent context default (`"fresh"` /
@@ -686,6 +725,22 @@ impl CodexModelsClient {
             },
         };
         info.codex_multi_agent_v2 = wire.multi_agent_version.as_deref() == Some("v2");
+        let mut input_modalities = Vec::new();
+        for modality in wire.input_modalities {
+            let normalized = modality.trim().to_ascii_lowercase();
+            if !normalized.is_empty() && !input_modalities.contains(&normalized) {
+                input_modalities.push(normalized);
+            }
+        }
+        let accepts_images = if !input_modalities.is_empty() {
+            Some(input_modalities.iter().any(|modality| modality == "image"))
+        } else if is_text_only_codex_slug(slug) {
+            input_modalities.push("text".to_owned());
+            Some(false)
+        } else {
+            None
+        };
+
         let positive = |value: Option<i64>| {
             value
                 .and_then(|value| u64::try_from(value).ok())
@@ -712,10 +767,19 @@ impl CodexModelsClient {
             upgrade: wire.upgrade,
             model_messages: wire.model_messages.unwrap_or_default(),
             support_verbosity: wire.support_verbosity,
-            default_verbosity: wire.default_verbosity,
-            input_modalities: wire.input_modalities,
+            default_verbosity: wire
+                .default_verbosity
+                .map(|value| value.trim().to_ascii_lowercase())
+                .filter(|value| !value.is_empty()),
+            input_modalities: input_modalities.clone(),
             ..Default::default()
         };
+        info.input_modalities = input_modalities;
+        info.accepts_images = accepts_images;
+        info.max_completion_tokens = wire
+            .max_output_tokens
+            .and_then(|value| u32::try_from(value).ok())
+            .filter(|value| *value > 0);
         info.use_responses_lite = wire.use_responses_lite;
         info.experimental_supported_tools = wire.experimental_supported_tools;
         info.apply_patch_tool_type = wire.apply_patch_tool_type;
@@ -733,7 +797,10 @@ impl CodexModelsClient {
         }
         info.supported_in_api = false;
         info.supports_backend_search = wire.supports_search_tool;
-        info.supports_reasoning_summary_parameter = wire.supports_reasoning_summary_parameter;
+        info.supports_reasoning_summary_parameter = wire
+            .supports_reasoning_summary_parameter
+            .or(wire.supports_reasoning_summaries)
+            .unwrap_or(true);
         info.default_reasoning_summary = wire.default_reasoning_summary;
 
         let resolved_context_window = wire.context_window.or(wire.max_context_window);
@@ -788,30 +855,60 @@ impl CodexModelsClient {
             info.reasoning_efforts = reasoning_efforts;
         }
 
-        let mut service_tiers: Vec<ModelServiceTier> = wire
-            .service_tiers
-            .into_iter()
-            .filter_map(|tier| {
-                let id = tier.id.trim().to_owned();
-                if id.is_empty() {
-                    return None;
-                }
-                let name = if tier.name.trim().is_empty() {
-                    id.clone()
+        let supports_temperature = if !info.reasoning_efforts.is_empty()
+            && !info
+                .reasoning_efforts
+                .iter()
+                .any(|option| option.value == ReasoningEffort::None)
+        {
+            Some(false)
+        } else {
+            None
+        };
+        info.supports_temperature = supports_temperature;
+        info.wire_capabilities = ModelWireCapabilities {
+            supports_encrypted_reasoning: Some(true),
+            supports_temperature,
+            supports_structured_outputs: Some(true),
+            supports_prompt_cache_key: Some(true),
+            tool_search: wire.supports_tool_search.map(|supported| {
+                if supported {
+                    ToolSearchCapability::OpenAiResponsesToolSearch
                 } else {
-                    tier.name.trim().to_owned()
-                };
-                let description = {
-                    let d = tier.description.trim();
-                    (!d.is_empty()).then(|| d.to_owned())
-                };
-                Some(ModelServiceTier {
-                    id,
-                    name,
-                    description,
-                })
-            })
-            .collect();
+                    ToolSearchCapability::ClientSideOnly
+                }
+            }),
+            remote_compaction: Some(RemoteCompactionKind::CodexResponses),
+            canonical_model_id: (catalog_id != slug).then(|| slug.to_owned()),
+            input_modalities: info.input_modalities.clone(),
+            ..Default::default()
+        };
+
+        let mut service_tiers: Vec<ModelServiceTier> = Vec::new();
+        for tier in wire.service_tiers {
+            let id = tier.id.trim().to_owned();
+            if id.is_empty()
+                || service_tiers
+                    .iter()
+                    .any(|existing| existing.id.eq_ignore_ascii_case(&id))
+            {
+                continue;
+            }
+            let name = if tier.name.trim().is_empty() {
+                id.clone()
+            } else {
+                tier.name.trim().to_owned()
+            };
+            let description = {
+                let d = tier.description.trim();
+                (!d.is_empty()).then(|| d.to_owned())
+            };
+            service_tiers.push(ModelServiceTier {
+                id,
+                name,
+                description,
+            });
+        }
         // Legacy catalogs advertise Fast via additional_speed_tiers without a
         // full service_tiers entry.
         let has_legacy_fast = wire
@@ -830,12 +927,24 @@ impl CodexModelsClient {
         let _ = wire.default_service_tier;
         info.service_tiers = service_tiers;
 
+        let reasoning_summary_format = wire
+            .reasoning_summary_format
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty());
+
         Some(CodexCatalogModel {
             priority: wire.priority,
             visibility: wire.visibility,
             auto_compact_token_limit: wire.auto_compact_token_limit,
             comp_hash: wire.comp_hash,
             resolved_context_window,
+            supports_image_detail_original: wire.supports_image_detail_original,
+            supports_tool_search: wire.supports_tool_search,
+            prefer_websockets: wire.prefer_websockets,
+            supports_parallel_tool_calls: wire.supports_parallel_tool_calls,
+            supports_experimental_context: wire.supports_experimental_context,
+            reasoning_summary_format,
+            truncation_policy: wire.truncation_policy,
             entry: ModelEntry {
                 info,
                 api_key: None,
@@ -1007,6 +1116,18 @@ fn parse_tool_mode(value: Option<&str>) -> Result<Option<ToolMode>, String> {
         Some(value) => Err(value.to_owned()),
         None => Ok(None),
     }
+}
+
+/// Fallback classifier for known text-only Codex models (such as
+/// `gpt-5.3-codex-spark`) when a catalog omits `input_modalities`. Explicit
+/// non-empty `input_modalities` from the catalog always takes precedence.
+fn is_text_only_codex_slug(slug: &str) -> bool {
+    let lower = slug.trim().to_ascii_lowercase();
+    let base = lower.rsplit(['/', ':']).next().unwrap_or(lower.as_str());
+    base == "gpt-5.3-codex-spark"
+        || base.starts_with("gpt-5.3-codex-spark-")
+        || base == "codex-spark"
+        || base.starts_with("codex-spark-")
 }
 
 /// Parse a wire `subagent_context_default` value. Unlike [`parse_tool_mode`],
@@ -2136,5 +2257,186 @@ mod tests {
             "0.167.0-alpha.3+build"
         );
         assert!(parse_client_version("not-a-version").is_err());
+    }
+
+    #[test]
+    fn parses_rich_catalog_capabilities_modalities_and_cache_round_trip() {
+        let temp = tempfile::tempdir().unwrap();
+        let client = test_client(
+            &temp,
+            "https://chatgpt.example/codex".to_owned(),
+            DEFAULT_CODEX_CLIENT_VERSION,
+            Duration::from_secs(300),
+            auth_source(credentials("token", "workspace-1", false)),
+        );
+        let wire: CodexWireModel = serde_json::from_value(json!({
+            "slug": "gpt-6.2-astra",
+            "display_name": "GPT-6.2 Astra",
+            "visibility": "list",
+            "context_window": 400000,
+            "max_context_window": 1000000,
+            "max_output_tokens": 65536,
+            "effective_context_window_percent": 95,
+            "input_modalities": ["Text", "Image", "pdf", "text"],
+            "supports_reasoning_summaries": false,
+            "supports_image_detail_original": true,
+            "supports_tool_search": true,
+            "prefer_websockets": true,
+            "supports_parallel_tool_calls": true,
+            "supports_experimental_context": true,
+            "reasoning_summary_format": " experimental ",
+            "truncation_policy": {"mode": "tokens", "limit": 10000},
+            "supported_reasoning_levels": [
+                {"effort": "low", "description": "Fast"},
+                {"effort": "medium", "description": "Balanced"},
+                {"effort": "high", "description": "Deep"},
+                {"effort": "xhigh", "description": "Extra deep"}
+            ],
+            "default_reasoning_level": "medium",
+            "service_tiers": [
+                {"id": "priority", "name": "Fast", "description": "2x speed"},
+                {"id": "PRIORITY", "name": "Duplicate Fast"},
+                {"id": "flex", "name": "Flex", "description": "Lower cost"}
+            ],
+            "upgrade": {
+                "model": "gpt-6.3-astra",
+                "migration_markdown": "Upgrade notice",
+                "retirement_at": "2027-01-01T00:00:00Z"
+            }
+        }))
+        .unwrap();
+
+        let converted = client.convert_model(wire).unwrap();
+        let restored: CodexCatalogModel =
+            serde_json::from_value(serde_json::to_value(&converted).unwrap()).unwrap();
+        let info = &restored.entry.info;
+
+        assert_eq!(info.context_window.get(), 380_000);
+        assert_eq!(info.max_completion_tokens, Some(65_536));
+        assert_eq!(info.input_modalities, vec!["text", "image", "pdf"]);
+        assert_eq!(
+            info.codex_model.input_modalities,
+            vec!["text", "image", "pdf"]
+        );
+        assert_eq!(
+            info.wire_capabilities.input_modalities,
+            vec!["text", "image", "pdf"]
+        );
+        assert_eq!(info.accepts_images, Some(true));
+        assert!(info.accepts_images("gpt-6.2-astra"));
+        assert!(!info.supports_reasoning_summary_parameter);
+        assert_eq!(info.supports_temperature, Some(false));
+        assert_eq!(info.wire_capabilities.supports_temperature, Some(false));
+        assert_eq!(
+            info.wire_capabilities.supports_encrypted_reasoning,
+            Some(true)
+        );
+        assert_eq!(
+            info.wire_capabilities.supports_structured_outputs,
+            Some(true)
+        );
+        assert_eq!(info.wire_capabilities.supports_prompt_cache_key, Some(true));
+        assert_eq!(
+            info.wire_capabilities.tool_search,
+            Some(ToolSearchCapability::OpenAiResponsesToolSearch)
+        );
+        assert_eq!(
+            info.wire_capabilities.remote_compaction,
+            Some(RemoteCompactionKind::CodexResponses)
+        );
+        assert_eq!(restored.supports_image_detail_original, Some(true));
+        assert_eq!(restored.supports_tool_search, Some(true));
+        assert_eq!(restored.prefer_websockets, Some(true));
+        assert_eq!(restored.supports_parallel_tool_calls, Some(true));
+        assert_eq!(restored.supports_experimental_context, Some(true));
+        assert_eq!(
+            restored.reasoning_summary_format.as_deref(),
+            Some("experimental")
+        );
+        assert_eq!(
+            restored.truncation_policy,
+            Some(json!({"mode": "tokens", "limit": 10000}))
+        );
+        assert_eq!(info.service_tiers.len(), 2);
+        assert_eq!(info.service_tiers[0].id, "priority");
+        assert_eq!(info.service_tiers[1].id, "flex");
+        assert_eq!(
+            info.codex_model
+                .upgrade
+                .as_ref()
+                .map(|upgrade| upgrade.model.as_str()),
+            Some("gpt-6.3-astra")
+        );
+    }
+
+    #[test]
+    fn text_only_codex_models_set_accepts_images_false_and_catalog_modalities_win() {
+        let temp = tempfile::tempdir().unwrap();
+        let client = test_client(
+            &temp,
+            "https://chatgpt.example/codex".to_owned(),
+            DEFAULT_CODEX_CLIENT_VERSION,
+            Duration::from_secs(300),
+            auth_source(credentials("token", "workspace-1", false)),
+        );
+        let convert = |value: serde_json::Value| {
+            let wire: CodexWireModel = serde_json::from_value(value).unwrap();
+            client.convert_model(wire).unwrap()
+        };
+
+        // Explicit text-only input_modalities from catalog sets accepts_images = Some(false).
+        let text_only = convert(json!({
+            "slug": "gpt-5.3-codex-spark",
+            "display_name": "GPT-5.3 Codex Spark",
+            "visibility": "list",
+            "input_modalities": ["text"],
+            "supports_tool_search": false,
+            "supported_reasoning_levels": [{"effort": "none"}, {"effort": "low"}]
+        }));
+        assert_eq!(text_only.entry.info.input_modalities, vec!["text"]);
+        assert_eq!(text_only.entry.info.accepts_images, Some(false));
+        assert!(!text_only.entry.info.accepts_images("gpt-5.3-codex-spark"));
+        assert_eq!(text_only.entry.info.supports_temperature, None);
+        assert_eq!(
+            text_only.entry.info.wire_capabilities.tool_search,
+            Some(ToolSearchCapability::ClientSideOnly)
+        );
+
+        // Even when a catalog omits input_modalities, gpt-5.3-codex-spark defaults to text-only.
+        let spark_no_modalities = convert(json!({
+            "slug": "gpt-5.3-codex-spark",
+            "display_name": "GPT-5.3 Codex Spark",
+            "visibility": "list"
+        }));
+        assert_eq!(
+            spark_no_modalities.entry.info.input_modalities,
+            vec!["text"]
+        );
+        assert_eq!(spark_no_modalities.entry.info.accepts_images, Some(false));
+        assert!(
+            !spark_no_modalities
+                .entry
+                .info
+                .accepts_images("gpt-5.3-codex-spark")
+        );
+
+        // Explicit catalog modalities always win over the slug fallback.
+        let spark_multimodal = convert(json!({
+            "slug": "gpt-5.3-codex-spark",
+            "display_name": "GPT-5.3 Codex Spark Vision",
+            "visibility": "list",
+            "input_modalities": ["text", "image"]
+        }));
+        assert_eq!(
+            spark_multimodal.entry.info.input_modalities,
+            vec!["text", "image"]
+        );
+        assert_eq!(spark_multimodal.entry.info.accepts_images, Some(true));
+        assert!(
+            spark_multimodal
+                .entry
+                .info
+                .accepts_images("gpt-5.3-codex-spark")
+        );
     }
 }

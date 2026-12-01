@@ -43,6 +43,46 @@ fn review_needs_approval(output: &str) -> bool {
         .is_none_or(|value| value.get("risk").and_then(serde_json::Value::as_str) != Some("low"))
 }
 
+/// Resolve the Responses `reasoning.effort` for a Codex Guardian review call.
+///
+/// Never sends local-only `Ultra` over the wire, and when the catalog
+/// advertises `supported_reasoning_efforts`, clamps unsupported values (such as
+/// `none` / `minimal` on GPT-6.1/6.2 or `low` on Astra models that start at
+/// `xhigh`) onto the lightest advertised non-`Ultra` effort.
+fn resolve_guardian_reasoning_effort(
+    requested: Option<&str>,
+    metadata: &CodexModelMetadata,
+) -> Option<ReasoningEffort> {
+    let parsed = requested
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .and_then(|value| value.parse::<ReasoningEffort>().ok())
+        .filter(|value| *value != ReasoningEffort::Ultra);
+    let supported = &metadata.supported_reasoning_efforts;
+    if supported.is_empty() {
+        return parsed.or(Some(ReasoningEffort::Low));
+    }
+    if let Some(effort) = parsed
+        && supported.contains(&effort)
+    {
+        return Some(effort);
+    }
+    for candidate in [
+        ReasoningEffort::Low,
+        ReasoningEffort::Minimal,
+        ReasoningEffort::Medium,
+        ReasoningEffort::High,
+        ReasoningEffort::Xhigh,
+        ReasoningEffort::Max,
+        ReasoningEffort::None,
+    ] {
+        if supported.contains(&candidate) {
+            return Some(candidate);
+        }
+    }
+    Some(ReasoningEffort::Low)
+}
+
 impl SessionActor {
     pub(super) async fn codex_guardian_ask(
         &self,
@@ -66,12 +106,16 @@ impl SessionActor {
                 .await
                 .ok_or_else(|| anyhow::anyhow!("review route unavailable"))?;
             // Resolve exactly this provider route. Review never inherits the main
-            // actor's tools, persistent mode, or a different provider's bearer.
+            // actor's tools, persistent mode, sampling temperature, permissions
+            // metadata, or a different provider's bearer.
             if config.provider != xai_grok_sampling_types::ModelProvider::Codex {
                 anyhow::bail!("review route changed provider");
             }
             config.codex_model.persistent_mode = false;
             config.codex_multi_agent_v2 = false;
+            config.codex_permissions = None;
+            config.temperature = None;
+            config.top_p = None;
             let model = config.model.clone();
             let context_window = config.context_window;
             let client = xai_grok_sampler::SamplingClient::new(config)?;
@@ -105,12 +149,10 @@ impl SessionActor {
             let request = ConversationRequest {
                 items,
                 model: Some(model),
-                reasoning_effort: guardian
-                    .reasoning_effort
-                    .as_deref()
-                    .and_then(|value| value.parse::<ReasoningEffort>().ok())
-                    .filter(|value| *value != ReasoningEffort::Ultra)
-                    .or(Some(ReasoningEffort::Low)),
+                reasoning_effort: resolve_guardian_reasoning_effort(
+                    guardian.reasoning_effort.as_deref(),
+                    metadata,
+                ),
                 max_output_tokens: Some(1024),
                 json_schema: Some(
                     serde_json::json!({"type":"object", "properties":{"risk":{"type":"string","enum":["high","low"]},"reason":{"type":"string"}},"required":["risk","reason"],"additionalProperties":false}),
@@ -193,6 +235,85 @@ mod tests {
                 }
             )
             .is_none()
+        );
+    }
+
+    #[test]
+    fn guardian_reasoning_effort_respects_catalog_supported_levels_and_forbids_ultra() {
+        let empty = CodexModelMetadata::default();
+        assert_eq!(
+            resolve_guardian_reasoning_effort(None, &empty),
+            Some(ReasoningEffort::Low)
+        );
+        assert_eq!(
+            resolve_guardian_reasoning_effort(Some("medium"), &empty),
+            Some(ReasoningEffort::Medium)
+        );
+        assert_eq!(
+            resolve_guardian_reasoning_effort(Some("ultra"), &empty),
+            Some(ReasoningEffort::Low)
+        );
+
+        let sol = CodexModelMetadata {
+            supported_reasoning_efforts: vec![
+                ReasoningEffort::Low,
+                ReasoningEffort::Medium,
+                ReasoningEffort::High,
+                ReasoningEffort::Xhigh,
+                ReasoningEffort::Max,
+                ReasoningEffort::Ultra,
+            ],
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_guardian_reasoning_effort(Some("none"), &sol),
+            Some(ReasoningEffort::Low)
+        );
+        assert_eq!(
+            resolve_guardian_reasoning_effort(Some("minimal"), &sol),
+            Some(ReasoningEffort::Low)
+        );
+        assert_eq!(
+            resolve_guardian_reasoning_effort(Some("ultra"), &sol),
+            Some(ReasoningEffort::Low)
+        );
+        assert_eq!(
+            resolve_guardian_reasoning_effort(Some("medium"), &sol),
+            Some(ReasoningEffort::Medium)
+        );
+
+        let astra = CodexModelMetadata {
+            supported_reasoning_efforts: vec![
+                ReasoningEffort::Xhigh,
+                ReasoningEffort::Max,
+                ReasoningEffort::Ultra,
+            ],
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_guardian_reasoning_effort(None, &astra),
+            Some(ReasoningEffort::Xhigh)
+        );
+        assert_eq!(
+            resolve_guardian_reasoning_effort(Some("low"), &astra),
+            Some(ReasoningEffort::Xhigh)
+        );
+
+        let supports_none = CodexModelMetadata {
+            supported_reasoning_efforts: vec![
+                ReasoningEffort::None,
+                ReasoningEffort::Low,
+                ReasoningEffort::Medium,
+            ],
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_guardian_reasoning_effort(Some("none"), &supports_none),
+            Some(ReasoningEffort::None)
+        );
+        assert_eq!(
+            resolve_guardian_reasoning_effort(None, &supports_none),
+            Some(ReasoningEffort::Low)
         );
     }
 }

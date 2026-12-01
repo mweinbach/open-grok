@@ -704,14 +704,28 @@ pub(crate) const DEFAULT_CONTEXT_WINDOW: u64 = 256_000;
 struct ModelsResponse {
     data: Vec<serde_json::Value>,
 }
+#[derive(Debug, Deserialize)]
+struct LanguageModelsResponse {
+    models: Vec<serde_json::Value>,
+}
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum EndpointAuth {
     ApiKey,
     Session,
 }
+#[derive(Debug, Clone, Copy, Default)]
+struct ModelParseOptions {
+    /// True when discovering models directly from xAI's public inference API
+    /// (`ModelFetchAuth::ApiKey` or an explicit `*.x.ai` `models_base_url`),
+    /// where `/v1/language-models` and `/v1/models` omit Open Grok proxy fields
+    /// such as `api_backend`, `supports_backend_search`, and `service_tiers`.
+    direct_xai_api: bool,
+}
 struct ListModelsEndpoint {
     url: String,
+    language_models_url: Option<String>,
     auth: EndpointAuth,
+    direct_xai_api: bool,
 }
 /// The `/v1/models` URL [`fetch_models_blocking`] hits for this
 /// endpoints/auth shape. Doubles as the models disk-cache origin key: cached
@@ -724,34 +738,177 @@ pub(crate) fn models_list_url(
 ) -> String {
     ListModelsEndpoint::from_endpoints(endpoints, fetch_auth).url
 }
+fn derive_language_models_url(models_url: &str) -> Option<String> {
+    models_url
+        .trim_end_matches('/')
+        .strip_suffix("/models")
+        .map(|prefix| format!("{prefix}/language-models"))
+}
 impl ListModelsEndpoint {
     fn from_endpoints(
         endpoints: &crate::agent::config::EndpointsConfig,
         fetch_auth: crate::agent::models::ModelFetchAuth,
     ) -> Self {
         if endpoints.has_custom_endpoint() {
+            let url = endpoints.resolve_models_list_url();
+            let direct_xai_api = endpoints.models_list_url.is_none()
+                && crate::util::is_xai_api_url(&url)
+                && !crate::util::is_cli_chat_proxy_url(&url);
+            let language_models_url = direct_xai_api
+                .then(|| derive_language_models_url(&url))
+                .flatten();
             Self {
-                url: endpoints.resolve_models_list_url(),
+                url,
+                language_models_url,
                 auth: EndpointAuth::ApiKey,
+                direct_xai_api,
             }
         } else if fetch_auth == crate::agent::models::ModelFetchAuth::ApiKey {
+            let base = endpoints.xai_api_base_url.trim_end_matches('/');
             Self {
-                url: format!("{}/models", endpoints.xai_api_base_url),
+                url: format!("{base}/models"),
+                language_models_url: Some(format!("{base}/language-models")),
                 auth: EndpointAuth::ApiKey,
+                direct_xai_api: true,
             }
         } else {
             Self {
                 url: endpoints.resolve_models_list_url(),
+                language_models_url: None,
                 auth: EndpointAuth::Session,
+                direct_xai_api: false,
             }
         }
     }
 }
-/// Fetch models from an OpenAI-compatible `/v1/models` endpoint.
+/// Fetch models from an OpenAI-compatible `/v1/models` endpoint (enriching
+/// with `/v1/language-models` on direct xAI API routes).
 /// Fetch result: model entries + optional etag from response.
 pub struct FetchModelsResult {
     pub models: Vec<crate::agent::config::ModelEntryConfig>,
     pub etag: Option<String>,
+}
+fn remote_model_lookup_key(value: &serde_json::Value) -> Option<String> {
+    let obj = value.as_object()?;
+    get_string(obj, "id")
+        .or_else(|| get_string(obj, "model"))
+        .or_else(|| get_string(obj, "modelId"))
+}
+/// Merge rich `/v1/language-models` metadata (modalities, pricing, capabilities)
+/// with `/v1/models` fields (`context_length`, `max_completion_tokens`, etc.).
+/// Non-null fields from `/v1/language-models` win; missing/null keys are filled
+/// from `/v1/models` (including nested `capabilities` keys).
+fn merge_xai_language_and_list_model(
+    language_model: serde_json::Value,
+    list_model: Option<&serde_json::Value>,
+) -> serde_json::Value {
+    let serde_json::Value::Object(mut merged) = language_model else {
+        return language_model;
+    };
+    if let Some(serde_json::Value::Object(list_obj)) = list_model {
+        for (key, value) in list_obj {
+            if value.is_null() {
+                continue;
+            }
+            if key == "capabilities"
+                && let Some(serde_json::Value::Object(merged_caps)) = merged.get_mut("capabilities")
+                && let Some(list_caps) = value.as_object()
+            {
+                for (cap_key, cap_val) in list_caps {
+                    if !cap_val.is_null()
+                        && merged_caps
+                            .get(cap_key)
+                            .is_none_or(serde_json::Value::is_null)
+                    {
+                        merged_caps.insert(cap_key.clone(), cap_val.clone());
+                    }
+                }
+                continue;
+            }
+            if merged.get(key).is_none_or(serde_json::Value::is_null) {
+                merged.insert(key.clone(), value.clone());
+            }
+        }
+    }
+    serde_json::Value::Object(merged)
+}
+/// Returns `true` for image-, video-, audio-, or embedding-only models that
+/// cannot serve chat completions/responses.
+///
+/// Prefers wire `output_modalities` metadata first; falls back to known xAI
+/// media/embedding slug families only on direct xAI `/v1/models` discovery when
+/// modality metadata is absent.
+fn is_non_chat_model_value(value: &serde_json::Value, direct_xai_api: bool) -> bool {
+    let Some(obj) = value.as_object() else {
+        return false;
+    };
+    let meta = obj.get("_meta").and_then(|v| v.as_object());
+    if let Some(outputs) = get_normalized_string_list(obj, "outputModalities")
+        .or_else(|| get_normalized_string_list(obj, "output_modalities"))
+        .or_else(|| meta.and_then(|m| get_normalized_string_list(m, "outputModalities")))
+        .or_else(|| meta.and_then(|m| get_normalized_string_list(m, "output_modalities")))
+        && !outputs.is_empty()
+    {
+        return !outputs.iter().any(|m| m.eq_ignore_ascii_case("text"));
+    }
+    if matches!(
+        obj.get("object").and_then(|v| v.as_str()),
+        Some("image_model" | "video_model" | "embedding_model")
+    ) {
+        return true;
+    }
+    if !direct_xai_api {
+        return false;
+    }
+    let Some(raw_id) = get_string(obj, "model")
+        .or_else(|| get_string(obj, "modelId"))
+        .or_else(|| get_string(obj, "id"))
+    else {
+        return false;
+    };
+    let trimmed = raw_id.trim();
+    let slug = trimmed
+        .rsplit(['/', ':'])
+        .next()
+        .unwrap_or(trimmed)
+        .to_ascii_lowercase();
+    slug.starts_with("grok-imagine")
+        || slug.ends_with("-image")
+        || slug.contains("-image-")
+        || slug.ends_with("-video")
+        || slug.contains("-video-")
+        || slug.ends_with("-tts")
+        || slug.contains("-tts-")
+        || slug.starts_with("tts-")
+        || slug.starts_with("text-embedding")
+        || slug.contains("-embedding")
+        || slug.ends_with("-embed")
+}
+fn parse_models_values(
+    values: Vec<serde_json::Value>,
+    inference_base_url: &str,
+    options: ModelParseOptions,
+) -> Vec<crate::agent::config::ModelEntryConfig> {
+    let mut models = Vec::with_capacity(values.len());
+    for (idx, value) in values.into_iter().enumerate() {
+        if is_non_chat_model_value(&value, options.direct_xai_api) {
+            tracing::debug!(
+                model_id = ?remote_model_lookup_key(&value),
+                "Skipping non-chat model from remote catalog"
+            );
+            continue;
+        }
+        match parse_remote_model_value_with_options(&value, inference_base_url, options) {
+            Some(model) => models.push(model),
+            None => {
+                tracing::warn!(
+                    "Skipping model at index {}: missing required field ('model' or 'context_window') or invalid types",
+                    idx
+                )
+            }
+        }
+    }
+    models
 }
 pub(crate) fn fetch_models_blocking(
     endpoints: &crate::agent::config::EndpointsConfig,
@@ -761,39 +918,186 @@ pub(crate) fn fetch_models_blocking(
     let client = crate::http::shared_startup_blocking_client();
     let source = ListModelsEndpoint::from_endpoints(endpoints, fetch_auth);
     let inference_base_url = endpoints.resolve_inference_base_url();
-    tracing::info!("Fetching models from {}", source.url);
-    let mut request = client.get(&source.url);
-    match source.auth {
-        EndpointAuth::ApiKey => {
-            let api_key = crate::agent::auth_method::read_xai_api_key_env()
-                .or_else(|_| {
-                    auth.map(|a| a.key.clone())
-                        .ok_or(std::env::VarError::NotPresent)
-                })
-                .map_err(|_| {
-                    BackendError::Auth(
-                        "No API key for custom models endpoint. Set XAI_API_KEY.".into(),
-                    )
-                })?;
-            request = request.header("Authorization", format!("Bearer {}", api_key));
-        }
-        EndpointAuth::Session => {
-            let auth = auth.ok_or_else(|| {
-                BackendError::Auth("No auth credentials for cli-chat-proxy".into())
+    let parse_options = ModelParseOptions {
+        direct_xai_api: source.direct_xai_api,
+    };
+
+    if source.auth == EndpointAuth::ApiKey {
+        let api_key = crate::agent::auth_method::read_xai_api_key_env()
+            .or_else(|_| {
+                auth.map(|a| a.key.clone())
+                    .ok_or(std::env::VarError::NotPresent)
+            })
+            .map_err(|_| {
+                BackendError::Auth("No API key for custom models endpoint. Set XAI_API_KEY.".into())
             })?;
-            request = request
-                .header("Authorization", format!("Bearer {}", &auth.key))
-                .header("X-XAI-Token-Auth", "xai-grok-cli")
-                .header("x-userid", &auth.user_id)
-                .header("x-grok-client-version", xai_grok_version::version())
-                .header(
-                    crate::http::CLIENT_MODE_HEADER,
-                    crate::http::process_client_mode(),
-                );
-            if let Some(email) = &auth.email {
-                request = request.header("x-email", email);
+        let auth_header = format!("Bearer {api_key}");
+
+        // Direct xAI API: prefer `/v1/language-models` as the authoritative chat
+        // model catalog (carrying `input_modalities` / `output_modalities` and
+        // excluding `grok-imagine-*`), and merge `context_length` / capabilities
+        // from `/v1/models` when available. Gracefully fall back to `/v1/models`
+        // if `/v1/language-models` is unavailable (e.g. 404 on a proxy or mock).
+        if let Some(lang_url) = source.language_models_url.as_deref() {
+            tracing::info!("Fetching language models from {}", lang_url);
+            match client
+                .get(lang_url)
+                .header("Authorization", &auth_header)
+                .send()
+            {
+                Ok(resp) if resp.status() == reqwest::StatusCode::UNAUTHORIZED => {
+                    let body = resp.text().unwrap_or_default();
+                    tracing::warn!("Failed to fetch language models: 401 - {}", body);
+                    return Err(BackendError::RequestFailed { status: 401, body });
+                }
+                Ok(resp) if resp.status().is_success() => {
+                    let lang_etag = resp
+                        .headers()
+                        .get("etag")
+                        .and_then(|v| v.to_str().ok())
+                        .map(|s| s.to_string());
+                    match resp.json::<LanguageModelsResponse>() {
+                        Ok(lang_response) if !lang_response.models.is_empty() => {
+                            let (list_by_id, list_etag) = match client
+                                .get(&source.url)
+                                .header("Authorization", &auth_header)
+                                .send()
+                            {
+                                Ok(list_resp) if list_resp.status().is_success() => {
+                                    let etag = list_resp
+                                        .headers()
+                                        .get("etag")
+                                        .and_then(|v| v.to_str().ok())
+                                        .map(|s| s.to_string());
+                                    let map = list_resp
+                                        .json::<ModelsResponse>()
+                                        .map(|parsed| {
+                                            parsed
+                                                .data
+                                                .into_iter()
+                                                .filter_map(|entry| {
+                                                    let key = remote_model_lookup_key(&entry)?;
+                                                    Some((key, entry))
+                                                })
+                                                .collect::<std::collections::HashMap<_, _>>()
+                                        })
+                                        .unwrap_or_default();
+                                    (map, etag)
+                                }
+                                Ok(list_resp) => {
+                                    tracing::debug!(
+                                        status = list_resp.status().as_u16(),
+                                        url = %source.url,
+                                        "Optional /models enrichment unavailable; using /language-models only"
+                                    );
+                                    (std::collections::HashMap::new(), None)
+                                }
+                                Err(e) => {
+                                    tracing::debug!(
+                                        error = %e,
+                                        url = %source.url,
+                                        "Optional /models enrichment failed; using /language-models only"
+                                    );
+                                    (std::collections::HashMap::new(), None)
+                                }
+                            };
+                            let merged_values: Vec<serde_json::Value> = lang_response
+                                .models
+                                .into_iter()
+                                .map(|entry| {
+                                    let list_entry = remote_model_lookup_key(&entry)
+                                        .and_then(|key| list_by_id.get(&key));
+                                    merge_xai_language_and_list_model(entry, list_entry)
+                                })
+                                .collect();
+                            tracing::info!(
+                                "Fetched {} language models from {}",
+                                merged_values.len(),
+                                lang_url
+                            );
+                            let models = parse_models_values(
+                                merged_values,
+                                &inference_base_url,
+                                parse_options,
+                            );
+                            return Ok(FetchModelsResult {
+                                models,
+                                etag: lang_etag.or(list_etag),
+                            });
+                        }
+                        Ok(_) => {
+                            tracing::debug!(
+                                url = %lang_url,
+                                "/language-models returned empty list; falling back to /models"
+                            );
+                        }
+                        Err(e) => {
+                            tracing::debug!(
+                                error = %e,
+                                url = %lang_url,
+                                "Failed to parse /language-models response; falling back to /models"
+                            );
+                        }
+                    }
+                }
+                Ok(resp) => {
+                    tracing::debug!(
+                        status = resp.status().as_u16(),
+                        url = %lang_url,
+                        "/language-models unavailable; falling back to /models"
+                    );
+                }
+                Err(e) => {
+                    tracing::debug!(
+                        error = %e,
+                        url = %lang_url,
+                        "/language-models request failed; falling back to /models"
+                    );
+                }
             }
         }
+
+        tracing::info!("Fetching models from {}", source.url);
+        let response = client
+            .get(&source.url)
+            .header("Authorization", &auth_header)
+            .send()?;
+        if !response.status().is_success() {
+            let status = response.status().as_u16();
+            let body = response.text().unwrap_or_default();
+            tracing::warn!("Failed to fetch models: {} - {}", status, body);
+            return Err(BackendError::RequestFailed { status, body });
+        }
+        let etag = response
+            .headers()
+            .get("etag")
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.to_string());
+        let models_response: ModelsResponse = response.json()?;
+        tracing::info!(
+            "Fetched {} models from {}",
+            models_response.data.len(),
+            source.url
+        );
+        let models = parse_models_values(models_response.data, &inference_base_url, parse_options);
+        return Ok(FetchModelsResult { models, etag });
+    }
+
+    tracing::info!("Fetching models from {}", source.url);
+    let auth =
+        auth.ok_or_else(|| BackendError::Auth("No auth credentials for cli-chat-proxy".into()))?;
+    let mut request = client
+        .get(&source.url)
+        .header("Authorization", format!("Bearer {}", &auth.key))
+        .header("X-XAI-Token-Auth", "xai-grok-cli")
+        .header("x-userid", &auth.user_id)
+        .header("x-grok-client-version", xai_grok_version::version())
+        .header(
+            crate::http::CLIENT_MODE_HEADER,
+            crate::http::process_client_mode(),
+        );
+    if let Some(email) = &auth.email {
+        request = request.header("x-email", email);
     }
     let response = request.send()?;
     if !response.status().is_success() {
@@ -813,18 +1117,7 @@ pub(crate) fn fetch_models_blocking(
         models_response.data.len(),
         source.url
     );
-    let mut models = Vec::with_capacity(models_response.data.len());
-    for (idx, value) in models_response.data.into_iter().enumerate() {
-        match parse_remote_model_value(&value, &inference_base_url) {
-            Some(model) => models.push(model),
-            None => {
-                tracing::warn!(
-                    "Skipping model at index {}: missing required field ('model' or 'context_window') or invalid types",
-                    idx
-                )
-            }
-        }
-    }
+    let models = parse_models_values(models_response.data, &inference_base_url, parse_options);
     Ok(FetchModelsResult { models, etag })
 }
 /// Parse a single model entry from the /models-v2 response.
@@ -832,6 +1125,13 @@ pub(crate) fn fetch_models_blocking(
 pub(crate) fn parse_remote_model_value(
     value: &serde_json::Value,
     default_base_url: &str,
+) -> Option<crate::agent::config::ModelEntryConfig> {
+    parse_remote_model_value_with_options(value, default_base_url, ModelParseOptions::default())
+}
+fn parse_remote_model_value_with_options(
+    value: &serde_json::Value,
+    default_base_url: &str,
+    options: ModelParseOptions,
 ) -> Option<crate::agent::config::ModelEntryConfig> {
     let obj = value.as_object()?;
     let meta = obj.get("_meta").and_then(|v| v.as_object());
@@ -858,7 +1158,12 @@ pub(crate) fn parse_remote_model_value(
         .unwrap_or_default();
     let scalar = get_u64(obj, "contextWindow")
         .or_else(|| get_u64(obj, "context_window"))
+        .or_else(|| get_u64(obj, "contextLength"))
+        .or_else(|| get_u64(obj, "context_length"))
         .or_else(|| meta.and_then(|m| get_u64(m, "contextWindow")))
+        .or_else(|| meta.and_then(|m| get_u64(m, "context_window")))
+        .or_else(|| meta.and_then(|m| get_u64(m, "contextLength")))
+        .or_else(|| meta.and_then(|m| get_u64(m, "context_length")))
         .or_else(|| meta.and_then(|m| get_u64(m, "totalContextTokens")));
     let scalar = match scalar {
         Some(n) => Some(std::num::NonZeroU64::new(n)?),
@@ -878,11 +1183,6 @@ pub(crate) fn parse_remote_model_value(
         .or_else(|| meta.and_then(|m| get_string(m, "agentType")))
         .or_else(|| meta.and_then(|m| get_string(m, "agent_type")))
         .unwrap_or_else(crate::agent::config::default_agent_type);
-    let api_backend = match get_string(obj, "apiBackend").or_else(|| get_string(obj, "api_backend"))
-    {
-        Some(value) => serde_json::from_value(serde_json::Value::String(value)).ok()?,
-        None => crate::sampling::ApiBackend::default(),
-    };
     let provider = match get_string(obj, "provider")
         .or_else(|| get_string(obj, "modelProvider"))
         .or_else(|| get_string(obj, "model_provider"))
@@ -890,6 +1190,16 @@ pub(crate) fn parse_remote_model_value(
     {
         Some(value) => serde_json::from_value(serde_json::Value::String(value)).ok()?,
         None => xai_grok_sampling_types::ModelProvider::default(),
+    };
+    let api_backend = match get_string(obj, "apiBackend").or_else(|| get_string(obj, "api_backend"))
+    {
+        Some(value) => serde_json::from_value(serde_json::Value::String(value)).ok()?,
+        None if options.direct_xai_api
+            && provider == xai_grok_sampling_types::ModelProvider::Xai =>
+        {
+            provider.profile().preferred_backend
+        }
+        None => crate::sampling::ApiBackend::default(),
     };
     // Catalog serializers commonly emit a top-level `null` for an omitted
     // optional field while retaining the provider metadata in `_meta`. Treat
@@ -934,20 +1244,61 @@ pub(crate) fn parse_remote_model_value(
                 .and_then(parse_capabilities_reasoning_efforts)
         })
         .unwrap_or_default();
+    let input_modalities = get_normalized_string_list(obj, "inputModalities")
+        .or_else(|| get_normalized_string_list(obj, "input_modalities"))
+        .or_else(|| meta.and_then(|m| get_normalized_string_list(m, "inputModalities")))
+        .or_else(|| meta.and_then(|m| get_normalized_string_list(m, "input_modalities")))
+        .unwrap_or_default();
+    let accepts_images = obj
+        .get("acceptsImages")
+        .or_else(|| obj.get("accepts_images"))
+        .or_else(|| meta.and_then(|m| m.get("acceptsImages")))
+        .or_else(|| meta.and_then(|m| m.get("accepts_images")))
+        .and_then(|v| v.as_bool())
+        .or_else(|| {
+            (!input_modalities.is_empty()).then(|| {
+                input_modalities
+                    .iter()
+                    .any(|modality| modality.eq_ignore_ascii_case("image"))
+            })
+        });
+    let mut wire_capabilities = xai_grok_sampling_types::ModelWireCapabilities::default();
+    if !input_modalities.is_empty() {
+        wire_capabilities.input_modalities = input_modalities.clone();
+    }
+    let service_tiers = parse_remote_service_tiers(obj, meta).unwrap_or_else(|| {
+        if options.direct_xai_api && provider == xai_grok_sampling_types::ModelProvider::Xai {
+            vec![default_xai_priority_service_tier()]
+        } else {
+            Vec::new()
+        }
+    });
+    let default_backend_search = options.direct_xai_api
+        && provider == xai_grok_sampling_types::ModelProvider::Xai
+        && api_backend == crate::sampling::ApiBackend::Responses;
     Some(crate::agent::config::ModelEntryConfig {
         id,
         model,
         base_url,
         name,
         description: get_string(obj, "description"),
-        notice: obj.get(xai_grok_sampling_types::MODEL_NOTICE_META_KEY)
+        notice: obj
+            .get(xai_grok_sampling_types::MODEL_NOTICE_META_KEY)
             .or_else(|| meta.and_then(|m| m.get(xai_grok_sampling_types::MODEL_NOTICE_META_KEY)))
             .and_then(xai_grok_sampling_types::ModelNotice::from_value),
         max_completion_tokens: get_u64(obj, "maxCompletionTokens")
             .or_else(|| get_u64(obj, "max_completion_tokens"))
+            .or_else(|| get_u64(obj, "maxOutputTokens"))
+            .or_else(|| get_u64(obj, "max_output_tokens"))
+            .or_else(|| meta.and_then(|m| get_u64(m, "maxCompletionTokens")))
+            .or_else(|| meta.and_then(|m| get_u64(m, "max_completion_tokens")))
+            .or_else(|| meta.and_then(|m| get_u64(m, "maxOutputTokens")))
+            .or_else(|| meta.and_then(|m| get_u64(m, "max_output_tokens")))
             .and_then(|v| u32::try_from(v).ok()),
         temperature: get_f64(obj, "temperature").map(|v| v as f32),
-        top_p: get_f64(obj, "topP").or_else(|| get_f64(obj, "top_p")).map(|v| v as f32),
+        top_p: get_f64(obj, "topP")
+            .or_else(|| get_f64(obj, "top_p"))
+            .map(|v| v as f32),
         api_key: get_string(obj, "apiKey").or_else(|| get_string(obj, "api_key")),
         env_key: get_env_keys(obj, "envKey").or_else(|| get_env_keys(obj, "env_key")),
         api_backend,
@@ -956,10 +1307,10 @@ pub(crate) fn parse_remote_model_value(
         subagent_context_default,
         codex_multi_agent_v2: false,
         codex_model: Default::default(),
-        input_modalities: Vec::new(),
-        accepts_images: None,
+        input_modalities,
+        accepts_images,
         supports_temperature: None,
-        wire_capabilities: Default::default(),
+        wire_capabilities,
         use_responses_lite: false,
         experimental_supported_tools: Vec::new(),
         apply_patch_tool_type: None,
@@ -975,8 +1326,7 @@ pub(crate) fn parse_remote_model_value(
             .or_else(|| get_string(obj, "system_prompt_label"))
             .filter(|s| !s.trim().is_empty()),
         extra_headers: get_string_map(obj, "extraHeaders"),
-        api_base_url: get_string(obj, "apiBaseUrl")
-            .or_else(|| get_string(obj, "api_base_url")),
+        api_base_url: get_string(obj, "apiBaseUrl").or_else(|| get_string(obj, "api_base_url")),
         use_concise: obj
             .get("useConcise")
             .or_else(|| obj.get("use_concise"))
@@ -1019,8 +1369,7 @@ pub(crate) fn parse_remote_model_value(
             .get("variants")
             .and_then(|v| v.as_array())
             .map(|arr| {
-                arr
-                    .iter()
+                arr.iter()
                     .filter_map(|value| match serde_json::from_value(value.clone()) {
                         Ok(variant) => Some(variant),
                         Err(e) => {
@@ -1031,15 +1380,16 @@ pub(crate) fn parse_remote_model_value(
                     .collect()
             })
             .unwrap_or_default(),
-        service_tiers: Vec::new(),
+        service_tiers,
         supports_reasoning_summary_parameter: false,
         default_reasoning_summary: xai_grok_sampling_types::ReasoningSummary::None,
         supports_backend_search: obj
             .get("supportsBackendSearch")
             .or_else(|| obj.get("supports_backend_search"))
             .or_else(|| meta.and_then(|m| m.get("supportsBackendSearch")))
+            .or_else(|| meta.and_then(|m| m.get("supports_backend_search")))
             .and_then(|v| v.as_bool())
-            .unwrap_or(false),
+            .unwrap_or(default_backend_search),
         supports_standalone_web_search: obj
             .get("supportsStandaloneWebSearch")
             .or_else(|| obj.get("supports_standalone_web_search"))
@@ -1052,8 +1402,7 @@ pub(crate) fn parse_remote_model_value(
             .or_else(|| meta.and_then(|m| m.get("compactionsRemaining")))
             .and_then(parse_compactions_remaining)
             .or_else(|| {
-                obj
-                    .get("sendCompactionsRemaining")
+                obj.get("sendCompactionsRemaining")
                     .or_else(|| obj.get("send_compactions_remaining"))
                     .or_else(|| meta.and_then(|m| m.get("sendCompactionsRemaining")))
                     .and_then(|v| v.as_bool())
@@ -1091,6 +1440,111 @@ pub(crate) fn parse_remote_model_value(
             })
             .unwrap_or_default(),
     })
+}
+fn default_xai_priority_service_tier() -> xai_grok_sampling_types::ModelServiceTier {
+    xai_grok_sampling_types::ModelServiceTier {
+        id: xai_grok_sampling_types::SERVICE_TIER_FAST_REQUEST_VALUE.to_owned(),
+        name: "Fast".to_owned(),
+        description: Some("xAI priority processing (2x pricing)".to_owned()),
+    }
+}
+fn parse_remote_service_tiers(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    meta: Option<&serde_json::Map<String, serde_json::Value>>,
+) -> Option<Vec<xai_grok_sampling_types::ModelServiceTier>> {
+    use xai_grok_sampling_types::{
+        ModelServiceTier, SERVICE_TIER_DEFAULT_REQUEST_VALUE, SERVICE_TIER_FAST_NAME,
+        SERVICE_TIER_FAST_REQUEST_VALUE,
+    };
+    let arr = obj
+        .get("serviceTiers")
+        .or_else(|| obj.get("service_tiers"))
+        .or_else(|| meta.and_then(|m| m.get("serviceTiers")))
+        .or_else(|| meta.and_then(|m| m.get("service_tiers")))
+        .and_then(|v| v.as_array())?;
+    let mut tiers = Vec::new();
+    for entry in arr {
+        let parsed = if let Some(raw) = entry.as_str() {
+            let trimmed = raw.trim();
+            if trimmed.is_empty()
+                || trimmed.eq_ignore_ascii_case(SERVICE_TIER_DEFAULT_REQUEST_VALUE)
+            {
+                None
+            } else if trimmed.eq_ignore_ascii_case(SERVICE_TIER_FAST_REQUEST_VALUE)
+                || trimmed.eq_ignore_ascii_case(SERVICE_TIER_FAST_NAME)
+            {
+                Some(default_xai_priority_service_tier())
+            } else {
+                Some(ModelServiceTier {
+                    id: trimmed.to_owned(),
+                    name: trimmed.to_owned(),
+                    description: None,
+                })
+            }
+        } else {
+            match serde_json::from_value::<ModelServiceTier>(entry.clone()) {
+                Ok(tier) => {
+                    let id = tier.id.trim().to_owned();
+                    if id.is_empty() || id.eq_ignore_ascii_case(SERVICE_TIER_DEFAULT_REQUEST_VALUE)
+                    {
+                        None
+                    } else {
+                        let name = if tier.name.trim().is_empty() {
+                            if id == SERVICE_TIER_FAST_REQUEST_VALUE {
+                                "Fast".to_owned()
+                            } else {
+                                id.clone()
+                            }
+                        } else {
+                            tier.name.trim().to_owned()
+                        };
+                        let description = tier
+                            .description
+                            .map(|d| d.trim().to_owned())
+                            .filter(|d| !d.is_empty());
+                        Some(ModelServiceTier {
+                            id,
+                            name,
+                            description,
+                        })
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        value = %entry,
+                        error = %e,
+                        "service_tiers: skipping invalid entry"
+                    );
+                    None
+                }
+            }
+        };
+        if let Some(tier) = parsed
+            && !tiers
+                .iter()
+                .any(|existing: &ModelServiceTier| existing.id == tier.id)
+        {
+            tiers.push(tier);
+        }
+    }
+    Some(tiers)
+}
+fn get_normalized_string_list(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    key: &str,
+) -> Option<Vec<String>> {
+    let arr = obj.get(key)?.as_array()?;
+    let mut values = Vec::with_capacity(arr.len());
+    for item in arr {
+        let Some(raw) = item.as_str() else {
+            continue;
+        };
+        let normalized = raw.trim().to_ascii_lowercase();
+        if !normalized.is_empty() && !values.contains(&normalized) {
+            values.push(normalized);
+        }
+    }
+    Some(values)
 }
 fn get_string(obj: &serde_json::Map<String, serde_json::Value>, key: &str) -> Option<String> {
     obj.get(key).and_then(|v| v.as_str()).map(|s| s.to_string())
@@ -2538,5 +2992,401 @@ mod tests {
             let count = request.headers().get_all(name).iter().count();
             assert_eq!(count, 1, "duplicate header {name}");
         }
+    }
+
+    #[test]
+    fn parse_reads_context_length_modalities_max_output_tokens_and_service_tiers() {
+        let multimodal = serde_json::json!({
+            "id": "grok-4.7",
+            "context_length": 500_000,
+            "max_output_tokens": 128_000,
+            "input_modalities": ["Text", "IMAGE", "image"],
+            "output_modalities": ["text"],
+            "service_tiers": ["default", "priority"],
+            "capabilities": {
+                "reasoning_effort": ["low", "medium", "high", "xhigh"],
+                "default_reasoning_effort": "high"
+            }
+        });
+        let parsed = parse_remote_model_value(&multimodal, "https://api.x.ai/v1").unwrap();
+        assert_eq!(parsed.model, "grok-4.7");
+        assert_eq!(parsed.context_window.get(), 500_000);
+        assert_eq!(parsed.max_completion_tokens, Some(128_000));
+        assert_eq!(parsed.input_modalities, vec!["text", "image"]);
+        assert_eq!(
+            parsed.wire_capabilities.input_modalities,
+            vec!["text", "image"]
+        );
+        assert_eq!(parsed.accepts_images, Some(true));
+        assert_eq!(parsed.service_tiers.len(), 1);
+        assert_eq!(parsed.service_tiers[0].id, "priority");
+        assert!(parsed.service_tiers[0].is_fast());
+        assert_eq!(parsed.reasoning_efforts.len(), 4);
+
+        let text_only = serde_json::json!({
+            "id": "grok-text-only",
+            "contextLength": 1_000_000,
+            "inputModalities": ["text"],
+            "serviceTiers": [
+                { "id": "default", "name": "Standard" },
+                { "id": "priority", "name": "Fast", "description": "2x throughput" }
+            ]
+        });
+        let parsed = parse_remote_model_value(&text_only, "https://api.x.ai/v1").unwrap();
+        assert_eq!(parsed.context_window.get(), 1_000_000);
+        assert_eq!(parsed.input_modalities, vec!["text"]);
+        assert_eq!(parsed.accepts_images, Some(false));
+        assert_eq!(parsed.service_tiers.len(), 1);
+        assert_eq!(parsed.service_tiers[0].id, "priority");
+        assert_eq!(
+            parsed.service_tiers[0].description.as_deref(),
+            Some("2x throughput")
+        );
+    }
+
+    #[test]
+    fn list_models_endpoint_enables_language_models_only_for_direct_xai_api() {
+        use crate::agent::config::EndpointsConfig;
+        use crate::agent::models::ModelFetchAuth;
+
+        let xai_custom = EndpointsConfig {
+            models_base_url: Some("https://us.api.x.ai/v1".to_owned()),
+            models_list_url: None,
+            ..Default::default()
+        };
+        let ep = ListModelsEndpoint::from_endpoints(&xai_custom, ModelFetchAuth::Session);
+        assert!(ep.direct_xai_api);
+        assert_eq!(
+            ep.language_models_url.as_deref(),
+            Some("https://us.api.x.ai/v1/language-models")
+        );
+
+        let enterprise_custom = EndpointsConfig {
+            models_base_url: Some("https://enterprise.acme.com/v1".to_owned()),
+            models_list_url: None,
+            ..Default::default()
+        };
+        let ep = ListModelsEndpoint::from_endpoints(&enterprise_custom, ModelFetchAuth::Session);
+        assert!(!ep.direct_xai_api);
+        assert_eq!(ep.language_models_url, None);
+
+        let proxy_session = EndpointsConfig {
+            models_base_url: None,
+            models_list_url: None,
+            ..Default::default()
+        };
+        let ep = ListModelsEndpoint::from_endpoints(&proxy_session, ModelFetchAuth::Session);
+        assert!(!ep.direct_xai_api);
+        assert_eq!(ep.language_models_url, None);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn fetch_models_public_xai_merges_language_models_and_context_length() {
+        use crate::agent::models::ModelFetchAuth;
+        use xai_grok_sampling_types::ReasoningEffort;
+
+        let lang_body = serde_json::json!({
+            "models": [
+                {
+                    "id": "grok-4.7",
+                    "input_modalities": ["text", "image"],
+                    "output_modalities": ["text"],
+                    "capabilities": {
+                        "reasoning_effort": ["low", "medium", "high", "xhigh"],
+                        "default_reasoning_effort": "high"
+                    }
+                },
+                {
+                    "id": "grok-4.3",
+                    "input_modalities": ["text"],
+                    "output_modalities": ["text"],
+                    "capabilities": {
+                        "reasoning_effort": ["none", "low", "medium"],
+                        "default_reasoning_effort": "low"
+                    }
+                }
+            ]
+        });
+        let list_body = serde_json::json!({
+            "object": "list",
+            "data": [
+                {
+                    "id": "grok-4.7",
+                    "object": "model",
+                    "owned_by": "xai",
+                    "context_length": 500_000,
+                    "max_completion_tokens": 128_000
+                },
+                {
+                    "id": "grok-4.3",
+                    "object": "model",
+                    "owned_by": "xai",
+                    "context_length": 1_000_000
+                },
+                {
+                    "id": "grok-imagine-image",
+                    "object": "model",
+                    "owned_by": "xai"
+                },
+                {
+                    "id": "grok-imagine-video",
+                    "object": "model",
+                    "owned_by": "xai"
+                }
+            ]
+        });
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!(
+            "http://127.0.0.1:{}/v1",
+            listener.local_addr().unwrap().port()
+        );
+        let app = Router::new()
+            .route(
+                "/v1/language-models",
+                get(move || {
+                    let body = lang_body.clone();
+                    async move {
+                        let mut headers = HeaderMap::new();
+                        headers.insert(
+                            axum::http::header::ETAG,
+                            axum::http::HeaderValue::from_static("\"etag-lang-1\""),
+                        );
+                        (StatusCode::OK, headers, axum::Json(body))
+                    }
+                }),
+            )
+            .route(
+                "/v1/models",
+                get(move || {
+                    let body = list_body.clone();
+                    async move { (StatusCode::OK, axum::Json(body)) }
+                }),
+            );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let endpoints = crate::agent::config::EndpointsConfig {
+            xai_api_base_url: base,
+            models_base_url: None,
+            models_list_url: None,
+            ..Default::default()
+        };
+        let auth = test_auth();
+        let result = tokio::task::spawn_blocking(move || {
+            fetch_models_blocking(&endpoints, Some(&auth), ModelFetchAuth::ApiKey)
+        })
+        .await
+        .unwrap()
+        .expect("public xAI discovery must succeed");
+        server.abort();
+
+        assert_eq!(result.etag.as_deref(), Some("\"etag-lang-1\""));
+        let ids: Vec<&str> = result.models.iter().map(|m| m.model.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec!["grok-4.7", "grok-4.3"],
+            "grok-imagine image/video models must be excluded by /v1/language-models"
+        );
+
+        let g47 = &result.models[0];
+        assert_eq!(g47.context_window.get(), 500_000);
+        assert_eq!(g47.max_completion_tokens, Some(128_000));
+        assert_eq!(g47.api_backend, crate::sampling::ApiBackend::Responses);
+        assert!(g47.supports_backend_search);
+        assert_eq!(g47.input_modalities, vec!["text", "image"]);
+        assert_eq!(g47.accepts_images, Some(true));
+        assert!(g47.service_tiers.iter().any(|t| t.is_fast()));
+        assert!(
+            g47.reasoning_efforts
+                .iter()
+                .any(|e| e.value == ReasoningEffort::High && e.default)
+        );
+
+        let g43 = &result.models[1];
+        assert_eq!(g43.context_window.get(), 1_000_000);
+        assert_eq!(g43.api_backend, crate::sampling::ApiBackend::Responses);
+        assert!(g43.supports_backend_search);
+        assert_eq!(g43.input_modalities, vec!["text"]);
+        assert_eq!(g43.accepts_images, Some(false));
+        assert!(
+            g43.reasoning_efforts
+                .iter()
+                .any(|e| e.value == ReasoningEffort::None)
+        );
+        assert!(
+            g43.reasoning_efforts
+                .iter()
+                .any(|e| e.value == ReasoningEffort::Low && e.default)
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn fetch_models_public_xai_falls_back_to_models_when_language_models_404() {
+        use crate::agent::models::ModelFetchAuth;
+
+        let list_body = serde_json::json!({
+            "object": "list",
+            "data": [
+                {
+                    "id": "grok-4.7",
+                    "object": "model",
+                    "owned_by": "xai",
+                    "context_length": 500_000
+                },
+                {
+                    "id": "grok-2-vision-1212",
+                    "object": "model",
+                    "owned_by": "xai",
+                    "context_length": 32_768
+                },
+                {
+                    "id": "grok-imagine-image",
+                    "object": "model",
+                    "owned_by": "xai"
+                },
+                {
+                    "id": "grok-imagine-video",
+                    "object": "model",
+                    "owned_by": "xai"
+                },
+                {
+                    "id": "grok-2-image-1212",
+                    "object": "model",
+                    "owned_by": "xai"
+                },
+                {
+                    "id": "grok-audio-gen",
+                    "object": "model",
+                    "output_modalities": ["audio"]
+                }
+            ]
+        });
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!(
+            "http://127.0.0.1:{}/v1",
+            listener.local_addr().unwrap().port()
+        );
+        let app = Router::new()
+            .route(
+                "/v1/language-models",
+                get(|| async { (StatusCode::NOT_FOUND, "not found") }),
+            )
+            .route(
+                "/v1/models",
+                get(move || {
+                    let body = list_body.clone();
+                    async move { (StatusCode::OK, axum::Json(body)) }
+                }),
+            );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let endpoints = crate::agent::config::EndpointsConfig {
+            xai_api_base_url: base,
+            models_base_url: None,
+            models_list_url: None,
+            ..Default::default()
+        };
+        let auth = test_auth();
+        let result = tokio::task::spawn_blocking(move || {
+            fetch_models_blocking(&endpoints, Some(&auth), ModelFetchAuth::ApiKey)
+        })
+        .await
+        .unwrap()
+        .expect("fallback to /v1/models must succeed");
+        server.abort();
+
+        let ids: Vec<&str> = result.models.iter().map(|m| m.model.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec!["grok-4.7", "grok-2-vision-1212"],
+            "fallback must filter image/video/audio models while keeping chat + vision models"
+        );
+        assert_eq!(result.models[0].context_window.get(), 500_000);
+        assert_eq!(
+            result.models[0].api_backend,
+            crate::sampling::ApiBackend::Responses
+        );
+        assert!(result.models[0].supports_backend_search);
+        assert_eq!(result.models[1].context_window.get(), 32_768);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn fetch_models_session_endpoint_skips_language_models_and_keeps_proxy_defaults() {
+        use crate::agent::models::ModelFetchAuth;
+
+        let lang_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let lang_hits_handler = lang_hits.clone();
+        let proxy_body = serde_json::json!({
+            "data": [
+                {
+                    "id": "grok-4.6",
+                    "model": "grok-4.6",
+                    "context_window": 500_000
+                }
+            ]
+        });
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!(
+            "http://127.0.0.1:{}/v1",
+            listener.local_addr().unwrap().port()
+        );
+        let app = Router::new()
+            .route(
+                "/v1/language-models",
+                get(move || {
+                    let hits = lang_hits_handler.clone();
+                    async move {
+                        hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        StatusCode::NOT_FOUND
+                    }
+                }),
+            )
+            .route(
+                "/v1/models",
+                get(move |headers: HeaderMap| {
+                    let body = proxy_body.clone();
+                    async move {
+                        assert_eq!(
+                            headers
+                                .get("x-xai-token-auth")
+                                .and_then(|v| v.to_str().ok()),
+                            Some("xai-grok-cli")
+                        );
+                        (StatusCode::OK, axum::Json(body))
+                    }
+                }),
+            );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let endpoints = crate::agent::config::EndpointsConfig {
+            cli_chat_proxy_base_url: Some(base),
+            models_base_url: None,
+            models_list_url: None,
+            ..Default::default()
+        };
+        let auth = test_auth();
+        let result = tokio::task::spawn_blocking(move || {
+            fetch_models_blocking(&endpoints, Some(&auth), ModelFetchAuth::Session)
+        })
+        .await
+        .unwrap()
+        .expect("session proxy fetch must succeed");
+        server.abort();
+
+        assert_eq!(
+            lang_hits.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "cli-chat-proxy session fetch must never query /v1/language-models"
+        );
+        assert_eq!(result.models.len(), 1);
+        assert_eq!(
+            result.models[0].api_backend,
+            crate::sampling::ApiBackend::ChatCompletions,
+            "proxy fetch must preserve default api_backend for donor inheritance"
+        );
+        assert!(!result.models[0].supports_backend_search);
+        assert!(result.models[0].service_tiers.is_empty());
     }
 }

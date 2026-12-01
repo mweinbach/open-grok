@@ -1858,11 +1858,12 @@ async fn deepseek_flash_responses_uses_stateless_wire_and_provider_key() {
         tool.get("type").and_then(serde_json::Value::as_str) == Some("function")
             && tool.get("name").and_then(serde_json::Value::as_str) == Some("lookup")
     }));
-    let hosted_search = tools
-        .iter()
-        .find(|tool| tool.get("type").and_then(serde_json::Value::as_str) == Some("web_search"))
-        .expect("DeepSeek native web_search declaration");
-    assert!(hosted_search.get("external_web_access").is_none());
+    assert!(
+        !tools
+            .iter()
+            .any(|tool| tool.get("type").and_then(serde_json::Value::as_str) == Some("web_search")),
+        "DeepSeek Flash does not support native web_search and must strip it: {body}"
+    );
     assert!(
         !body.to_string().contains("x_search"),
         "xAI hosted tools must not cross into DeepSeek: {body}"

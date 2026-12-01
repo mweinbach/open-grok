@@ -1,8 +1,13 @@
 //! OpenAI / ChatGPT Codex transport policy.
 
+use std::collections::HashSet;
+use std::fmt::Write as _;
+
 use reqwest::RequestBuilder;
 use serde_json::Value;
-use xai_grok_sampling_types::{ModelProvider, ReasoningEffort};
+use xai_grok_sampling_types::{
+    ApiBackend, ModelProvider, ReasoningEffort, decode_reasoning_origin_id,
+};
 
 use crate::config::{CodexApprovalPolicy, CodexPermissions};
 
@@ -46,18 +51,53 @@ impl ProviderAdapter for CodexProvider {
     }
 }
 
+/// Whether `base_url` explicitly targets the public OpenAI Responses API
+/// (`api.openai.com` / regional OpenAI API / Azure OpenAI) rather than the
+/// ChatGPT Codex backend (`chatgpt.com/backend-api/codex`).
+///
+/// `None` defaults to the ChatGPT Codex backend contract so unit tests and
+/// proxy overrides keep existing Codex dialect defaults without reading
+/// credentials.
+fn is_public_openai_api_base_url(base_url: Option<&str>) -> bool {
+    let Some(base_url) = base_url.map(str::trim).filter(|url| !url.is_empty()) else {
+        return false;
+    };
+    let Ok(parsed) = reqwest::Url::parse(base_url) else {
+        return false;
+    };
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    let host = host.to_ascii_lowercase();
+    host == "api.openai.com"
+        || host.ends_with(".api.openai.com")
+        || host.ends_with(".openai.azure.com")
+}
+
 pub(crate) fn patch_codex_responses_request(
     request_body: &mut Value,
     policy: ResponsesRequestPolicy,
 ) {
+    let is_public_openai_api = is_public_openai_api_base_url(policy.base_url.as_deref());
+
     patch_codex_agent_message_ids(request_body);
-    patch_codex_instruction_roles(request_body);
+    sanitize_codex_reasoning_items(request_body);
+    deduplicate_tool_search_output_namespaces(request_body);
+    patch_codex_instruction_roles(request_body, is_public_openai_api);
 
     if let Some(permissions) = policy.codex_permissions.as_ref() {
-        patch_codex_permissions(request_body, permissions, &policy);
+        patch_codex_permissions(request_body, permissions, &policy, is_public_openai_api);
     }
 
-    if policy.use_responses_lite {
+    if let Some(tools) = request_body.get_mut("tools").and_then(Value::as_array_mut) {
+        for tool in tools.iter_mut() {
+            normalize_deferred_tool_schemas(tool);
+        }
+    }
+
+    if is_public_openai_api {
+        strip_chatgpt_only_fields(request_body);
+    } else if policy.use_responses_lite {
         patch_codex_responses_lite(request_body);
     }
 
@@ -117,71 +157,418 @@ pub(crate) fn patch_codex_responses_request(
         }
     }
 
-    if !policy.multi_agent_v2 {
-        patch_codex_persistent_mode(request_body, policy.persistent_instructions.as_deref());
-        return;
+    if policy.multi_agent_v2 {
+        let mode_text = if policy.local_effort == Some(ReasoningEffort::Ultra)
+            && policy.persistent_instructions.is_none()
+        {
+            PROACTIVE_MULTI_AGENT_MODE_TEXT
+        } else {
+            EXPLICIT_REQUEST_ONLY_MULTI_AGENT_MODE_TEXT
+        };
+        let rendered =
+            format!("{MULTI_AGENT_MODE_OPEN_TAG}{mode_text}{MULTI_AGENT_MODE_CLOSE_TAG}");
+        if let Some(input) = request_body.get_mut("input").and_then(Value::as_array_mut) {
+            upsert_cache_stable_developer_block(input, &rendered, is_multi_agent_mode_item);
+        }
     }
-    let mode_text = if policy.local_effort == Some(ReasoningEffort::Ultra)
-        && policy.persistent_instructions.is_none()
-    {
-        PROACTIVE_MULTI_AGENT_MODE_TEXT
-    } else {
-        EXPLICIT_REQUEST_ONLY_MULTI_AGENT_MODE_TEXT
-    };
-    let rendered = format!("{MULTI_AGENT_MODE_OPEN_TAG}{mode_text}{MULTI_AGENT_MODE_CLOSE_TAG}");
-    let Some(input) = request_body.get_mut("input").and_then(Value::as_array_mut) else {
-        return;
-    };
 
-    input.retain(|item| !is_multi_agent_mode_item(item));
-    let mode_item = serde_json::json!({
-        "type": "message",
-        "role": "developer",
-        "content": [{ "type": "input_text", "text": rendered }],
-    });
-    let insert_at = input
-        .last()
-        .filter(|item| item.get("role").and_then(Value::as_str) == Some("user"))
-        .map_or(input.len(), |_| input.len() - 1);
-    input.insert(insert_at, mode_item);
     patch_codex_persistent_mode(request_body, policy.persistent_instructions.as_deref());
+    patch_codex_prompt_cache_controls(request_body, &policy, is_public_openai_api);
+    strip_unsupported_codex_sampling_params(request_body, &policy);
 }
 
 fn patch_codex_persistent_mode(body: &mut Value, instructions: Option<&str>) {
-    if let Some(input) = body.get_mut("input").and_then(Value::as_array_mut) {
-        input.retain(|item| {
-            if item.get("role").and_then(Value::as_str) != Some("developer") {
-                return true;
-            }
-            let owned = |text: &str| {
-                text.starts_with("<persistent_mode>\n") && text.ends_with("\n</persistent_mode>")
-            };
-            match item.get("content") {
-                Some(Value::String(text)) => !owned(text),
-                Some(Value::Array(parts)) if parts.len() == 1 => !parts[0]
-                    .get("text")
-                    .and_then(Value::as_str)
-                    .is_some_and(owned),
-                _ => true,
-            }
-        });
-    }
     let Some(instructions) = instructions.filter(|text| !text.trim().is_empty()) else {
+        if let Some(input) = body.get_mut("input").and_then(Value::as_array_mut) {
+            input.retain(|item| !is_persistent_mode_item(item));
+        }
         return;
     };
     // codex-rs 0.153.1 maps the local persistent effort to `disabled`.
     ensure_reasoning_object(body);
     body["reasoning"]["effort"] = "disabled".into();
+    let rendered = format!("<persistent_mode>\n{instructions}\n</persistent_mode>");
     if let Some(input) = body.get_mut("input").and_then(Value::as_array_mut) {
+        upsert_cache_stable_developer_block(input, &rendered, is_persistent_mode_item);
+    }
+}
+
+/// Insert or update a developer policy block without shifting its position
+/// across tool loops or later turns (preserving the KV prompt-cache prefix and
+/// preventing GPT-6.2 `prefix_mismatch` reasoning drops).
+///
+/// - When absent, anchors the block at the end of the leading developer prefix
+///   (before the first conversational item).
+/// - When the last existing matching block already matches `rendered`, leaves
+///   `input` untouched (idempotent across retries).
+/// - When a multi-turn conversation already carries an earlier differing block,
+///   leaves the cached leading prefix untouched and appends the update
+///   immediately before any trailing `user` message (or at the tail).
+fn upsert_cache_stable_developer_block(
+    input: &mut Vec<Value>,
+    rendered: &str,
+    matches_block: fn(&Value) -> bool,
+) {
+    let existing_last_text = input
+        .iter()
+        .rev()
+        .find(|item| matches_block(item))
+        .and_then(responses_message_text);
+    if existing_last_text.as_deref() == Some(rendered) {
+        return;
+    }
+    let item = serde_json::json!({
+        "type": "message",
+        "role": "developer",
+        "content": [{ "type": "input_text", "text": rendered }],
+    });
+    if existing_last_text.is_some() && has_prior_turn_history(input) {
         let insert_at = input
             .last()
-            .filter(|item| item["role"] == "user")
+            .filter(|candidate| candidate.get("role").and_then(Value::as_str) == Some("user"))
             .map_or(input.len(), |_| input.len() - 1);
-        input.insert(insert_at, serde_json::json!({
-            "type": "message", "role": "developer",
-            "content": [{"type": "input_text", "text": format!("<persistent_mode>\n{instructions}\n</persistent_mode>")}]
-        }));
+        input.insert(insert_at, item);
+        return;
     }
+    input.retain(|candidate| !matches_block(candidate));
+    let insert_at = leading_developer_prefix_insert_index(input);
+    input.insert(insert_at, item);
+}
+
+fn leading_developer_prefix_insert_index(input: &[Value]) -> usize {
+    input
+        .iter()
+        .position(|item| {
+            let is_additional_tools =
+                item.get("type").and_then(Value::as_str) == Some("additional_tools");
+            let is_developer = item.get("role").and_then(Value::as_str) == Some("developer");
+            !is_additional_tools && !is_developer
+        })
+        .unwrap_or(input.len())
+}
+
+fn has_prior_turn_history(input: &[Value]) -> bool {
+    input.iter().any(|item| {
+        let role = item.get("role").and_then(Value::as_str);
+        let item_type = item.get("type").and_then(Value::as_str);
+        role == Some("assistant")
+            || matches!(
+                item_type,
+                Some(
+                    "reasoning"
+                        | "function_call"
+                        | "function_call_output"
+                        | "custom_tool_call"
+                        | "custom_tool_call_output"
+                        | "compaction"
+                        | "web_search_call"
+                        | "code_interpreter_call"
+                        | "tool_search_call"
+                        | "tool_search_output"
+                )
+            )
+    })
+}
+
+/// Strip foreign-origin `encrypted_content` and foreign reasoning items at the
+/// Codex Responses wire boundary while preserving Codex-origin encrypted
+/// reasoning items (unwrapping any internal `__og_origin__` provenance stamp).
+fn sanitize_codex_reasoning_items(request_body: &mut Value) {
+    let Some(input) = request_body.get_mut("input").and_then(Value::as_array_mut) else {
+        return;
+    };
+    let mut sanitized = Vec::with_capacity(input.len());
+    for mut item in std::mem::take(input) {
+        if item.get("type").and_then(Value::as_str) != Some("reasoning") {
+            sanitized.push(item);
+            continue;
+        }
+        let (origin_provider, origin_backend, raw_id) = item
+            .get("id")
+            .and_then(Value::as_str)
+            .map(|id| {
+                let (provider, backend, raw) = decode_reasoning_origin_id(id);
+                (provider, backend, raw.to_owned())
+            })
+            .unwrap_or_default();
+
+        let foreign_provider = origin_provider.is_some_and(|p| p != ModelProvider::Codex);
+        let foreign_backend = origin_backend.is_some_and(|b| b != ApiBackend::Responses);
+        let legacy_xai_tco = origin_provider.is_none() && raw_id.starts_with("tco_");
+
+        if foreign_provider || foreign_backend || legacy_xai_tco {
+            if let Some(obj) = item.as_object_mut() {
+                obj.remove("encrypted_content");
+                obj.remove("id");
+            }
+            let has_summary = item
+                .get("summary")
+                .and_then(Value::as_array)
+                .is_some_and(|arr| !arr.is_empty());
+            let has_content = item
+                .get("content")
+                .and_then(Value::as_array)
+                .is_some_and(|arr| !arr.is_empty());
+            if !has_summary && !has_content {
+                continue;
+            }
+        } else if origin_provider.is_some()
+            && let Some(obj) = item.as_object_mut()
+        {
+            if raw_id.is_empty() {
+                obj.remove("id");
+            } else {
+                obj.insert("id".to_owned(), Value::String(raw_id));
+            }
+        }
+        sanitized.push(item);
+    }
+    *input = sanitized;
+}
+
+/// Remove duplicate namespace declarations across multiple `tool_search_output`
+/// items in one conversation (prevents hard thread failure per openai/codex#44378).
+fn deduplicate_tool_search_output_namespaces(request_body: &mut Value) {
+    let Some(input) = request_body.get_mut("input").and_then(Value::as_array_mut) else {
+        return;
+    };
+    let mut seen_namespaces = HashSet::new();
+    for item in input.iter_mut() {
+        if item.get("type").and_then(Value::as_str) != Some("tool_search_output") {
+            continue;
+        }
+        let Some(tools) = item.get_mut("tools").and_then(Value::as_array_mut) else {
+            continue;
+        };
+        tools.retain(|tool| {
+            if tool.get("type").and_then(Value::as_str) == Some("namespace")
+                && let Some(name) = tool.get("name").and_then(Value::as_str)
+                && !name.is_empty()
+            {
+                return seen_namespaces.insert(name.to_owned());
+            }
+            true
+        });
+    }
+}
+
+/// Ensure deferred function tool parameter schemas always carry a root
+/// `"type": "object"` so strict OpenAI validators accept materialized schemas
+/// (openai/codex#45585).
+fn normalize_deferred_tool_schemas(tool: &mut Value) {
+    match tool.get("type").and_then(Value::as_str) {
+        Some("namespace") => {
+            if let Some(nested) = tool.get_mut("tools").and_then(Value::as_array_mut) {
+                for child in nested.iter_mut() {
+                    normalize_deferred_tool_schemas(child);
+                }
+            }
+        }
+        Some("function") if tool.get("defer_loading") == Some(&Value::Bool(true)) => {
+            if let Some(params) = tool.get_mut("parameters").and_then(Value::as_object_mut)
+                && !params.contains_key("type")
+            {
+                params.insert("type".to_owned(), Value::String("object".to_owned()));
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Strip ChatGPT Codex backend-only JSON fields that the public OpenAI
+/// Responses API (`api.openai.com`) rejects with HTTP 400.
+fn strip_chatgpt_only_fields(request_body: &mut Value) {
+    let Some(body) = request_body.as_object_mut() else {
+        return;
+    };
+    body.remove("client_metadata");
+    if let Some(reasoning) = body.get_mut("reasoning").and_then(Value::as_object_mut) {
+        reasoning.remove("context");
+    }
+    if let Some(input) = body.get_mut("input").and_then(Value::as_array_mut) {
+        for item in input.iter_mut() {
+            if let Some(obj) = item.as_object_mut() {
+                obj.remove("internal_chat_message_metadata_passthrough");
+            }
+        }
+    }
+}
+
+/// Whether the wire model belongs to the GPT-5.6+ / GPT-6+ generation that
+/// replaces legacy `prompt_cache_retention` with `prompt_cache_options`
+/// (openai/codex#39392, #39442).
+fn model_uses_prompt_cache_options(model: Option<&str>) -> bool {
+    let Some(model) = model.map(str::trim).filter(|m| !m.is_empty()) else {
+        return false;
+    };
+    let lower = model.to_ascii_lowercase();
+    let slug = lower.rsplit(['/', ':']).next().unwrap_or(lower.as_str());
+    if slug == "vega-alpha" || slug.starts_with("vega-") {
+        return true;
+    }
+    let Some(rest) = slug.strip_prefix("gpt-") else {
+        return false;
+    };
+    let Some(major) = rest
+        .split(|ch: char| !ch.is_ascii_digit())
+        .next()
+        .and_then(|digits| digits.parse::<u32>().ok())
+    else {
+        return false;
+    };
+    if major >= 6 {
+        return true;
+    }
+    if major == 5 {
+        let minor = rest
+            .strip_prefix("5.")
+            .and_then(|after_dot| {
+                after_dot
+                    .split(|ch: char| !ch.is_ascii_digit())
+                    .next()
+                    .and_then(|digits| digits.parse::<u32>().ok())
+            })
+            .unwrap_or(0);
+        return minor >= 6;
+    }
+    false
+}
+
+fn normalize_legacy_cache_retention(ttl: Option<&str>) -> Option<&'static str> {
+    match ttl?.trim().to_ascii_lowercase().as_str() {
+        "24h" => Some("24h"),
+        "in_memory" | "in-memory" | "inmemory" => Some("in_memory"),
+        _ => None,
+    }
+}
+
+fn normalize_cache_options_ttl(ttl: Option<&str>) -> Option<&'static str> {
+    match ttl?.trim().to_ascii_lowercase().as_str() {
+        "30m" => Some("30m"),
+        "12h" | "24h" => Some("12h"),
+        _ => None,
+    }
+}
+
+/// Gate `prompt_cache_retention` vs GPT-5.6+ `prompt_cache_options` by endpoint
+/// and model generation so the two controls never conflict or trigger 400s.
+fn patch_codex_prompt_cache_controls(
+    request_body: &mut Value,
+    policy: &ResponsesRequestPolicy,
+    is_public_openai_api: bool,
+) {
+    let Some(body) = request_body.as_object_mut() else {
+        return;
+    };
+    let model = body.get("model").and_then(Value::as_str).map(str::to_owned);
+    let uses_cache_options = model_uses_prompt_cache_options(model.as_deref());
+    let has_explicit_cache_options = body
+        .get("prompt_cache_options")
+        .is_some_and(|value| !value.is_null());
+
+    if !is_public_openai_api {
+        // ChatGPT Codex backend rejects `prompt_cache_options` (openai/codex#44716).
+        body.remove("prompt_cache_options");
+        if uses_cache_options {
+            // GPT-5.6+ rejects legacy `prompt_cache_retention` (openai/codex#39392).
+            body.remove("prompt_cache_retention");
+        } else if body
+            .get("prompt_cache_retention")
+            .is_none_or(Value::is_null)
+            && let Some(retention) = normalize_legacy_cache_retention(
+                policy.wire_capabilities.prompt_cache_ttl.as_deref(),
+            )
+        {
+            body.insert(
+                "prompt_cache_retention".to_owned(),
+                Value::String(retention.to_owned()),
+            );
+        }
+        return;
+    }
+
+    if uses_cache_options {
+        body.remove("prompt_cache_retention");
+        if !has_explicit_cache_options
+            && let Some(ttl) =
+                normalize_cache_options_ttl(policy.wire_capabilities.prompt_cache_ttl.as_deref())
+        {
+            body.insert(
+                "prompt_cache_options".to_owned(),
+                serde_json::json!({
+                    "mode": "implicit",
+                    "ttl": ttl,
+                }),
+            );
+        }
+    } else {
+        body.remove("prompt_cache_options");
+        if body
+            .get("prompt_cache_retention")
+            .is_none_or(Value::is_null)
+            && let Some(retention) = normalize_legacy_cache_retention(
+                policy.wire_capabilities.prompt_cache_ttl.as_deref(),
+            )
+        {
+            body.insert(
+                "prompt_cache_retention".to_owned(),
+                Value::String(retention.to_owned()),
+            );
+        }
+    }
+}
+
+/// Remove `temperature`, `top_p`, `top_logprobs`, and logprobs includes when
+/// reasoning is active (`effort != "none"`) or the model metadata explicitly
+/// marks temperature unsupported.
+fn strip_unsupported_codex_sampling_params(
+    request_body: &mut Value,
+    policy: &ResponsesRequestPolicy,
+) {
+    let explicitly_unsupported = policy.wire_capabilities.supports_temperature == Some(false);
+    let reasoning_active = request_body
+        .pointer("/reasoning/effort")
+        .and_then(Value::as_str)
+        .is_some_and(|effort| !effort.eq_ignore_ascii_case("none"))
+        || policy
+            .local_effort
+            .is_some_and(|effort| effort != ReasoningEffort::None);
+
+    if !explicitly_unsupported && !reasoning_active {
+        return;
+    }
+
+    if let Some(body) = request_body.as_object_mut() {
+        body.remove("temperature");
+        body.remove("top_p");
+        body.remove("top_logprobs");
+        if let Some(include) = body.get_mut("include").and_then(Value::as_array_mut) {
+            include.retain(|entry| entry.as_str() != Some("message.output_text.logprobs"));
+        }
+    }
+}
+
+/// Serialize a JSON value into pure ASCII by escaping non-ASCII code points as
+/// `\uXXXX` (with UTF-16 surrogate pairs above U+FFFF) so HTTP header builders
+/// (`x-codex-turn-metadata`) never reject non-ASCII workspace paths or profiles
+/// (openai/codex#13232, #15463).
+fn to_ascii_json_string(value: &Value) -> String {
+    let raw = value.to_string();
+    if raw.is_ascii() {
+        return raw;
+    }
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if ch.is_ascii() {
+            out.push(ch);
+        } else {
+            let mut buf = [0u16; 2];
+            for unit in ch.encode_utf16(&mut buf) {
+                let _ = write!(out, "\\u{unit:04x}");
+            }
+        }
+    }
+    out
 }
 
 fn patch_codex_agent_message_ids(request_body: &mut Value) {
@@ -326,32 +713,35 @@ fn patch_codex_permissions(
     request_body: &mut Value,
     permissions: &CodexPermissions,
     policy: &ResponsesRequestPolicy,
+    is_public_openai_api: bool,
 ) {
-    let mut metadata = serde_json::json!({
-        "sandbox": permissions.sandbox,
-        "sandbox_mode": permissions.sandbox_mode,
-        "auto_review_enabled": permissions.auto_review_enabled,
-    });
-    if let Some(session_id) = policy.session_id.as_ref() {
-        metadata["session_id"] = Value::String(session_id.clone());
-        metadata["thread_id"] = Value::String(session_id.clone());
-    }
-    if let Some(turn_id) = policy.turn_id.as_ref() {
-        metadata["turn_id"] = Value::String(turn_id.clone());
-    }
-    if let Some(profile) = permissions.sandbox_profile.as_ref() {
-        metadata["open_grok_sandbox_profile"] = Value::String(profile.clone());
-    }
-    let client_metadata = request_body
-        .as_object_mut()
-        .expect("Responses request must be an object")
-        .entry("client_metadata")
-        .or_insert_with(|| serde_json::json!({}));
-    if let Some(client_metadata) = client_metadata.as_object_mut() {
-        client_metadata.insert(
-            X_CODEX_TURN_METADATA_HEADER.to_owned(),
-            Value::String(metadata.to_string()),
-        );
+    if !is_public_openai_api {
+        let mut metadata = serde_json::json!({
+            "sandbox": permissions.sandbox,
+            "sandbox_mode": permissions.sandbox_mode,
+            "auto_review_enabled": permissions.auto_review_enabled,
+        });
+        if let Some(session_id) = policy.session_id.as_ref() {
+            metadata["session_id"] = Value::String(session_id.clone());
+            metadata["thread_id"] = Value::String(session_id.clone());
+        }
+        if let Some(turn_id) = policy.turn_id.as_ref() {
+            metadata["turn_id"] = Value::String(turn_id.clone());
+        }
+        if let Some(profile) = permissions.sandbox_profile.as_ref() {
+            metadata["open_grok_sandbox_profile"] = Value::String(profile.clone());
+        }
+        let client_metadata = request_body
+            .as_object_mut()
+            .expect("Responses request must be an object")
+            .entry("client_metadata")
+            .or_insert_with(|| serde_json::json!({}));
+        if let Some(client_metadata) = client_metadata.as_object_mut() {
+            client_metadata.insert(
+                X_CODEX_TURN_METADATA_HEADER.to_owned(),
+                Value::String(to_ascii_json_string(&metadata)),
+            );
+        }
     }
 
     let network = if permissions.network_access {
@@ -401,26 +791,34 @@ fn patch_codex_permissions(
     let Some(input) = request_body.get_mut("input").and_then(Value::as_array_mut) else {
         return;
     };
-    input.retain(|item| {
-        !(item.get("role").and_then(Value::as_str) == Some("developer")
-            && responses_message_text(item)
-                .is_some_and(|text| text.contains("<permissions instructions>")))
-    });
-    let insert_at = input
-        .iter()
-        .position(|item| item.get("role").and_then(Value::as_str) == Some("user"))
-        .unwrap_or(input.len());
-    input.insert(
-        insert_at,
-        serde_json::json!({
-            "type": "message",
-            "role": "developer",
-            "content": [{ "type": "input_text", "text": rendered }],
-        }),
-    );
+    upsert_cache_stable_developer_block(input, &rendered, is_permissions_item);
 }
 
-fn patch_codex_instruction_roles(request_body: &mut Value) {
+fn patch_codex_instruction_roles(request_body: &mut Value, is_public_openai_api: bool) {
+    let has_explicit_instructions = request_body
+        .get("instructions")
+        .and_then(Value::as_str)
+        .is_some_and(|text| !text.trim().is_empty());
+
+    // On public OpenAI Responses API (`api.openai.com`), GPT-6.2+ appends
+    // top-level `instructions` *after* `input` (uncached). Keeping reusable
+    // system prompts as leading `role: "developer"` messages in `input[0]`
+    // preserves KV prefix caching while leaving explicit compaction
+    // `instructions` untouched.
+    if is_public_openai_api && !has_explicit_instructions {
+        if let Some(body) = request_body.as_object_mut() {
+            body.remove("instructions");
+        }
+        if let Some(input) = request_body.get_mut("input").and_then(Value::as_array_mut) {
+            for item in input.iter_mut() {
+                if item.get("role").and_then(Value::as_str) == Some("system") {
+                    item["role"] = Value::String("developer".to_owned());
+                }
+            }
+        }
+        return;
+    }
+
     let Some(input) = request_body.get_mut("input").and_then(Value::as_array_mut) else {
         return;
     };
@@ -457,6 +855,29 @@ fn patch_codex_instruction_roles(request_body: &mut Value) {
         .filter(|text| !text.trim().is_empty())
         .map_or(leading, str::to_owned);
     request_body["instructions"] = Value::String(instructions);
+}
+
+fn is_permissions_item(item: &Value) -> bool {
+    item.get("role").and_then(Value::as_str) == Some("developer")
+        && responses_message_text(item)
+            .is_some_and(|text| text.contains("<permissions instructions>"))
+}
+
+fn is_persistent_mode_item(item: &Value) -> bool {
+    if item.get("role").and_then(Value::as_str) != Some("developer") {
+        return false;
+    }
+    let owned = |text: &str| {
+        text.starts_with("<persistent_mode>\n") && text.ends_with("\n</persistent_mode>")
+    };
+    match item.get("content") {
+        Some(Value::String(text)) => owned(text),
+        Some(Value::Array(parts)) if parts.len() == 1 => parts[0]
+            .get("text")
+            .and_then(Value::as_str)
+            .is_some_and(owned),
+        _ => false,
+    }
 }
 
 fn is_multi_agent_mode_item(item: &Value) -> bool {
@@ -929,5 +1350,492 @@ mod tests {
             },
         );
         assert_eq!(request, original);
+    }
+
+    #[test]
+    fn codex_v2_and_persistent_prefix_are_byte_stable_across_tool_loops() {
+        for use_responses_lite in [false, true] {
+            let policy = ResponsesRequestPolicy {
+                multi_agent_v2: true,
+                use_responses_lite,
+                local_effort: Some(ReasoningEffort::Ultra),
+                ultra_effort: Some(ReasoningEffort::Xhigh),
+                persistent_instructions: Some("Keep working until done.".to_owned()),
+                codex_permissions: Some(sandboxed_permissions(true)),
+                session_id: Some("sess-prefix".to_owned()),
+                ..Default::default()
+            };
+            let tools = serde_json::json!([
+                {"type": "function", "name": "read_file", "parameters": {"type": "object"}}
+            ]);
+            let sys = serde_json::json!({"type": "message", "role": "system", "content": [{"type": "input_text", "text": "base prompt"}]});
+            let user_1 = serde_json::json!({"type": "message", "role": "user", "content": [{"type": "input_text", "text": "audit repo"}]});
+            let reasoning = serde_json::json!({"type": "reasoning", "id": "rs_1", "encrypted_content": "enc_1", "summary": []});
+            let call_1 = serde_json::json!({"type": "function_call", "call_id": "c1", "name": "read_file", "arguments": "{}"});
+            let out_1 = serde_json::json!({"type": "function_call_output", "call_id": "c1", "output": "ok"});
+            let assistant_1 = serde_json::json!({"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "done"}]});
+            let user_2 = serde_json::json!({"type": "message", "role": "user", "content": [{"type": "input_text", "text": "next"}]});
+
+            let mut loop_1 =
+                serde_json::json!({"tools": tools.clone(), "input": [sys.clone(), user_1.clone()]});
+            let mut loop_2 = serde_json::json!({"tools": tools.clone(), "input": [sys.clone(), user_1.clone(), reasoning.clone(), call_1.clone(), out_1.clone()]});
+            let mut turn_2 = serde_json::json!({"tools": tools, "input": [sys, user_1, reasoning, call_1, out_1, assistant_1, user_2]});
+
+            let adapter = provider_adapter(ModelProvider::Codex);
+            adapter.patch_responses_request(&mut loop_1, policy.clone());
+            adapter.patch_responses_request(&mut loop_2, policy.clone());
+            adapter.patch_responses_request(&mut turn_2, policy.clone());
+
+            let i1 = loop_1["input"].as_array().unwrap();
+            let i2 = loop_2["input"].as_array().unwrap();
+            let i3 = turn_2["input"].as_array().unwrap();
+
+            // Leading prefix (including developer policy blocks and first user
+            // message) must stay byte-identical across tool loops and turns.
+            assert_eq!(
+                &i2[..i1.len()],
+                i1.as_slice(),
+                "tool loop must not move developer policy blocks (lite={use_responses_lite})"
+            );
+            assert_eq!(
+                &i3[..i2.len()],
+                i2.as_slice(),
+                "turn 2 must keep the entire turn 1 prefix byte-identical (lite={use_responses_lite})"
+            );
+
+            // Retrying on an already-patched body must be idempotent.
+            let before_retry = turn_2.clone();
+            adapter.patch_responses_request(&mut turn_2, policy);
+            assert_eq!(turn_2, before_retry);
+        }
+    }
+
+    #[test]
+    fn codex_mid_session_permission_and_mode_changes_append_without_mutating_prefix() {
+        let adapter = provider_adapter(ModelProvider::Codex);
+        let turn_1_policy = ResponsesRequestPolicy {
+            multi_agent_v2: true,
+            local_effort: Some(ReasoningEffort::High),
+            codex_permissions: Some(sandboxed_permissions(false)),
+            ..Default::default()
+        };
+        let mut req = serde_json::json!({
+            "input": [
+                {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "turn 1"}]}
+            ]
+        });
+        adapter.patch_responses_request(&mut req, turn_1_policy);
+        let turn_1_prefix = req["input"].as_array().unwrap().clone();
+
+        // Simulate Turn 2 carrying Turn 1's prefix + assistant reply + Turn 2 user message.
+        let input = req["input"].as_array_mut().unwrap();
+        input.push(serde_json::json!({"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "reply 1"}]}));
+        input.push(serde_json::json!({"type": "message", "role": "user", "content": [{"type": "input_text", "text": "turn 2"}]}));
+
+        let turn_2_policy = ResponsesRequestPolicy {
+            multi_agent_v2: true,
+            local_effort: Some(ReasoningEffort::Ultra),
+            ultra_effort: Some(ReasoningEffort::Xhigh),
+            codex_permissions: Some(sandboxed_permissions(true)),
+            ..Default::default()
+        };
+        adapter.patch_responses_request(&mut req, turn_2_policy.clone());
+
+        let patched = req["input"].as_array().unwrap();
+        assert_eq!(
+            &patched[..turn_1_prefix.len()],
+            turn_1_prefix.as_slice(),
+            "mid-session policy updates must not mutate the cached leading prefix"
+        );
+        assert_eq!(patched.last().unwrap()["role"], "user");
+        assert!(
+            patched[turn_1_prefix.len()..]
+                .iter()
+                .any(is_permissions_item),
+            "updated permissions must be appended after prior turn history"
+        );
+        assert!(
+            patched[turn_1_prefix.len()..]
+                .iter()
+                .any(is_multi_agent_mode_item),
+            "updated multi-agent mode must be appended after prior turn history"
+        );
+
+        // Retrying Turn 2 with the same updated policy must be idempotent.
+        let snapshot = req.clone();
+        adapter.patch_responses_request(&mut req, turn_2_policy);
+        assert_eq!(req, snapshot);
+    }
+
+    #[test]
+    fn byok_openai_api_strips_chatgpt_only_fields_and_caches_system_in_developer_prefix() {
+        let mut byok = serde_json::json!({
+            "model": "gpt-6.2-astra",
+            "instructions": null,
+            "client_metadata": {"x-codex-turn-metadata": "stale"},
+            "tools": [{"type": "function", "name": "lookup"}],
+            "reasoning": {"effort": "high", "context": "all_turns"},
+            "input": [
+                {"type": "message", "role": "system", "content": [{"type": "input_text", "text": "reusable system prompt"}]},
+                {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hello"}], "internal_chat_message_metadata_passthrough": {"k": "v"}}
+            ]
+        });
+        let policy = ResponsesRequestPolicy {
+            base_url: Some("https://api.openai.com/v1".to_owned()),
+            use_responses_lite: true,
+            codex_permissions: Some(sandboxed_permissions(true)),
+            session_id: Some("sess-byok".to_owned()),
+            ..Default::default()
+        };
+        provider_adapter(ModelProvider::Codex).patch_responses_request(&mut byok, policy);
+
+        assert!(
+            byok.get("client_metadata").is_none(),
+            "BYOK api.openai.com must never receive client_metadata"
+        );
+        assert!(
+            byok.get("instructions").is_none(),
+            "BYOK api.openai.com must place reusable system prompt in input[0] for GPT-6.2 caching"
+        );
+        assert!(
+            byok["reasoning"].get("context").is_none(),
+            "BYOK api.openai.com must not receive ChatGPT Responses Lite reasoning.context"
+        );
+        assert!(
+            byok.get("tools").is_some(),
+            "BYOK api.openai.com must not rewrite tools into Responses Lite additional_tools"
+        );
+        assert_eq!(byok["input"][0]["role"], "developer");
+        assert_eq!(
+            byok["input"][0]["content"][0]["text"],
+            "reusable system prompt"
+        );
+        assert!(is_permissions_item(&byok["input"][1]));
+        assert_eq!(byok["input"][2]["role"], "user");
+        assert!(
+            byok["input"][2]
+                .get("internal_chat_message_metadata_passthrough")
+                .is_none()
+        );
+
+        // Explicit compaction instructions on BYOK still survive.
+        let mut compact = serde_json::json!({
+            "model": "gpt-6.2-astra",
+            "instructions": "authoritative compact instructions",
+            "input": [
+                {"type": "message", "role": "system", "content": [{"type": "input_text", "text": "duplicate base"}]},
+                {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hello"}]}
+            ]
+        });
+        provider_adapter(ModelProvider::Codex).patch_responses_request(
+            &mut compact,
+            ResponsesRequestPolicy {
+                base_url: Some("https://api.openai.com/v1".to_owned()),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            compact["instructions"],
+            "authoritative compact instructions"
+        );
+        assert_eq!(compact["input"].as_array().unwrap().len(), 1);
+
+        // ChatGPT Codex backend retains client_metadata and top-level instructions.
+        let mut chatgpt = base_request();
+        provider_adapter(ModelProvider::Codex).patch_responses_request(
+            &mut chatgpt,
+            ResponsesRequestPolicy {
+                base_url: Some("https://chatgpt.com/backend-api/codex".to_owned()),
+                codex_permissions: Some(sandboxed_permissions(true)),
+                ..Default::default()
+            },
+        );
+        assert_eq!(chatgpt["instructions"], "base prompt");
+        assert!(
+            chatgpt["client_metadata"][X_CODEX_TURN_METADATA_HEADER]
+                .as_str()
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn codex_turn_metadata_escapes_non_ascii_to_valid_header_value() {
+        let mut request = base_request();
+        let mut perms = sandboxed_permissions(true);
+        perms.sandbox_profile = Some("ワークスペース-🚀-профиль".to_owned());
+        provider_adapter(ModelProvider::Codex).patch_responses_request(
+            &mut request,
+            ResponsesRequestPolicy {
+                base_url: Some("https://chatgpt.com/backend-api/codex".to_owned()),
+                codex_permissions: Some(perms),
+                session_id: Some("sess-日本語".to_owned()),
+                ..Default::default()
+            },
+        );
+        let raw_header = request["client_metadata"][X_CODEX_TURN_METADATA_HEADER]
+            .as_str()
+            .expect("metadata string");
+        assert!(
+            raw_header.is_ascii(),
+            "x-codex-turn-metadata must be pure ASCII: {raw_header}"
+        );
+        assert!(
+            HeaderValue::from_str(raw_header).is_ok(),
+            "encoded metadata must be a valid HTTP HeaderValue"
+        );
+        let decoded: Value = serde_json::from_str(raw_header).unwrap();
+        assert_eq!(
+            decoded["open_grok_sandbox_profile"],
+            "ワークスペース-🚀-профиль"
+        );
+        assert_eq!(decoded["session_id"], "sess-日本語");
+    }
+
+    #[test]
+    fn codex_strips_temperature_top_p_and_logprobs_when_reasoning_active_or_unsupported() {
+        let mut active = serde_json::json!({
+            "model": "gpt-6.1-sol",
+            "temperature": 0.7,
+            "top_p": 0.9,
+            "top_logprobs": 5,
+            "include": ["reasoning.encrypted_content", "message.output_text.logprobs"],
+            "reasoning": {"effort": "high"},
+            "input": [{"type": "message", "role": "user", "content": "hi"}]
+        });
+        provider_adapter(ModelProvider::Codex).patch_responses_request(
+            &mut active,
+            ResponsesRequestPolicy {
+                local_effort: Some(ReasoningEffort::High),
+                ..Default::default()
+            },
+        );
+        assert!(active.get("temperature").is_none());
+        assert!(active.get("top_p").is_none());
+        assert!(active.get("top_logprobs").is_none());
+        assert_eq!(
+            active["include"],
+            serde_json::json!(["reasoning.encrypted_content"])
+        );
+
+        // When reasoning effort is explicitly `none` and temperature is not marked unsupported, keep them.
+        let mut none_effort = serde_json::json!({
+            "model": "gpt-5.4",
+            "temperature": 0.4,
+            "top_p": 0.95,
+            "reasoning": {"effort": "none"},
+            "input": [{"type": "message", "role": "user", "content": "hi"}]
+        });
+        provider_adapter(ModelProvider::Codex).patch_responses_request(
+            &mut none_effort,
+            ResponsesRequestPolicy {
+                local_effort: Some(ReasoningEffort::None),
+                ..Default::default()
+            },
+        );
+        assert_eq!(none_effort["temperature"], 0.4);
+        assert_eq!(none_effort["top_p"], 0.95);
+
+        // Explicit wire_capabilities.supports_temperature = Some(false) always strips them.
+        let mut explicit_false = serde_json::json!({
+            "model": "gpt-5.4",
+            "temperature": 0.4,
+            "top_p": 0.95,
+            "reasoning": {"effort": "none"},
+            "input": [{"type": "message", "role": "user", "content": "hi"}]
+        });
+        provider_adapter(ModelProvider::Codex).patch_responses_request(
+            &mut explicit_false,
+            ResponsesRequestPolicy {
+                local_effort: Some(ReasoningEffort::None),
+                wire_capabilities: xai_grok_sampling_types::ModelWireCapabilities {
+                    supports_temperature: Some(false),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+        assert!(explicit_false.get("temperature").is_none());
+        assert!(explicit_false.get("top_p").is_none());
+    }
+
+    #[test]
+    fn codex_prompt_cache_controls_respect_endpoint_and_model_generation() {
+        let adapter = provider_adapter(ModelProvider::Codex);
+        let ttl_24h = xai_grok_sampling_types::ModelWireCapabilities {
+            prompt_cache_ttl: Some("24h".to_owned()),
+            ..Default::default()
+        };
+
+        // Pre-5.6 BYOK public OpenAI API: emits prompt_cache_retention, omits prompt_cache_options.
+        let mut pre_56_byok = serde_json::json!({
+            "model": "gpt-5.4",
+            "prompt_cache_options": {"mode": "implicit", "ttl": "12h"},
+            "input": [{"type": "message", "role": "user", "content": "hi"}]
+        });
+        adapter.patch_responses_request(
+            &mut pre_56_byok,
+            ResponsesRequestPolicy {
+                base_url: Some("https://api.openai.com/v1".to_owned()),
+                wire_capabilities: ttl_24h.clone(),
+                ..Default::default()
+            },
+        );
+        assert_eq!(pre_56_byok["prompt_cache_retention"], "24h");
+        assert!(pre_56_byok.get("prompt_cache_options").is_none());
+
+        // GPT-5.6+ / GPT-6.2+ BYOK public OpenAI API: strips prompt_cache_retention, emits prompt_cache_options.
+        for model in ["gpt-5.6-sol", "gpt-6.2-astra", "vega-alpha"] {
+            let mut modern_byok = serde_json::json!({
+                "model": model,
+                "prompt_cache_retention": "24h",
+                "input": [{"type": "message", "role": "user", "content": "hi"}]
+            });
+            adapter.patch_responses_request(
+                &mut modern_byok,
+                ResponsesRequestPolicy {
+                    base_url: Some("https://api.openai.com/v1".to_owned()),
+                    wire_capabilities: ttl_24h.clone(),
+                    ..Default::default()
+                },
+            );
+            assert!(
+                modern_byok.get("prompt_cache_retention").is_none(),
+                "{model} must never send prompt_cache_retention"
+            );
+            assert_eq!(
+                modern_byok["prompt_cache_options"],
+                serde_json::json!({"mode": "implicit", "ttl": "12h"})
+            );
+        }
+
+        // ChatGPT Codex backend: strips prompt_cache_options always, and strips prompt_cache_retention on GPT-5.6+.
+        let mut modern_chatgpt = serde_json::json!({
+            "model": "gpt-6.1-sol",
+            "prompt_cache_retention": "24h",
+            "prompt_cache_options": {"mode": "implicit", "ttl": "12h"},
+            "input": [{"type": "message", "role": "user", "content": "hi"}]
+        });
+        adapter.patch_responses_request(
+            &mut modern_chatgpt,
+            ResponsesRequestPolicy {
+                base_url: Some("https://chatgpt.com/backend-api/codex".to_owned()),
+                wire_capabilities: ttl_24h,
+                ..Default::default()
+            },
+        );
+        assert!(modern_chatgpt.get("prompt_cache_retention").is_none());
+        assert!(modern_chatgpt.get("prompt_cache_options").is_none());
+    }
+
+    #[test]
+    fn codex_strips_foreign_reasoning_encrypted_content_and_preserves_codex_origin() {
+        let codex_id = xai_grok_sampling_types::encode_reasoning_origin_id(
+            ModelProvider::Codex,
+            ApiBackend::Responses,
+            "rs_codex_1",
+        );
+        let xai_id = xai_grok_sampling_types::encode_reasoning_origin_id(
+            ModelProvider::Xai,
+            ApiBackend::Responses,
+            "tco_xai_1",
+        );
+        let deepseek_id = xai_grok_sampling_types::encode_reasoning_origin_id(
+            ModelProvider::DeepSeek,
+            ApiBackend::Responses,
+            "rs_ds_1",
+        );
+        let foreign_backend_id = xai_grok_sampling_types::encode_reasoning_origin_id(
+            ModelProvider::Codex,
+            ApiBackend::ChatCompletions,
+            "chat_1",
+        );
+
+        let mut request = serde_json::json!({
+            "input": [
+                {"type": "message", "role": "user", "content": "hi"},
+                {"type": "reasoning", "id": codex_id, "encrypted_content": "codex_enc", "summary": []},
+                {"type": "reasoning", "id": "rs_legacy_codex", "encrypted_content": "legacy_codex_enc", "summary": []},
+                {"type": "reasoning", "id": xai_id, "encrypted_content": "xai_enc", "summary": []},
+                {"type": "reasoning", "id": deepseek_id, "encrypted_content": "ds_enc", "summary": [{"type": "summary_text", "text": "visible thought"}]},
+                {"type": "reasoning", "id": "tco_legacy_xai", "encrypted_content": "legacy_xai_enc", "summary": []},
+                {"type": "reasoning", "id": foreign_backend_id, "encrypted_content": "chat_enc", "summary": []}
+            ]
+        });
+
+        provider_adapter(ModelProvider::Codex)
+            .patch_responses_request(&mut request, ResponsesRequestPolicy::default());
+
+        let input = request["input"].as_array().unwrap();
+        assert_eq!(input.len(), 4);
+        assert_eq!(input[0]["role"], "user");
+        // Codex-origin reasoning unwraps internal prefix and keeps encrypted_content.
+        assert_eq!(input[1]["id"], "rs_codex_1");
+        assert_eq!(input[1]["encrypted_content"], "codex_enc");
+        // Legacy unprefixed Codex reasoning survives untouched.
+        assert_eq!(input[2]["id"], "rs_legacy_codex");
+        assert_eq!(input[2]["encrypted_content"], "legacy_codex_enc");
+        // Foreign reasoning with visible summary drops encrypted_content and id, keeps summary.
+        assert!(input[3].get("encrypted_content").is_none());
+        assert!(input[3].get("id").is_none());
+        assert_eq!(input[3]["summary"][0]["text"], "visible thought");
+    }
+
+    #[test]
+    fn codex_deduplicates_tool_search_namespaces_and_normalizes_deferred_schemas() {
+        let mut request = serde_json::json!({
+            "tools": [
+                {
+                    "type": "namespace",
+                    "name": "mcp__github",
+                    "tools": [
+                        {
+                            "type": "function",
+                            "name": "list_prs",
+                            "defer_loading": true,
+                            "parameters": { "oneOf": [{"properties": {"repo": {"type": "string"}}}] }
+                        }
+                    ]
+                },
+                {
+                    "type": "function",
+                    "name": "eager_tool",
+                    "parameters": { "oneOf": [] }
+                }
+            ],
+            "input": [
+                {"type": "message", "role": "user", "content": "check PRs"},
+                {
+                    "type": "tool_search_output",
+                    "execution": "server",
+                    "tools": [
+                        {"type": "namespace", "name": "mcp__github", "tools": []},
+                        {"type": "namespace", "name": "mcp__linear", "tools": []}
+                    ]
+                },
+                {
+                    "type": "tool_search_output",
+                    "execution": "server",
+                    "tools": [
+                        {"type": "namespace", "name": "mcp__github", "tools": []},
+                        {"type": "namespace", "name": "mcp__slack", "tools": []}
+                    ]
+                }
+            ]
+        });
+
+        provider_adapter(ModelProvider::Codex)
+            .patch_responses_request(&mut request, ResponsesRequestPolicy::default());
+
+        assert_eq!(
+            request["tools"][0]["tools"][0]["parameters"]["type"],
+            "object"
+        );
+        assert!(
+            request["tools"][1]["parameters"].get("type").is_none(),
+            "non-deferred tools remain untouched"
+        );
+        let second_output_tools = request["input"][2]["tools"].as_array().unwrap();
+        assert_eq!(second_output_tools.len(), 1);
+        assert_eq!(second_output_tools[0]["name"], "mcp__slack");
     }
 }

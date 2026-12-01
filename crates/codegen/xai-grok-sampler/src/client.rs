@@ -2151,15 +2151,14 @@ impl SamplingClient {
             );
         }
 
-        let fireworks_reasoning_effort = (self.defaults.provider == ModelProvider::Fireworks)
-            .then_some(self.defaults.reasoning_effort)
-            .flatten()
-            .map(|default| request.reasoning_effort.unwrap_or(default));
+        if self.defaults.provider == ModelProvider::Fireworks {
+            request.reasoning_effort = self
+                .defaults
+                .reasoning_effort
+                .map(|default| request.reasoning_effort.unwrap_or(default));
+        }
         crate::provider::strip_foreign_chat_extensions(&mut request, self.defaults.provider);
         self.provider_adapter.sanitize_chat_request(&mut request);
-        if let Some(reasoning_effort) = fireworks_reasoning_effort {
-            request.reasoning_effort = Some(reasoning_effort);
-        }
 
         Ok(request)
     }
@@ -5218,19 +5217,35 @@ mod tests {
     fn fireworks_reasoning_requires_explicit_model_support() {
         let mut supported_config = minimal_config();
         supported_config.provider = ModelProvider::Fireworks;
-        supported_config.model = "accounts/fireworks/routers/kimi-k3-fast".to_owned();
+        supported_config.model = "accounts/fireworks/models/kimi-k3".to_owned();
         supported_config.reasoning_effort = Some(ReasoningEffort::High);
         supported_config.service_tier = Some("priority".to_owned());
         let supported = SamplingClient::new(supported_config).expect("Fireworks client");
         let mut supported_input =
-            ChatCompletionRequest::new("accounts/fireworks/routers/kimi-k3-fast", Vec::new());
-        supported_input.reasoning_effort = Some(ReasoningEffort::Low);
+            ChatCompletionRequest::new("accounts/fireworks/models/kimi-k3", Vec::new());
+        supported_input.reasoning_effort = Some(ReasoningEffort::Minimal);
         let supported_request = supported
             .apply_defaults(supported_input)
             .expect("supported Fireworks defaults");
         let supported_wire = serde_json::to_value(supported_request).unwrap();
         assert_eq!(supported_wire["reasoning_effort"], "low");
         assert_eq!(supported_wire["service_tier"], "priority");
+
+        let mut router_config = minimal_config();
+        router_config.provider = ModelProvider::Fireworks;
+        router_config.model = "accounts/fireworks/routers/kimi-k3-fast".to_owned();
+        router_config.reasoning_effort = Some(ReasoningEffort::High);
+        router_config.service_tier = Some("priority".to_owned());
+        let router = SamplingClient::new(router_config).expect("Fireworks router client");
+        let router_request = router
+            .apply_defaults(ChatCompletionRequest::new(
+                "accounts/fireworks/routers/kimi-k3-fast",
+                Vec::new(),
+            ))
+            .expect("router Fireworks defaults");
+        let router_wire = serde_json::to_value(router_request).unwrap();
+        assert_eq!(router_wire["reasoning_effort"], "high");
+        assert!(router_wire.get("service_tier").is_none());
 
         let mut unsupported_config = minimal_config();
         unsupported_config.provider = ModelProvider::Fireworks;
