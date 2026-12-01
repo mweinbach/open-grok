@@ -139,6 +139,10 @@ pub struct ChatCompletionRequest {
     /// client injects them after flattening.
     #[serde(skip)]
     pub extra_tool_entries: Vec<serde_json::Value>,
+    /// OpenRouter `plugins` (PDF `file-parser`, etc.). Serialized on Chat
+    /// Completions; other adapters leave this empty.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plugins: Option<Vec<serde_json::Value>>,
 
     /// Optional opaque tracing context (e.g., where to persist the finalized request payload).
     /// This is intentionally not serialized or deserialized.
@@ -179,6 +183,7 @@ impl ChatCompletionRequest {
             x_grok_deployment_id: None,
             x_grok_user_id: None,
             extra_tool_entries: Vec::new(),
+            plugins: None,
             trace: None,
         }
     }
@@ -211,6 +216,20 @@ pub enum ChatContentBlock {
     Text { text: String },
     #[serde(rename = "image_url")]
     ImageUrl { image_url: ImageUrl },
+    /// OpenRouter Chat Completions PDF / file part.
+    #[serde(rename = "file")]
+    File { file: ChatFilePart },
+}
+
+/// Nested `file` object for [`ChatContentBlock::File`].
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
+pub struct ChatFilePart {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub filename: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub file_data: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub file_url: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
@@ -323,7 +342,7 @@ impl ChatRequestMessage {
             .iter()
             .filter_map(|block| match block {
                 ChatContentBlock::Text { text } => Some(text.clone()),
-                ChatContentBlock::ImageUrl { .. } => None,
+                ChatContentBlock::ImageUrl { .. } | ChatContentBlock::File { .. } => None,
             })
             .collect::<Vec<_>>()
             .join("\n")
@@ -1300,6 +1319,8 @@ pub const SERVICE_TIER_DEFAULT_REQUEST_VALUE: &str = "default";
 pub const SERVICE_TIER_FAST_REQUEST_VALUE: &str = "priority";
 /// Slash-command / catalog display name for Fast mode.
 pub const SERVICE_TIER_FAST_NAME: &str = "fast";
+/// Wire/request value for Ultrafast mode (not in async-openai 0.33.1).
+pub const SERVICE_TIER_ULTRAFAST_REQUEST_VALUE: &str = "ultrafast";
 
 /// One selectable service tier advertised by a model catalog entry.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -1315,6 +1336,14 @@ impl ModelServiceTier {
         self.id == SERVICE_TIER_FAST_REQUEST_VALUE
             || self.name.eq_ignore_ascii_case(SERVICE_TIER_FAST_NAME)
             || self.id.eq_ignore_ascii_case(SERVICE_TIER_FAST_NAME)
+    }
+
+    pub fn is_ultrafast(&self) -> bool {
+        self.id
+            .eq_ignore_ascii_case(SERVICE_TIER_ULTRAFAST_REQUEST_VALUE)
+            || self
+                .name
+                .eq_ignore_ascii_case(SERVICE_TIER_ULTRAFAST_REQUEST_VALUE)
     }
 }
 
@@ -1408,6 +1437,17 @@ pub fn service_tier_to_responses_api(tier: &str) -> Option<crate::rs::ServiceTie
         "scale" => Some(crate::rs::ServiceTier::Scale),
         // Codex Fast mode uses the wire value `priority` (alias `fast`).
         "priority" | "fast" => Some(crate::rs::ServiceTier::Priority),
+        // `ultrafast` is not in async-openai 0.33.1's ServiceTier enum.
+        // Callers JSON-patch `"service_tier":"ultrafast"` after serialize.
+        _ => None,
+    }
+}
+
+/// Wire string for a catalog service-tier id, including values the typed
+/// Responses SDK cannot represent (currently `ultrafast`).
+pub fn service_tier_wire_value(tier: &str) -> Option<&'static str> {
+    match tier.trim().to_ascii_lowercase().as_str() {
+        "ultrafast" => Some("ultrafast"),
         _ => None,
     }
 }
@@ -1924,12 +1964,13 @@ impl ProviderProfile {
     /// OpenRouter's OpenAI-compatible Chat Completions gateway. Models are
     /// discovered live from `GET /models`, including per-model reasoning
     /// efforts. Hosted search uses `{ "type": "openrouter:web_search" }`
-    /// rather than OpenAI `web_search`.
+    /// rather than OpenAI `web_search`. Stateless Responses is available
+    /// (`store: false`); Code Mode stays unsupported.
     pub const OPENROUTER: Self = Self {
         provider: ModelProvider::OpenRouter,
         backends: ProviderBackends {
             chat_completions: true,
-            responses: None,
+            responses: Some(ResponsesDialect::OpenAi),
             messages: false,
             google_ai_studio: false,
         },
@@ -1940,7 +1981,7 @@ impl ProviderProfile {
         session_auth: BuiltInSessionAuthKind::ApiKeyOnly,
         xai_services: XaiServicePolicy::Denied,
         cache_policy: crate::CachePolicy::OPENROUTER,
-        tool_search: crate::ToolSearchCapability::None,
+        tool_search: crate::ToolSearchCapability::OpenRouter,
         compaction: crate::ProviderCompaction::LocalSummary,
         requires_encrypted_reasoning: false,
     };
@@ -2333,6 +2374,16 @@ pub struct CreateResponseWrapper {
     /// positions; the Codex transport restores the exact raw items after
     /// serialization.
     pub raw_input_replacements: Vec<crate::RawInputItemReplacement>,
+
+    /// OpenRouter `plugins` spliced onto the serialized Responses body.
+    pub plugins: Vec<serde_json::Value>,
+
+    /// Catalog/request service-tier id retained across the typed SDK boundary
+    /// so Codex can JSON-patch `ultrafast`.
+    pub service_tier: Option<String>,
+
+    /// When true, the Codex adapter emits `prompt_cache_options`.
+    pub emit_prompt_cache_options: bool,
 }
 
 impl CreateResponseWrapper {
@@ -2355,6 +2406,9 @@ impl CreateResponseWrapper {
             named_custom_tool_outputs: vec![],
             original_detail_custom_output_images: vec![],
             raw_input_replacements: vec![],
+            plugins: vec![],
+            service_tier: None,
+            emit_prompt_cache_options: false,
         }
     }
 }
@@ -2629,7 +2683,7 @@ mod tests {
                 name: "OpenRouter",
                 backends: ProviderBackends {
                     chat_completions: true,
-                    responses: None,
+                    responses: Some(ResponsesDialect::OpenAi),
                     messages: false,
                     google_ai_studio: false,
                 },
@@ -2677,6 +2731,15 @@ mod tests {
             assert_eq!(profile.xai_services, case.xai_services);
             assert_eq!(profile.cache_policy, case.provider.profile().cache_policy);
             assert_eq!(profile.compaction, case.provider.profile().compaction);
+            assert_eq!(
+                profile.tool_search,
+                match case.provider {
+                    ModelProvider::Xai => crate::ToolSearchCapability::ReservedName,
+                    ModelProvider::Codex => crate::ToolSearchCapability::OpenAiDeferred,
+                    ModelProvider::OpenRouter => crate::ToolSearchCapability::OpenRouter,
+                    _ => crate::ToolSearchCapability::None,
+                }
+            );
             assert_eq!(
                 profile.requires_encrypted_reasoning,
                 matches!(

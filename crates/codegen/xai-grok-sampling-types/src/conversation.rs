@@ -655,6 +655,12 @@ pub enum ContentPart {
     Text { text: Arc<str> },
     /// Image content (URL or base64 data URI)
     Image { url: Arc<str> },
+    /// PDF / document file (OpenRouter `file` part, Gemini inline PDF).
+    File {
+        filename: Option<Arc<str>>,
+        /// `data:application/pdf;base64,…` or a public URL.
+        url: Arc<str>,
+    },
 }
 
 /// Ordered content carried by a native custom-tool output.
@@ -954,6 +960,8 @@ pub enum HostedTool {
     UrlContext,
     /// OpenRouter Chat Completions server tool `{ "type": "openrouter:web_search" }`.
     OpenRouterWebSearch,
+    /// OpenRouter `{ "type": "openrouter:tool_search" }` (never deferred).
+    OpenRouterToolSearch,
     /// OpenAI/xAI hosted file search.
     FileSearch,
     /// OpenAI/xAI hosted code interpreter.
@@ -990,6 +998,7 @@ impl HostedTool {
             HostedTool::GoogleSearch { .. } => "google_search",
             HostedTool::UrlContext => "url_context",
             HostedTool::OpenRouterWebSearch => "openrouter:web_search",
+            HostedTool::OpenRouterToolSearch => "openrouter:tool_search",
             HostedTool::FileSearch => "file_search",
             HostedTool::CodeInterpreter => "code_interpreter",
             HostedTool::ImageGeneration => "image_generation",
@@ -1016,7 +1025,8 @@ impl crate::HostedToolDialect {
                     HostedTool::GoogleSearch { .. }
                     | HostedTool::UrlContext
                     | HostedTool::DeepSeekSearch
-                    | HostedTool::OpenRouterWebSearch,
+                    | HostedTool::OpenRouterWebSearch
+                    | HostedTool::OpenRouterToolSearch,
                 ) => None,
                 (Self::Xai, tool) => Some(tool.clone()),
                 (
@@ -1025,7 +1035,8 @@ impl crate::HostedToolDialect {
                     | HostedTool::GoogleSearch { .. }
                     | HostedTool::UrlContext
                     | HostedTool::DeepSeekSearch
-                    | HostedTool::OpenRouterWebSearch,
+                    | HostedTool::OpenRouterWebSearch
+                    | HostedTool::OpenRouterToolSearch,
                 ) => None,
                 (Self::OpenAi, tool) => Some(tool.clone()),
                 (Self::DeepSeek, HostedTool::WebSearch { .. }) => Some(HostedTool::DeepSeekSearch),
@@ -1053,6 +1064,9 @@ impl crate::HostedToolDialect {
                     Self::OpenRouter,
                     HostedTool::WebSearch { .. } | HostedTool::OpenRouterWebSearch,
                 ) => Some(HostedTool::OpenRouterWebSearch),
+                (Self::OpenRouter, HostedTool::OpenRouterToolSearch) => {
+                    Some(HostedTool::OpenRouterToolSearch)
+                }
                 (Self::OpenRouter, HostedTool::ClientCustom(tool)) => {
                     Some(HostedTool::ClientCustom(tool.clone()))
                 }
@@ -1118,6 +1132,7 @@ pub fn apply_tool_overrides(
             | HostedTool::GoogleSearch { .. }
             | HostedTool::UrlContext
             | HostedTool::OpenRouterWebSearch
+            | HostedTool::OpenRouterToolSearch
             | HostedTool::FileSearch
             | HostedTool::CodeInterpreter
             | HostedTool::ImageGeneration => {}
@@ -1258,6 +1273,10 @@ pub struct ConversationRequest {
     pub json_schema: Option<serde_json::Value>,
     /// Sticky routing key for prompt-cache reuse; overrides `x_grok_conv_id` for routing.
     pub prompt_cache_key: Option<String>,
+    /// GPT-5.6+ / Codex `prompt_cache_options` object. Default omit.
+    pub prompt_cache_options: Option<serde_json::Value>,
+    /// Gemini explicit cache resource name (`cachedContents/...`).
+    pub cached_content: Option<String>,
     /// What the sampler does when the response stops with `Length`.
     pub length_policy: LengthPolicy,
 }
@@ -1368,7 +1387,7 @@ fn custom_result_content(result: &ToolResultItem) -> Vec<CustomToolOutputContent
             url.clone(),
             CustomToolOutputImageDetail::Auto,
         )),
-        ContentPart::Text { .. } => None,
+        ContentPart::Text { .. } | ContentPart::File { .. } => None,
     }));
     content
 }
@@ -2023,7 +2042,9 @@ fn strip_images_where(
                                 text: Arc::<str>::from(IMAGE_STRIP_PLACEHOLDER),
                             };
                         }
-                        ContentPart::Image { .. } | ContentPart::Text { .. } => {}
+                        ContentPart::Image { .. }
+                        | ContentPart::Text { .. }
+                        | ContentPart::File { .. } => {}
                     }
                 }
             }
@@ -2033,7 +2054,9 @@ fn strip_images_where(
                         stripped.push(Arc::clone(url));
                         false
                     }
-                    ContentPart::Image { .. } | ContentPart::Text { .. } => true,
+                    ContentPart::Image { .. }
+                    | ContentPart::Text { .. }
+                    | ContentPart::File { .. } => true,
                 });
                 for part in &mut t.ordered_content {
                     match part {
@@ -2942,7 +2965,7 @@ impl ConversationItem {
                 .iter()
                 .filter_map(|p| match p {
                     ContentPart::Text { text } => Some(text.as_ref()),
-                    ContentPart::Image { .. } => None,
+                    ContentPart::Image { .. } | ContentPart::File { .. } => None,
                 })
                 .collect::<Vec<_>>()
                 .join("\n"),
@@ -3404,6 +3427,12 @@ impl From<ChatRequestMessage> for ConversationItem {
                         ChatContentBlock::ImageUrl { image_url } => ContentPart::Image {
                             url: Arc::<str>::from(image_url.url),
                         },
+                        ChatContentBlock::File { file } => ContentPart::File {
+                            filename: file.filename.map(Arc::<str>::from),
+                            url: Arc::<str>::from(
+                                file.file_data.or(file.file_url).unwrap_or_default(),
+                            ),
+                        },
                     })
                     .collect();
                 ConversationItem::User(UserItem {
@@ -3539,13 +3568,13 @@ pub fn conversation_item_to_chat_message(item: ConversationItem) -> ChatRequestM
     match item {
         ConversationItem::System(s) => ChatRequestMessage::system(s.content.as_ref()),
         ConversationItem::User(u) => {
-            let has_images = u
+            let has_non_text = u
                 .content
                 .iter()
-                .any(|p| matches!(p, ContentPart::Image { .. }));
+                .any(|p| matches!(p, ContentPart::Image { .. } | ContentPart::File { .. }));
             // if the user message does not contain images, prefer to collapse the content into a single text block
             // this is aligned with the legacy behavior before introducing the blocks support
-            let content = if !has_images {
+            let content = if !has_non_text {
                 let text = u
                     .content
                     .iter()
@@ -3569,6 +3598,19 @@ pub fn conversation_item_to_chat_message(item: ConversationItem) -> ChatRequestM
                                 url: url.as_ref().to_owned(),
                             },
                         },
+                        ContentPart::File { filename, url } => {
+                            let url = url.as_ref().to_owned();
+                            let is_data = url.starts_with("data:");
+                            ChatContentBlock::File {
+                                file: crate::ChatFilePart {
+                                    filename: filename
+                                        .as_ref()
+                                        .map(|name| name.as_ref().to_owned()),
+                                    file_data: is_data.then(|| url.clone()),
+                                    file_url: (!is_data).then_some(url),
+                                },
+                            }
+                        }
                     })
                     .collect();
                 MessageContent::Blocks(blocks)
@@ -4082,6 +4124,8 @@ const STRUCTURED_OUTPUT_SCHEMA_NAME: &str = "structured_output";
 
 impl From<ConversationRequest> for ChatCompletionRequest {
     fn from(req: ConversationRequest) -> Self {
+        let plugins = openrouter_plugins_for_request(&req);
+        let extra_tool_entries = extra_tool_entries(&req.hosted_tools);
         // Uses the reasoning-aware helper so `Reasoning` siblings collapse
         // into `reasoning_content` on the following assistant rather than
         // being emitted as empty assistant messages.
@@ -4153,10 +4197,46 @@ impl From<ConversationRequest> for ChatCompletionRequest {
             x_grok_agent_id: req.x_grok_agent_id,
             x_grok_deployment_id: req.x_grok_deployment_id,
             x_grok_user_id: req.x_grok_user_id,
-            extra_tool_entries: extra_tool_entries(&req.hosted_tools),
+            extra_tool_entries,
+            plugins,
             trace: None,
         }
     }
+}
+
+/// OpenRouter `file-parser` plugin when the conversation carries a PDF.
+pub fn openrouter_file_parser_plugin() -> serde_json::Value {
+    serde_json::json!({ "id": "file-parser" })
+}
+
+pub fn conversation_has_pdf(req: &ConversationRequest) -> bool {
+    req.items.iter().any(conversation_item_has_pdf)
+}
+
+fn conversation_item_has_pdf(item: &ConversationItem) -> bool {
+    match item {
+        ConversationItem::User(user) => user.content.iter().any(content_part_is_pdf),
+        ConversationItem::ToolResult(result) => result.images.iter().any(content_part_is_pdf),
+        _ => false,
+    }
+}
+
+fn content_part_is_pdf(part: &ContentPart) -> bool {
+    match part {
+        ContentPart::File { filename, url } => {
+            let name = filename.as_deref().unwrap_or("");
+            name.rsplit('.')
+                .next()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("pdf"))
+                || url.contains("application/pdf")
+                || url.to_ascii_lowercase().contains(".pdf")
+        }
+        _ => false,
+    }
+}
+
+pub fn openrouter_plugins_for_request(req: &ConversationRequest) -> Option<Vec<serde_json::Value>> {
+    conversation_has_pdf(req).then(|| vec![openrouter_file_parser_plugin()])
 }
 
 // ============================================================================
@@ -4586,6 +4666,12 @@ fn content_parts_to_easy_input_content(parts: &[ContentPart]) -> rs::EasyInputCo
                 file_id: None,
                 detail: rs::ImageDetail::default(),
             }),
+            ContentPart::File { filename, url } => {
+                let label = filename.as_deref().unwrap_or("document.pdf");
+                rs::InputContent::InputText(rs::InputTextContent {
+                    text: format!("[file: {label} {url}]"),
+                })
+            }
         })
         .collect();
 
@@ -4682,6 +4768,9 @@ pub fn extra_tool_entries(hosted_tools: &[HostedTool]) -> Vec<serde_json::Value>
                     "type": "openrouter:web_search",
                     "parameters": { "engine": "auto" },
                 }));
+            }
+            HostedTool::OpenRouterToolSearch => {
+                entries.push(serde_json::json!({ "type": "openrouter:tool_search" }));
             }
             HostedTool::FileSearch => {
                 entries.push(serde_json::json!({ "type": "file_search" }));
@@ -5466,6 +5555,10 @@ pub fn build_messages_request(req: &ConversationRequest) -> crate::messages::Mes
                         }
                     }
                 }
+                ContentPart::File { filename, url } => ContentBlock::Text {
+                    text: format!("[file: {}]", filename.as_deref().unwrap_or(url.as_ref())),
+                    cache_control: None,
+                },
             })
             .collect()
     };
@@ -5863,6 +5956,33 @@ pub fn build_google_ai_studio_request(
                         Part::text(format!("[image: {url}]"))
                     }
                 }
+                ContentPart::File { filename, url } => {
+                    if let Some(rest) = url.strip_prefix("data:") {
+                        if let Some((header, data)) = rest.split_once(',') {
+                            let mime_type = header
+                                .strip_suffix(";base64")
+                                .unwrap_or("application/pdf")
+                                .to_string();
+                            Part {
+                                inline_data: Some(Blob {
+                                    mime_type,
+                                    data: data.to_string(),
+                                }),
+                                ..Default::default()
+                            }
+                        } else {
+                            Part::text(format!(
+                                "[invalid file: {}]",
+                                filename.as_deref().unwrap_or(url.as_ref())
+                            ))
+                        }
+                    } else {
+                        Part::text(format!(
+                            "[file: {}]",
+                            filename.as_deref().unwrap_or(url.as_ref())
+                        ))
+                    }
+                }
             })
             .collect()
     };
@@ -6142,6 +6262,13 @@ pub fn build_google_ai_studio_request(
         None
     };
 
+    let cached_content = resolved_gemini_cached_content(req);
+    let (system_instruction, tools, tool_config) = if cached_content.is_some() {
+        (None, None, None)
+    } else {
+        (system_instruction, tools, tool_config)
+    };
+
     GenerateContentRequest {
         contents,
         system_instruction,
@@ -6149,6 +6276,56 @@ pub fn build_google_ai_studio_request(
         tool_config,
         generation_config,
         safety_settings: None,
+        cached_content,
+    }
+}
+
+fn resolved_gemini_cached_content(req: &ConversationRequest) -> Option<String> {
+    if !crate::google_ai_studio::gemini_supports_explicit_cache(req.model.as_deref()) {
+        return None;
+    }
+    req.cached_content.clone().or_else(|| {
+        req.prompt_cache_key
+            .as_ref()
+            .filter(|key| key.starts_with("cachedContents/"))
+            .cloned()
+    })
+}
+
+/// Build a `cachedContents.create` body from the stable prefix of a Gemini request.
+pub fn cached_contents_create_request_from_conversation(
+    req: &ConversationRequest,
+    ttl: &str,
+) -> crate::google_ai_studio::CachedContentsCreateRequest {
+    let built = build_google_ai_studio_request(&ConversationRequest {
+        cached_content: None,
+        prompt_cache_key: None,
+        items: req.items.clone(),
+        tools: req.tools.clone(),
+        hosted_tools: req.hosted_tools.clone(),
+        tool_choice: req.tool_choice.clone(),
+        model: req.model.clone(),
+        temperature: None,
+        max_output_tokens: None,
+        top_p: None,
+        reasoning_effort: None,
+        json_schema: None,
+        ..Default::default()
+    });
+    let model = req.model.as_deref().unwrap_or("gemini-3.5-flash");
+    let model = if model.starts_with("models/") {
+        model.to_owned()
+    } else {
+        format!("models/{model}")
+    };
+    crate::google_ai_studio::CachedContentsCreateRequest {
+        model,
+        display_name: req.prompt_cache_key.clone(),
+        system_instruction: built.system_instruction,
+        contents: built.contents,
+        tools: built.tools,
+        tool_config: built.tool_config,
+        ttl: Some(ttl.to_owned()),
     }
 }
 
@@ -6382,6 +6559,49 @@ mod google_ai_studio_tests {
         assert_eq!(thinking.thinking_budget, Some(16384));
         assert_eq!(thinking.include_thoughts, Some(true));
         assert!(thinking.thinking_level.is_none());
+    }
+
+    #[test]
+    fn gemini_explicit_cache_is_omitted_on_gemini_4_and_applied_on_3() {
+        let mut req = ConversationRequest::from_items(vec![ConversationItem::user("hi")]);
+        req.model = Some("gemini-3.6-flash".into());
+        req.cached_content = Some("cachedContents/abc".into());
+        req.tools = vec![ToolSpec {
+            name: "bash".into(),
+            description: None,
+            parameters: serde_json::json!({"type": "object"}),
+        }];
+        let mapped = build_google_ai_studio_request(&req);
+        assert_eq!(mapped.cached_content.as_deref(), Some("cachedContents/abc"));
+        assert!(mapped.system_instruction.is_none());
+        assert!(mapped.tools.is_none());
+
+        req.model = Some("gemini-4-hydrogen".into());
+        let mapped = build_google_ai_studio_request(&req);
+        assert_eq!(mapped.cached_content, None);
+        assert!(mapped.tools.is_some());
+    }
+
+    #[test]
+    fn cached_contents_create_copies_system_tools_and_contents() {
+        let mut req = ConversationRequest::from_items(vec![
+            ConversationItem::system("sys"),
+            ConversationItem::user("hi"),
+        ]);
+        req.model = Some("gemini-3.6-flash".into());
+        req.tools = vec![ToolSpec {
+            name: "bash".into(),
+            description: None,
+            parameters: serde_json::json!({"type": "object"}),
+        }];
+        req.prompt_cache_key = Some("session-prefix".into());
+        let created = cached_contents_create_request_from_conversation(&req, "3600s");
+        assert_eq!(created.model, "models/gemini-3.6-flash");
+        assert_eq!(created.display_name.as_deref(), Some("session-prefix"));
+        assert_eq!(created.ttl.as_deref(), Some("3600s"));
+        assert!(created.system_instruction.is_some());
+        assert!(created.tools.is_some());
+        assert!(!created.contents.is_empty());
     }
 
     #[test]
@@ -7789,6 +8009,32 @@ mod tests {
                 "type": "openrouter:web_search",
                 "parameters": { "engine": "auto" },
             })]
+        );
+        assert_eq!(
+            extra_tool_entries(&[HostedTool::OpenRouterToolSearch]),
+            vec![serde_json::json!({ "type": "openrouter:tool_search" })]
+        );
+        let search =
+            crate::HostedToolDialect::OpenRouter.hosted_tools(&[HostedTool::OpenRouterToolSearch]);
+        assert_eq!(search, vec![HostedTool::OpenRouterToolSearch]);
+    }
+
+    #[test]
+    fn openrouter_pdf_plugin_is_emitted_only_when_a_file_part_is_present() {
+        let text_only = ConversationRequest::from_items(vec![ConversationItem::user("hi")]);
+        assert!(openrouter_plugins_for_request(&text_only).is_none());
+        let mut with_pdf =
+            ConversationRequest::from_items(vec![ConversationItem::User(crate::UserItem {
+                content: vec![ContentPart::File {
+                    filename: Some(Arc::from("doc.pdf")),
+                    url: Arc::from("https://example.com/doc.pdf"),
+                }],
+                ..Default::default()
+            })]);
+        with_pdf.model = Some("openrouter/test".into());
+        assert_eq!(
+            openrouter_plugins_for_request(&with_pdf),
+            Some(vec![openrouter_file_parser_plugin()])
         );
     }
 

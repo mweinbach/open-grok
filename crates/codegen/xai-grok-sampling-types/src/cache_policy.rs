@@ -191,7 +191,7 @@ impl CachePolicy {
     };
 
     pub const GEMINI: Self = Self {
-        mode: CacheMode::Implicit,
+        mode: CacheMode::ImplicitAndExplicit,
         reports_reads: true,
         ..Self::NONE
     };
@@ -241,6 +241,9 @@ pub enum ToolSearchCapability {
     OpenAiDeferred,
     /// Anthropic Messages `defer_loading` + tool-search.
     AnthropicDeferLoading,
+    /// OpenRouter `{ "type": "openrouter:tool_search" }` plus Chat
+    /// Completions `tools[].function.defer_loading`.
+    OpenRouter,
     /// Name is reserved on the vendor (xAI `tool_search`); never emit it.
     ReservedName,
 }
@@ -302,6 +305,13 @@ mod tests {
             assert!(!CachePolicy::DEEPSEEK.forwards_key(backend));
             assert!(!CachePolicy::GEMINI.forwards_key(backend));
         }
+    }
+
+    #[test]
+    fn gemini_cache_policy_is_implicit_and_explicit() {
+        assert_eq!(CachePolicy::GEMINI.mode, CacheMode::ImplicitAndExplicit);
+        assert!(CachePolicy::GEMINI.reports_reads);
+        assert!(!CachePolicy::GEMINI.affinity.prompt_cache_key);
     }
 
     #[test]

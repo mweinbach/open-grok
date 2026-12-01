@@ -25,6 +25,57 @@ pub struct GenerateContentRequest {
     pub generation_config: Option<GenerationConfig>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub safety_settings: Option<Vec<SafetySetting>>,
+    /// Explicit cache resource (`cachedContents/{id}`). Gemini 4 is
+    /// implicit-cache only and must omit this field.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cached_content: Option<String>,
+}
+
+/// POST `/v1beta/cachedContents` request. Gemini 2.5 / 3 only.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct CachedContentsCreateRequest {
+    /// `models/{model}`
+    pub model: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub system_instruction: Option<Content>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub contents: Vec<Content>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tools: Option<Vec<Tool>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_config: Option<ToolConfig>,
+    /// Duration such as `"3600s"`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ttl: Option<String>,
+}
+
+/// Resource returned by `cachedContents.create`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct CachedContent {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expire_time: Option<String>,
+}
+
+/// Explicit `cachedContents` is Gemini 2.5 / 3 only. Gemini 4 is implicit-cache.
+pub fn gemini_supports_explicit_cache(model: Option<&str>) -> bool {
+    let Some(model) = model else {
+        return false;
+    };
+    let lower = model.to_ascii_lowercase();
+    if lower.contains("gemini-4") {
+        return false;
+    }
+    lower.contains("gemini-2.5") || lower.contains("gemini-3")
 }
 
 /// A single turn of conversation in Google AI Studio API.
@@ -315,4 +366,18 @@ pub struct UsageMetadata {
     pub cached_content_token_count: Option<u32>,
     #[serde(default)]
     pub thoughts_token_count: Option<u32>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::gemini_supports_explicit_cache;
+
+    #[test]
+    fn explicit_cache_is_gemini_2_5_and_3_only() {
+        assert!(gemini_supports_explicit_cache(Some("gemini-2.5-pro")));
+        assert!(gemini_supports_explicit_cache(Some("gemini-3.6-flash")));
+        assert!(!gemini_supports_explicit_cache(Some("gemini-4-hydrogen")));
+        assert!(!gemini_supports_explicit_cache(Some("gemini-1.5-pro")));
+        assert!(!gemini_supports_explicit_cache(None));
+    }
 }
