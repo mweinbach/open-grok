@@ -162,9 +162,11 @@ pub fn stream_google_ai_studio_for_provider<'a>(
 
                 if let Some(content) = candidate.content {
                     for part in content.parts {
-                        if let Some(signature) = part.thought_signature.as_deref().filter(|value| !value.is_empty()) {
-                            thought_signature = Some(signature.to_owned());
-                        }
+                        let part_signature = part
+                            .thought_signature
+                            .as_deref()
+                            .filter(|value| !value.is_empty())
+                            .map(str::to_owned);
                         if part.thought == Some(true) {
                             if let Some(text) = part.text {
                                 thinking_text.push_str(&text);
@@ -228,8 +230,17 @@ pub fn stream_google_ai_studio_for_provider<'a>(
                                     id: Arc::<str>::from(call_id),
                                     name: fc.name,
                                     arguments: Arc::<str>::from(args_str),
+                                    thought_signature: part_signature.and_then(|signature| {
+                                        signature_origin.map(|origin| {
+                                            xai_grok_sampling_types::encode_thought_signature(
+                                                origin, &signature,
+                                            )
+                                        })
+                                    }),
                                 },
                             );
+                        } else if let Some(signature) = part_signature {
+                            thought_signature = Some(signature);
                         }
                     }
                 }

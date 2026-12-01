@@ -413,6 +413,9 @@ pub struct ToolCallRequest {
     #[serde(rename = "type")]
     pub kind: ToolType,
     pub function: ToolCallFunction,
+    /// Gemini Chat Completions thought-signature envelope on this call.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extra_content: Option<serde_json::Value>,
 }
 
 impl ToolCallRequest {
@@ -421,6 +424,7 @@ impl ToolCallRequest {
             id: None,
             kind: ToolType::Function,
             function: ToolCallFunction::new(name, arguments),
+            extra_content: None,
         }
     }
 
@@ -542,6 +546,8 @@ pub struct ToolCallResponse {
     #[serde(rename = "type")]
     pub kind: String,
     pub function: ToolCallFunction,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extra_content: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -652,6 +658,10 @@ pub struct ToolCallDelta {
     /// The function name and/or argument fragment.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub function: Option<ToolCallFunctionDelta>,
+    /// Gemini Chat Completions thought-signature envelope
+    /// (`delta.tool_calls[].extra_content.google.thought_signature`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extra_content: Option<serde_json::Value>,
 }
 
 /// Streaming delta for function name/arguments within a tool call.

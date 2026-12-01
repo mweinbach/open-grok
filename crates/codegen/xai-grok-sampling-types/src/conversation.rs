@@ -778,6 +778,11 @@ pub struct ToolCall {
     pub name: String,
     /// JSON-encoded arguments
     pub arguments: Arc<str>,
+    /// Provider-scoped Google thought signature (`ogsig:<provider>:…`) for
+    /// this call. Gemini Chat Completions and native `functionCall` parts
+    /// carry the signature on the call itself, not the assistant message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thought_signature: Option<String>,
 }
 
 /// The transport shape of a client-executed tool call.
@@ -843,6 +848,7 @@ impl ToolCall {
             id: encode_custom_tool_call_id(call_id.as_ref(), item_id.as_ref()),
             name: name.into(),
             arguments: input.into(),
+            thought_signature: None,
         }
     }
 
@@ -3115,6 +3121,38 @@ pub fn decode_thought_signature(value: &str) -> Option<(&str, &str)> {
         .split_once(':')
 }
 
+/// Read `extra_content.google.thought_signature` from a Chat Completions
+/// message or tool-call envelope.
+pub fn google_thought_signature_from_extra(extra: &serde_json::Value) -> Option<&str> {
+    extra
+        .pointer("/google/thought_signature")
+        .and_then(serde_json::Value::as_str)
+        .filter(|value| !value.is_empty())
+}
+
+/// Gemini Chat Completions thought-signature envelope.
+pub fn google_thought_signature_extra(signature: &str) -> serde_json::Value {
+    serde_json::json!({ "google": { "thought_signature": signature } })
+}
+
+fn scoped_thought_signature(
+    payload: Option<&str>,
+    provider: crate::ModelProvider,
+    signature_route: bool,
+) -> Option<Option<String>> {
+    let payload = payload?;
+    Some(match decode_thought_signature(payload) {
+        Some((origin, signature))
+            if signature_route && origin == provider.as_str() && !signature.is_empty() =>
+        {
+            Some(signature.to_owned())
+        }
+        Some(_) => None,
+        None if signature_route => None,
+        None => return None,
+    })
+}
+
 /// Scope opaque reasoning payloads to the route a request is about to use.
 ///
 /// The Chat Completions and Google AI Studio conversions read
@@ -3137,22 +3175,29 @@ pub fn scope_reasoning_payloads_for_route(
         crate::ApiBackend::ChatCompletions | crate::ApiBackend::GoogleAiStudio
     );
     for item in items {
-        let ConversationItem::Reasoning(reasoning) = item else {
-            continue;
-        };
-        let Some(payload) = reasoning.encrypted_content.as_deref() else {
-            continue;
-        };
-        reasoning.encrypted_content = match decode_thought_signature(payload) {
-            Some((origin, signature))
-                if signature_route && origin == provider.as_str() && !signature.is_empty() =>
-            {
-                Some(signature.to_owned())
+        match item {
+            ConversationItem::Reasoning(reasoning) => {
+                if let Some(next) = scoped_thought_signature(
+                    reasoning.encrypted_content.as_deref(),
+                    provider,
+                    signature_route,
+                ) {
+                    reasoning.encrypted_content = next;
+                }
             }
-            Some(_) => None,
-            None if signature_route => None,
-            None => continue,
-        };
+            ConversationItem::Assistant(assistant) => {
+                for tool_call in &mut assistant.tool_calls {
+                    if let Some(next) = scoped_thought_signature(
+                        tool_call.thought_signature.as_deref(),
+                        provider,
+                        signature_route,
+                    ) {
+                        tool_call.thought_signature = next;
+                    }
+                }
+            }
+            _ => {}
+        }
     }
 }
 
@@ -3531,6 +3576,7 @@ impl From<ChatRequestMessage> for ConversationItem {
                         id: Arc::<str>::from(tc.id.unwrap_or_default()),
                         name: tc.function.name,
                         arguments: Arc::<str>::from(tc.function.arguments),
+                        thought_signature: None,
                     })
                     .collect();
 
@@ -3705,8 +3751,17 @@ pub fn conversation_item_to_chat_message(item: ConversationItem) -> ChatRequestM
                 .into_iter()
                 .map(|tc| {
                     let arguments = sanitize_tool_arguments(&tc.id, &tc.name, tc.arguments.clone());
-                    ToolCallRequest::function(tc.name, arguments.as_ref().to_owned())
-                        .with_id(tc.id.as_ref().to_owned())
+                    let mut request =
+                        ToolCallRequest::function(tc.name, arguments.as_ref().to_owned())
+                            .with_id(tc.id.as_ref().to_owned());
+                    if let Some(signature) = tc
+                        .thought_signature
+                        .as_deref()
+                        .filter(|value| !value.is_empty())
+                    {
+                        request.extra_content = Some(google_thought_signature_extra(signature));
+                    }
+                    request
                 })
                 .collect();
 
@@ -3895,9 +3950,16 @@ pub fn conversation_to_chat_messages(items: Vec<ConversationItem>) -> Vec<ChatRe
                     pending_reasoning.clear();
                 }
                 if let Some(signature) = pending_thought_signature.take() {
-                    msg.extra_content = Some(serde_json::json!({
-                        "google": { "thought_signature": signature }
-                    }));
+                    let extra = google_thought_signature_extra(&signature);
+                    if let Some(first_call) = msg
+                        .tool_calls
+                        .iter_mut()
+                        .find(|call| call.extra_content.is_none())
+                    {
+                        first_call.extra_content = Some(extra);
+                    } else if msg.tool_calls.is_empty() {
+                        msg.extra_content = Some(extra);
+                    }
                 }
                 out.push(msg);
             }
@@ -3951,6 +4013,11 @@ impl From<ChatResponseMessage> for ConversationItem {
                 id: Arc::<str>::from(tc.id),
                 name: tc.function.name,
                 arguments: Arc::<str>::from(tc.function.arguments),
+                thought_signature: tc
+                    .extra_content
+                    .as_ref()
+                    .and_then(google_thought_signature_from_extra)
+                    .map(str::to_owned),
             })
             .collect();
 
@@ -4036,6 +4103,7 @@ pub fn response_to_conversation_items_with_client_custom_tools(
                     id: Arc::<str>::from(fc.call_id),
                     name: fc.name,
                     arguments: Arc::<str>::from(fc.arguments),
+                    thought_signature: None,
                 });
             }
             rs::OutputItem::Reasoning(r) => {
@@ -4719,6 +4787,31 @@ fn conversation_item_to_input_items(item: &ConversationItem) -> Vec<rs::InputIte
     }
 }
 
+fn responses_input_file(filename: Option<&str>, url: &str) -> rs::InputContent {
+    let mut body = serde_json::Map::new();
+    if let Some(name) = filename.filter(|name| !name.is_empty()) {
+        body.insert(
+            "filename".to_owned(),
+            serde_json::Value::String(name.to_owned()),
+        );
+    }
+    if url.starts_with("data:") {
+        body.insert(
+            "file_data".to_owned(),
+            serde_json::Value::String(url.to_owned()),
+        );
+    } else {
+        body.insert(
+            "file_url".to_owned(),
+            serde_json::Value::String(url.to_owned()),
+        );
+    }
+    rs::InputContent::InputFile(
+        serde_json::from_value(serde_json::Value::Object(body))
+            .expect("async-openai InputFileContent accepts filename plus file_url or file_data"),
+    )
+}
+
 /// Convert ContentParts to Responses API EasyInputContent
 fn content_parts_to_easy_input_content(parts: &[ContentPart]) -> rs::EasyInputContent {
     if parts.len() == 1
@@ -4739,10 +4832,7 @@ fn content_parts_to_easy_input_content(parts: &[ContentPart]) -> rs::EasyInputCo
                 detail: rs::ImageDetail::default(),
             }),
             ContentPart::File { filename, url } => {
-                let label = filename.as_deref().unwrap_or("document.pdf");
-                rs::InputContent::InputText(rs::InputTextContent {
-                    text: format!("[file: {label} {url}]"),
-                })
+                responses_input_file(filename.as_deref(), url.as_ref())
             }
         })
         .collect();
@@ -5958,6 +6048,7 @@ impl From<crate::messages::MessagesResponse> for ConversationItem {
                         arguments: Arc::<str>::from(
                             serde_json::to_string(&input).unwrap_or_default(),
                         ),
+                        thought_signature: None,
                     });
                 }
                 // Thinking dropped — see doc comment above.
@@ -6087,11 +6178,17 @@ pub fn build_google_ai_studio_request(
                 for (index, tc) in a.tool_calls.iter().enumerate() {
                     tool_call_names.insert(tc.id.to_string(), tc.name.clone());
                     let args = serde_json::from_str(&tc.arguments).unwrap_or(serde_json::json!({}));
-                    let thought_signature = if index == 0 {
-                        pending_thought_signature.take()
-                    } else {
-                        None
-                    };
+                    let thought_signature = tc
+                        .thought_signature
+                        .clone()
+                        .filter(|value| !value.is_empty())
+                        .or_else(|| {
+                            if index == 0 {
+                                pending_thought_signature.take()
+                            } else {
+                                None
+                            }
+                        });
                     parts.push(Part {
                         function_call: Some(crate::google_ai_studio::FunctionCall {
                             name: tc.name.clone(),
@@ -6432,6 +6529,7 @@ impl From<crate::google_ai_studio::GenerateContentResponse> for ConversationItem
                             id: Arc::<str>::from(id),
                             name: fc.name,
                             arguments: Arc::<str>::from(fc.args.to_string()),
+                            thought_signature: None,
                         });
                     }
                 }
@@ -6498,6 +6596,7 @@ impl From<crate::google_ai_studio::GenerateContentResponse> for ConversationResp
                             id: Arc::<str>::from(id),
                             name: fc.name,
                             arguments: Arc::<str>::from(fc.args.to_string()),
+                            thought_signature: None,
                         });
                     }
                 }
@@ -6554,6 +6653,7 @@ mod google_ai_studio_tests {
                         id: Arc::<str>::from("call_1"),
                         name: "bash".to_string(),
                         arguments: Arc::<str>::from(r#"{"cmd":"echo hi"}"#),
+                        thought_signature: None,
                     }],
                     model_id: None,
                     model_fingerprint: None,
@@ -6713,6 +6813,44 @@ mod google_ai_studio_tests {
     }
 
     #[test]
+    fn google_native_function_call_uses_per_call_thought_signature() {
+        let request =
+            ConversationRequest::from_items(vec![ConversationItem::assistant_tool_calls(vec![
+                ToolCall {
+                    id: Arc::from("call_1"),
+                    name: "read".into(),
+                    arguments: Arc::from("{}"),
+                    thought_signature: Some("sig-a".into()),
+                },
+                ToolCall {
+                    id: Arc::from("call_2"),
+                    name: "write".into(),
+                    arguments: Arc::from("{}"),
+                    thought_signature: Some("sig-b".into()),
+                },
+            ])]);
+        let mapped = build_google_ai_studio_request(&request);
+        let parts = &mapped.contents[0].parts;
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts[0].thought_signature.as_deref(), Some("sig-a"));
+        assert_eq!(parts[1].thought_signature.as_deref(), Some("sig-b"));
+        assert_eq!(
+            parts[0]
+                .function_call
+                .as_ref()
+                .map(|call| call.name.as_str()),
+            Some("read")
+        );
+        assert_eq!(
+            parts[1]
+                .function_call
+                .as_ref()
+                .map(|call| call.name.as_str()),
+            Some("write")
+        );
+    }
+
+    #[test]
     fn chat_messages_fold_gemini_thought_signatures_into_extra_content() {
         let mut reasoning = synthesized_reasoning_item("");
         reasoning.encrypted_content = Some("sig-abc".to_owned());
@@ -6729,6 +6867,72 @@ mod google_ai_studio_tests {
                 .and_then(|value| value.pointer("/google/thought_signature"))
                 .and_then(serde_json::Value::as_str),
             Some("sig-abc")
+        );
+    }
+
+    #[test]
+    fn chat_messages_fold_gemini_thought_signatures_onto_tool_calls() {
+        let items = vec![ConversationItem::assistant_tool_calls(vec![
+            ToolCall {
+                id: Arc::from("call_1"),
+                name: "read".into(),
+                arguments: Arc::from("{}"),
+                thought_signature: Some("sig-first".into()),
+            },
+            ToolCall {
+                id: Arc::from("call_2"),
+                name: "write".into(),
+                arguments: Arc::from("{}"),
+                thought_signature: Some("sig-second".into()),
+            },
+        ])];
+        let messages = conversation_to_chat_messages(items);
+        assert_eq!(messages.len(), 1);
+        assert!(messages[0].extra_content.is_none());
+        assert_eq!(
+            google_thought_signature_from_extra(
+                messages[0].tool_calls[0]
+                    .extra_content
+                    .as_ref()
+                    .expect("first call extra_content")
+            ),
+            Some("sig-first")
+        );
+        assert_eq!(
+            google_thought_signature_from_extra(
+                messages[0].tool_calls[1]
+                    .extra_content
+                    .as_ref()
+                    .expect("second call extra_content")
+            ),
+            Some("sig-second")
+        );
+    }
+
+    #[test]
+    fn pending_thought_signature_attaches_to_first_unsigned_tool_call() {
+        let mut reasoning = synthesized_reasoning_item("");
+        reasoning.encrypted_content = Some("sig-pending".to_owned());
+        let items = vec![
+            ConversationItem::Reasoning(reasoning),
+            ConversationItem::assistant_tool_calls(vec![ToolCall {
+                id: Arc::from("call_1"),
+                name: "read".into(),
+                arguments: Arc::from("{}"),
+                thought_signature: None,
+            }]),
+        ];
+        let messages = conversation_to_chat_messages(items);
+        assert_eq!(messages.len(), 1);
+        assert!(messages[0].extra_content.is_none());
+        assert_eq!(
+            google_thought_signature_from_extra(
+                messages[0].tool_calls[0]
+                    .extra_content
+                    .as_ref()
+                    .expect("first call extra_content")
+            ),
+            Some("sig-pending")
         );
     }
 
@@ -6778,6 +6982,41 @@ mod google_ai_studio_tests {
                 "{backend:?}"
             );
         }
+    }
+
+    #[test]
+    fn signature_routes_keep_tool_call_signatures_for_matching_provider() {
+        use crate::{ApiBackend, ModelProvider};
+        let mut items = vec![ConversationItem::assistant_tool_calls(vec![
+            ToolCall {
+                id: Arc::from("call_1"),
+                name: "read".into(),
+                arguments: Arc::from("{}"),
+                thought_signature: Some(encode_thought_signature(ModelProvider::Gemini, "own")),
+            },
+            ToolCall {
+                id: Arc::from("call_2"),
+                name: "write".into(),
+                arguments: Arc::from("{}"),
+                thought_signature: Some(encode_thought_signature(
+                    ModelProvider::OpenCodeGo,
+                    "foreign",
+                )),
+            },
+        ])];
+        scope_reasoning_payloads_for_route(
+            &mut items,
+            ModelProvider::Gemini,
+            ApiBackend::ChatCompletions,
+        );
+        let ConversationItem::Assistant(assistant) = &items[0] else {
+            panic!("expected assistant");
+        };
+        assert_eq!(
+            assistant.tool_calls[0].thought_signature.as_deref(),
+            Some("own")
+        );
+        assert_eq!(assistant.tool_calls[1].thought_signature, None);
     }
 
     #[test]
@@ -6914,6 +7153,7 @@ mod compaction_item_bridge_tests {
             id: "tc1".into(),
             name: "read_file".into(),
             arguments: "{}".into(),
+            thought_signature: None,
         }]);
         assert_eq!(CompactionItem::text(&tool_only), None);
     }
@@ -6924,6 +7164,7 @@ mod compaction_item_bridge_tests {
             id: "tc1".into(),
             name: "read_file".into(),
             arguments: "{}".into(),
+            thought_signature: None,
         }]);
         assert!(CompactionItem::has_tool_requests(&with_tools));
         assert!(!CompactionItem::has_tool_requests(
@@ -7406,6 +7647,7 @@ mod tests {
                 id: Arc::<str>::from("call-xai-exec"),
                 name: "exec".into(),
                 arguments: Arc::<str>::from(r#"{"source":"return 42"}"#),
+                thought_signature: None,
             }]),
             ConversationItem::custom_tool_output(
                 CustomToolOutputItem::text("call-xai-exec", "notify one").with_name("exec"),
@@ -7573,6 +7815,7 @@ mod tests {
                 id: Arc::<str>::from("call-exec"),
                 name: "exec".into(),
                 arguments: Arc::<str>::from(r#"{"source":"return 42"}"#),
+                thought_signature: None,
             }]),
             ConversationItem::custom_tool_output(
                 CustomToolOutputItem::text("call-exec", "notify one").with_name("exec"),
@@ -7713,6 +7956,7 @@ mod tests {
             id: Arc::from(call_id),
             name: "send_message".into(),
             arguments: Arc::from(raw_call["arguments"].as_str().unwrap()),
+            thought_signature: None,
         }]);
         if let ConversationItem::Assistant(assistant) = &mut assistant {
             assistant.content = Arc::from("Working");
@@ -8208,6 +8452,41 @@ mod tests {
     }
 
     #[test]
+    fn responses_file_parts_serialize_as_input_file() {
+        let req = ConversationRequest::from_items(vec![ConversationItem::User(crate::UserItem {
+            content: vec![
+                ContentPart::File {
+                    filename: Some(Arc::from("doc.pdf")),
+                    url: Arc::from("https://example.com/doc.pdf"),
+                },
+                ContentPart::File {
+                    filename: Some(Arc::from("inline.pdf")),
+                    url: Arc::from("data:application/pdf;base64,AAAA"),
+                },
+            ],
+            ..Default::default()
+        })]);
+        let responses_req: rs::CreateResponse = (&req).into();
+        let rs::InputParam::Items(items) = responses_req.input else {
+            panic!("Expected Items input");
+        };
+        let dumped = serde_json::to_value(&items).expect("serialize input items");
+        let dumped = dumped.to_string();
+        assert!(
+            dumped.contains("\"input_file\""),
+            "expected input_file parts, got {dumped}"
+        );
+        assert!(dumped.contains("\"file_url\":\"https://example.com/doc.pdf\""));
+        assert!(dumped.contains("\"filename\":\"doc.pdf\""));
+        assert!(dumped.contains("\"file_data\":\"data:application/pdf;base64,AAAA\""));
+        assert!(dumped.contains("\"filename\":\"inline.pdf\""));
+        assert!(
+            !dumped.contains("[file:"),
+            "file parts must not degrade to input_text, got {dumped}"
+        );
+    }
+
+    #[test]
     fn function_tool_colliding_with_hosted_x_search_is_dropped() {
         let mut req = ConversationRequest::from_items(vec![ConversationItem::user("hi")])
             .with_tools(vec![ToolSpec {
@@ -8577,6 +8856,7 @@ mod tests {
                     name: "read_file".to_string(),
                     arguments: r#"{"path": "/foo.txt"}"#.to_string(),
                 },
+                extra_content: None,
             }],
             tool_call_id: None,
             citations: None,
@@ -8780,6 +9060,7 @@ mod tests {
             id: "call_abc123".into(),
             name: "read_file".to_string(),
             arguments: r#"{"path": "/foo.txt", "limit": 100}"#.into(),
+            thought_signature: None,
         };
 
         let item = ConversationItem::assistant_tool_calls(vec![tool_call.clone()]);
@@ -8815,16 +9096,19 @@ mod tests {
                 id: "call_1".into(),
                 name: "read_file".to_string(),
                 arguments: r#"{"path": "/a.txt"}"#.into(),
+                thought_signature: None,
             },
             ToolCall {
                 id: "call_2".into(),
                 name: "bash".to_string(),
                 arguments: r#"{"command": "ls -la"}"#.into(),
+                thought_signature: None,
             },
             ToolCall {
                 id: "call_3".into(),
                 name: "grep".to_string(),
                 arguments: r#"{"pattern": "TODO", "path": "."}"#.into(),
+                thought_signature: None,
             },
         ];
 
@@ -8857,6 +9141,7 @@ mod tests {
                 id: "call_1".into(),
                 name: "read_file".to_string(),
                 arguments: r#"{"path": "/test.txt"}"#.into(),
+                thought_signature: None,
             }],
             model_id: Some("grok-3".to_string()),
             model_fingerprint: None,
@@ -8884,6 +9169,7 @@ mod tests {
                 id: "call_1".into(),
                 name: "bash".to_string(),
                 arguments: r#"{"command": "ls"}"#.into(),
+                thought_signature: None,
             }]),
         ]);
 
@@ -8918,6 +9204,7 @@ mod tests {
                 id: "call_1".into(),
                 name: "bash".to_string(),
                 arguments: r#"{"command": "ls"}"#.into(),
+                thought_signature: None,
             }]),
             ConversationItem::tool_result("call_1", "file1.txt\nfile2.txt\nfile3.txt"),
         ]);
@@ -8958,11 +9245,13 @@ mod tests {
                     id: "call_1".into(),
                     name: "bash".to_string(),
                     arguments: r#"{"command": "ls"}"#.into(),
+                    thought_signature: None,
                 },
                 ToolCall {
                     id: "call_2".into(),
                     name: "bash".to_string(),
                     arguments: r#"{"command": "pwd"}"#.into(),
+                    thought_signature: None,
                 },
             ]),
             ConversationItem::tool_result("call_1", "output1"),
@@ -9741,6 +10030,7 @@ mod tests {
             id: "call_1".into(),
             name: "complex_tool".to_string(),
             arguments: complex_args.into(),
+            thought_signature: None,
         };
 
         let item = ConversationItem::assistant_tool_calls(vec![tool_call]);
@@ -9773,6 +10063,7 @@ mod tests {
             id: "functions.search_replace:10".into(),
             name: "search_replace".to_string(),
             arguments: bad_args.into(),
+            thought_signature: None,
         };
 
         let item = ConversationItem::assistant_tool_calls(vec![tool_call]);
@@ -9798,6 +10089,7 @@ mod tests {
             id: "call_1".into(),
             name: "search_replace".to_string(),
             arguments: valid_args.into(),
+            thought_signature: None,
         };
 
         let item = ConversationItem::assistant_tool_calls(vec![tool_call]);
@@ -9817,6 +10109,7 @@ mod tests {
             id: "call_bad".into(),
             name: "search_replace".to_string(),
             arguments: bad_args.into(),
+            thought_signature: None,
         };
 
         let item = ConversationItem::assistant_tool_calls(vec![tool_call]);
@@ -10067,6 +10360,7 @@ mod tests {
                 id: id.as_str().into(),
                 name: "read_file".to_string(),
                 arguments: r#"{"path": "src/main.rs"}"#.into(),
+                thought_signature: None,
             }]),
             ConversationItem::tool_result(id, "fn main() {}"),
         ]
@@ -10287,6 +10581,7 @@ mod tests {
                 id: "call_1".into(),
                 name: "read_file".to_string(),
                 arguments: r#"{"path": "src/main.rs"}"#.into(),
+                thought_signature: None,
             }]),
             ConversationItem::tool_result("call_1", "fn main() {}"),
             ConversationItem::assistant("I see the issue. Let me fix it."),
@@ -10295,6 +10590,7 @@ mod tests {
                 id: "call_2".into(),
                 name: "search_replace".to_string(),
                 arguments: "{}".into(),
+                thought_signature: None,
             }]),
         ];
 
@@ -10357,11 +10653,13 @@ mod tests {
                     id: "call_A".into(),
                     name: "grep".to_string(),
                     arguments: "{}".into(),
+                    thought_signature: None,
                 },
                 ToolCall {
                     id: "call_B".into(),
                     name: "read_file".to_string(),
                     arguments: "{}".into(),
+                    thought_signature: None,
                 },
             ]),
             // Only one of two tool results arrived
@@ -10430,6 +10728,7 @@ mod tests {
                     id: "call_1".into(),
                     name: "read_file".to_string(),
                     arguments: r#"{"path":"src/main.rs"}"#.into(),
+                    thought_signature: None,
                 }],
                 model_id: Some("messages-compatible-model".into()),
                 model_fingerprint: None,
@@ -10450,6 +10749,7 @@ mod tests {
                     id: "call_2".into(),
                     name: "search_replace".to_string(),
                     arguments: "{}".into(),
+                    thought_signature: None,
                 }],
                 model_id: Some("messages-compatible-model".into()),
                 model_fingerprint: None,
@@ -10713,6 +11013,7 @@ mod tests {
             id: "call_1".into(),
             name: "search_replace".to_string(),
             arguments: malformed.clone().into(),
+            thought_signature: None,
         };
         // Must not panic.
         let item = ConversationItem::assistant_tool_calls(vec![tool_call]);
@@ -10726,6 +11027,7 @@ mod tests {
             id: "call_2".into(),
             name: "search_replace".to_string(),
             arguments: bad_args.clone().into(),
+            thought_signature: None,
         };
         let item_valid = ConversationItem::assistant_tool_calls(vec![tool_call_valid]);
         let chat_msg_valid = conversation_item_to_chat_message(item_valid);
@@ -10778,6 +11080,7 @@ mod tests {
                 id: "call_1".into(),
                 name: "bash".to_string(),
                 arguments: "{}".into(),
+                thought_signature: None,
             }]),
             ConversationItem::tool_result("call_1", "result"),
             ConversationItem::assistant("Done"),
@@ -11170,6 +11473,8 @@ mod tests {
                     id: "call_1".into(),
                     name: "read_file".to_string(),
                     arguments: format!(r#"{{"target_file":"{worktree}/src/main.rs"}}"#).into(),
+                    thought_signature: None,
+
                 },
                 ToolCall {
                     id: "call_2".into(),
@@ -11177,6 +11482,8 @@ mod tests {
                     arguments: format!(
                         r#"{{"file_path":"{worktree}/src/lib.rs","old_string":"foo","new_string":"bar"}}"#
                     ).into(),
+                    thought_signature: None,
+
                 },
                 ToolCall {
                     id: "call_3".into(),
@@ -11184,6 +11491,8 @@ mod tests {
                     arguments: format!(
                         r#"{{"command":"cargo test --manifest-path {worktree}/Cargo.toml"}}"#
                     ).into(),
+                    thought_signature: None,
+
                 },
             ],
             model_id: None,
@@ -11308,6 +11617,7 @@ mod tests {
                     arguments: format!(
                         r#"{{"file_path":"{worktree}/src/main.rs","old_string":"fn main() {{}}","new_string":"fn main() {{\n    println!(\"Hello\");\n}}"}}"#
                     ).into(),
+                    thought_signature: None,
                 }],
                 model_id: None,
                 model_fingerprint: None,
@@ -11359,6 +11669,7 @@ mod tests {
                     id: "call_1".into(),
                     name: "read_file".to_string(),
                     arguments: format!(r#"{{"target_file":"{root}/src/main.rs"}}"#).into(),
+                    thought_signature: None,
                 }],
                 model_id: None,
                 model_fingerprint: None,
@@ -11456,6 +11767,7 @@ mod tests {
                 id: "call_1".into(),
                 name: "run_terminal_cmd".to_string(),
                 arguments: r#"{"command":"echo hello"}"#.into(),
+                thought_signature: None,
             }],
             model_id: None,
             model_fingerprint: None,
@@ -11483,11 +11795,13 @@ mod tests {
                 id: "call_1".into(),
                 name: "read_file".to_string(),
                 arguments: format!(r#"{{"target_file":"{worktree}/src/main.rs"}}"#).into(),
+                thought_signature: None,
             },
             ToolCall {
                 id: "call_2".into(),
                 name: "grep".to_string(),
                 arguments: format!(r#"{{"pattern":"TODO","path":"{worktree}/src"}}"#).into(),
+                thought_signature: None,
             },
         ])];
 
@@ -11559,6 +11873,7 @@ mod tests {
                 id: "1".into(),
                 name: "test".to_string(),
                 arguments: "{}".into(),
+                thought_signature: None,
             }])],
             stop_reason: None,
             usage: None,
@@ -11632,6 +11947,7 @@ mod tests {
                     id: "call_1".into(),
                     name: "read_file".to_string(),
                     arguments: "{}".into(),
+                    thought_signature: None,
                 }],
                 model_id: None,
                 model_fingerprint: None,
@@ -11661,11 +11977,13 @@ mod tests {
                     id: "1".into(),
                     name: "read_file".to_string(),
                     arguments: "{}".into(),
+                    thought_signature: None,
                 },
                 ToolCall {
                     id: "2".into(),
                     name: "bash".to_string(),
                     arguments: "{}".into(),
+                    thought_signature: None,
                 },
             ])],
             stop_reason: Some(StopReason::ToolCalls),
@@ -11777,6 +12095,7 @@ mod tests {
                 id: "1".into(),
                 name: "read_file".to_string(),
                 arguments: "{}".into(),
+                thought_signature: None,
             }])],
             stop_reason: Some(StopReason::ToolCalls),
             usage: None,
@@ -11900,6 +12219,7 @@ mod tests {
             id: "call_123".into(),
             name: "bash".to_string(),
             arguments: r#"{"command": "ls"}"#.into(),
+            thought_signature: None,
         };
 
         let json = serde_json::to_string(&tool_call).expect("Should serialize");
@@ -11938,6 +12258,7 @@ mod tests {
                     id: (*id).into(),
                     name: (*name).into(),
                     arguments: "{}".into(),
+                    thought_signature: None,
                 })
                 .collect(),
             model_id: None,
@@ -12788,6 +13109,7 @@ mod tests {
                 id: "call_1".into(),
                 name: "read_file".to_string(),
                 arguments: r#"{"target_file": "photo.png"}"#.into(),
+                thought_signature: None,
             }]),
             ConversationItem::tool_result_with_images(
                 "call_1",
@@ -12838,6 +13160,7 @@ mod tests {
                 id: "call_1".into(),
                 name: "bash".to_string(),
                 arguments: r#"{"command": "ls"}"#.into(),
+                thought_signature: None,
             }]),
             ConversationItem::tool_result("call_1", "file1.txt\nfile2.txt"),
         ]);
@@ -12903,6 +13226,7 @@ mod tests {
                     id: "call_1".into(),
                     name: "read_file".to_string(),
                     arguments: "{}".into(),
+                    thought_signature: None,
                 }],
                 model_id: None,
                 model_fingerprint: None,
@@ -13404,6 +13728,7 @@ mod tests {
             id: "tc1".into(),
             name: "read_file".into(),
             arguments: "{}".into(),
+            thought_signature: None,
         }]));
         assert!(resp.empty_reason().is_none());
         assert!(!resp.is_empty());
@@ -13479,6 +13804,7 @@ mod tests {
             id: "tc1".into(),
             name: "do_thing".into(),
             arguments: arguments.into(),
+            thought_signature: None,
         };
         let text = length(ConversationItem::assistant("partial"));
         let empty = length(ConversationItem::assistant(""));
@@ -14842,6 +15168,7 @@ mod tests {
                     id: Arc::<str>::from("call_1"),
                     name: "read_file".to_string(),
                     arguments: Arc::<str>::from("{}"),
+                    thought_signature: None,
                 }],
                 model_id: None,
                 model_fingerprint: None,
@@ -15042,6 +15369,7 @@ mod tests {
             id: Arc::<str>::from("call_1"),
             name: "exec".to_owned(),
             arguments: Arc::<str>::from("{}"),
+            thought_signature: None,
         }]);
         let raw = serde_json::json!({
             "type": "compaction",

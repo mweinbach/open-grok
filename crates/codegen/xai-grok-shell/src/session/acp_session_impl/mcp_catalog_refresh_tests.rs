@@ -518,6 +518,7 @@ async fn inherited_approval_does_not_follow_replacement_or_catalog_revision() {
                         id: "held-mcp".to_owned(),
                         kind: "function".to_owned(),
                         function: crate::sampling::types::ToolCallFunction::new(name, arguments),
+                        extra_content: None,
                     };
                     let mut deferred = Vec::new();
                     preparing_child

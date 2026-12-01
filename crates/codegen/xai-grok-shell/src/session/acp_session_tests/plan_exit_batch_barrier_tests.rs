@@ -27,6 +27,7 @@ fn search_replace_plan(id: &str, plan_path: &str) -> ToolCallResponse {
             })
             .to_string(),
         ),
+        extra_content: None,
     }
 }
 
@@ -35,6 +36,7 @@ fn exit_plan_mode_call(id: &str) -> ToolCallResponse {
         id: id.to_string(),
         kind: "function".to_string(),
         function: crate::sampling::types::ToolCallFunction::new("exit_plan_mode", "{}"),
+        extra_content: None,
     }
 }
 
@@ -190,6 +192,7 @@ fn bash_call(id: &str) -> ToolCallResponse {
             "run_terminal_cmd",
             r#"{"command":"echo mixed-batch-reject","description":"probe mixed-batch permission cancel"}"#,
         ),
+        extra_content: None,
     }
 }
 

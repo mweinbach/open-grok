@@ -36,6 +36,12 @@ fn normalize_model_slug(model: &str) -> String {
     {
         return format!("glm-5.{rest}");
     }
+    // RunInfra hyphen series: `glm-5-3-flash` → `glm-5.3-flash`.
+    if let Some(rest) = slug.strip_prefix("glm-5-")
+        && rest.starts_with(|c: char| c.is_ascii_digit())
+    {
+        return format!("glm-5.{rest}");
+    }
     slug.to_owned()
 }
 
@@ -74,9 +80,6 @@ fn is_glm5_text_family(slug: &str) -> bool {
 
 /// ACP `meta.acceptsImages` / `meta.inputModalities` for a catalog entry.
 pub(crate) fn acp_accepts_images(catalog_key: &str, wire_model: &str) -> bool {
-    if catalog_key.starts_with("runinfra:") {
-        return true;
-    }
     model_accepts_images(catalog_key) && model_accepts_images(wire_model)
 }
 
@@ -106,6 +109,8 @@ mod tests {
             "accounts/fireworks/routers/glm-5p2-fast",
             "accounts/fireworks/models/glm-5p3",
             "accounts/fireworks/routers/glm-5p3-fast",
+            "glm-5-3",
+            "runinfra:glm-5-3",
         ] {
             assert!(is_text_only_glm5_model(id), "{id} should be text-only");
             assert!(!model_accepts_images(id), "{id} must reject image input");
@@ -120,6 +125,8 @@ mod tests {
             "glm-5.2v",
             "glm-5.2-vl",
             "glm-5.3-flash",
+            "glm-5-3-flash",
+            "runinfra:glm-5-3-flash",
             "glm-5.3-flashx",
             "glm-5.4",
             "glm-4.6",
@@ -150,6 +157,7 @@ mod tests {
             "runinfra:glm-5-3-flash",
             "glm-5-3-flash"
         ));
+        assert!(!acp_accepts_images("runinfra:glm-5-3", "glm-5-3"));
     }
 
     #[test]

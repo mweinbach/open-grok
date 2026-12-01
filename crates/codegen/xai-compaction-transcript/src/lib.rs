@@ -782,6 +782,7 @@ mod tests {
             id: "t".into(),
             name: name.to_string(),
             arguments: args.into(),
+            thought_signature: None,
         };
         let items = vec![
             user("Fix the bug"),
@@ -825,6 +826,7 @@ mod tests {
                 id: raw["call_id"].as_str().unwrap().into(),
                 name: "send_message".into(),
                 arguments: raw["arguments"].as_str().unwrap().into(),
+                thought_signature: None,
             }]);
         for detail in [CompactionDetail::Verbose, CompactionDetail::Balanced] {
             let rendered = render_segment_md(&[item.clone()], "test-session", 0, detail, "test");

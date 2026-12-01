@@ -2018,6 +2018,7 @@ mod tool_meta_stamp_tests {
                 name: "read_file".to_string(),
                 arguments: r#"{"target_file":"/tmp/stamp.txt"}"#.to_string(),
             },
+            extra_content: None,
         }
     }
     fn codex_read_file_call() -> crate::sampling::types::ToolCallResponse {
@@ -2029,6 +2030,7 @@ mod tool_meta_stamp_tests {
                 arguments: r#"{"file_path":"/tmp/code-mode.txt","offset":7,"limit":20}"#
                     .to_string(),
             },
+            extra_content: None,
         }
     }
     /// The `x.ai/tool` object from an event's `_meta`, if present.

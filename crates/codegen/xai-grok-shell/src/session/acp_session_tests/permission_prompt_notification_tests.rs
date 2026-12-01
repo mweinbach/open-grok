@@ -51,6 +51,7 @@ fn read_call(id: &str) -> ToolCallResponse {
             "read_file",
             serde_json::json!({ "target_file": "/tmp/permission-hook.txt" }).to_string(),
         ),
+        extra_content: None,
     }
 }
 
@@ -67,6 +68,7 @@ fn edit_call(id: &str) -> ToolCallResponse {
             })
             .to_string(),
         ),
+        extra_content: None,
     }
 }
 
