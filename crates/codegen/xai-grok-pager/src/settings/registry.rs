@@ -775,6 +775,7 @@ pub fn canonical_custom_model_backend(value: &str) -> &'static str {
     match value.trim() {
         "responses" => "responses",
         "messages" => "messages",
+        "google_ai_studio" => "google_ai_studio",
         _ => "chat_completions",
     }
 }
@@ -1357,6 +1358,35 @@ pub fn default_value_for(meta: &SettingMeta) -> SettingValue {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn custom_model_backend_keeps_every_supported_wire_format() {
+        for backend in [
+            "chat_completions",
+            "responses",
+            "messages",
+            "google_ai_studio",
+        ] {
+            assert_eq!(canonical_custom_model_backend(backend), backend);
+        }
+        assert_eq!(canonical_custom_model_backend("bogus"), "chat_completions");
+        // Every choice offered in Settings must survive canonicalization, or
+        // editing a saved model would silently rewrite its backend.
+        let settings = crate::settings::defs::default_settings();
+        let Some(SettingKind::Enum { choices, .. }) = settings
+            .iter()
+            .find(|definition| definition.key == "custom_model_backend")
+            .map(|definition| &definition.kind)
+        else {
+            panic!("custom_model_backend enum setting");
+        };
+        for choice in *choices {
+            assert_eq!(
+                canonical_custom_model_backend(choice.canonical),
+                choice.canonical
+            );
+        }
+    }
 
     #[test]
     fn perplexity_settings_use_pager_snapshot_without_secret_material() {

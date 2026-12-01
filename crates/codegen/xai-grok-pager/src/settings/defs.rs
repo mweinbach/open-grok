@@ -690,6 +690,11 @@ const CUSTOM_MODEL_BACKEND_CHOICES: &[EnumChoice] = &[
         display: "Messages",
         description: "Anthropic-compatible /v1/messages.",
     },
+    EnumChoice {
+        canonical: "google_ai_studio",
+        display: "Google AI Studio",
+        description: "Gemini-compatible /v1beta/models/:streamGenerateContent.",
+    },
 ];
 
 /// Web-search-source choices for providers whose default is xAI search.
@@ -1670,8 +1675,16 @@ pub fn default_settings() -> Vec<SettingMeta> {
             category: SettingCategory::Models,
             owner: SettingOwner::Pager,
             label: "API backend",
-            description: "Wire protocol: chat_completions, responses, or messages.",
-            keywords: &["custom", "model", "backend", "api", "chat", "responses"],
+            description: "Wire protocol: chat_completions, responses, messages, or google_ai_studio.",
+            keywords: &[
+                "custom",
+                "model",
+                "backend",
+                "api",
+                "chat",
+                "responses",
+                "gemini",
+            ],
             kind: SettingKind::Enum {
                 default: "chat_completions",
                 choices: CUSTOM_MODEL_BACKEND_CHOICES,

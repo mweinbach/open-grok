@@ -29,6 +29,9 @@ const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(20);
 /// Refuse absurd listings before parsing them; every real catalog fits.
 const MAX_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
 const MAX_ADDRESS_CHARS: usize = 512;
+/// Hard cap on paginated `/models` requests (Anthropic `after_id`, Google AI
+/// Studio `nextPageToken`) so a misbehaving server cannot loop forever.
+const MAX_DISCOVERY_PAGES: usize = 10;
 /// Anthropic Messages servers reject a request that omits this header.
 const ANTHROPIC_VERSION: &str = "2023-06-01";
 
@@ -101,8 +104,9 @@ impl CustomWireFormat {
     }
 
     /// Credential header shape for this protocol: native Anthropic Messages
-    /// servers want `x-api-key`, every OpenAI-compatible server wants a bearer
-    /// token. Stored on the model entry so it stays visible and editable.
+    /// servers want `x-api-key`, Google AI Studio wants `x-goog-api-key`, and
+    /// every OpenAI-compatible server wants a bearer token. Stored on the model
+    /// entry so it stays visible and editable.
     pub const fn auth_scheme(self) -> &'static str {
         match self {
             Self::ChatCompletions | Self::Responses => "bearer",
@@ -118,6 +122,14 @@ impl CustomWireFormat {
             Self::Responses => "responses",
             Self::Messages => "messages",
             Self::GoogleAiStudio => "models",
+        }
+    }
+
+    /// API mount path added when the user enters a bare host.
+    pub const fn default_mount_path(self) -> &'static str {
+        match self {
+            Self::GoogleAiStudio => "/v1beta",
+            Self::ChatCompletions | Self::Responses | Self::Messages => "/v1",
         }
     }
 }
@@ -163,6 +175,17 @@ const OPERATION_PATHS: [&str; 5] = [
 /// `/v1` when the address carries no path at all. Plain `http` stays legal for
 /// local runtimes (Ollama, LM Studio) but is flagged.
 pub fn normalize_server_address(raw: &str) -> Result<NormalizedEndpoint> {
+    normalize_server_address_for_format(raw, CustomWireFormat::ChatCompletions)
+}
+
+/// Format-aware [`normalize_server_address`]: a bare host gets the format's
+/// default mount (`/v1beta` for Google AI Studio, `/v1` otherwise), and a
+/// pasted Google `.../models/<id>:generateContent` action is reduced to its
+/// base.
+pub fn normalize_server_address_for_format(
+    raw: &str,
+    format: CustomWireFormat,
+) -> Result<NormalizedEndpoint> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         bail!("server address is required");
@@ -215,7 +238,16 @@ pub fn normalize_server_address(raw: &str) -> Result<NormalizedEndpoint> {
     let mut path = parsed.path().trim_end_matches('/').to_owned();
     // Open Grok appends the operation path itself, so a pasted full endpoint
     // must be reduced to its base rather than producing `/v1/responses/responses`.
-    if let Some(suffix) = OPERATION_PATHS
+    if let Some(action) = [":streamGenerateContent", ":generateContent"]
+        .into_iter()
+        .find(|action| path.ends_with(action))
+        && let Some(models_idx) = path.rfind("/models/")
+    {
+        path.truncate(models_idx);
+        notes.push(format!(
+            "removed the trailing `{action}` model path; Open Grok appends it per request"
+        ));
+    } else if let Some(suffix) = OPERATION_PATHS
         .iter()
         .find(|suffix| path.ends_with(*suffix) && path.len() > suffix.len())
     {
@@ -225,10 +257,11 @@ pub fn normalize_server_address(raw: &str) -> Result<NormalizedEndpoint> {
         ));
     }
     if path.is_empty() || path == "/" {
-        path = "/v1".to_owned();
-        notes.push(
-            "added `/v1`; set the full path if your server mounts the API elsewhere".to_owned(),
-        );
+        let mount = format.default_mount_path();
+        path = mount.to_owned();
+        notes.push(format!(
+            "added `{mount}`; set the full path if your server mounts the API elsewhere"
+        ));
     }
     parsed.set_path(&path);
     // A base URL never keeps a trailing slash: every caller appends `/models`
@@ -279,7 +312,7 @@ pub async fn discover_models(
 ) -> Result<CustomProviderDiscoverResponse> {
     let format = CustomWireFormat::from_canonical(&params.format)
         .ok_or_else(|| anyhow!("unknown format `{}`", params.format))?;
-    let endpoint = normalize_server_address(&params.server_address)?;
+    let endpoint = normalize_server_address_for_format(&params.server_address, format)?;
     let api_key = params
         .api_key
         .as_deref()
@@ -302,9 +335,9 @@ pub async fn discover_models(
         })?;
     if models.is_empty() {
         notes.push(format!(
-            "{} returned no models; the server may not expose a model list at {}/models",
+            "{} returned no models; the server may not expose a model list at {}",
             format.label(),
-            endpoint.base_url
+            models_list_url(&endpoint.base_url, format)
         ));
     }
 
@@ -317,13 +350,74 @@ pub async fn discover_models(
     })
 }
 
-/// `GET {base_url}/models` with the credential header this format expects.
+/// The model-listing URL for a normalized base URL. Google AI Studio drops a
+/// trailing `/openai` compatibility segment, mirroring the sampler's native
+/// endpoint resolution.
+fn models_list_url(base_url: &str, format: CustomWireFormat) -> String {
+    let trimmed = base_url.trim_end_matches('/');
+    let base = match format {
+        CustomWireFormat::GoogleAiStudio => trimmed
+            .strip_suffix("/openai")
+            .unwrap_or(trimmed)
+            .trim_end_matches('/'),
+        _ => trimmed,
+    };
+    format!("{base}/models")
+}
+
+fn models_page_url(
+    models_url: &str,
+    format: CustomWireFormat,
+    cursor: Option<&str>,
+) -> Result<String> {
+    let mut url = Url::parse(models_url)
+        .with_context(|| format!("invalid model discovery URL `{models_url}`"))?;
+    match format {
+        CustomWireFormat::GoogleAiStudio => {
+            url.query_pairs_mut().append_pair("pageSize", "1000");
+            if let Some(token) = cursor {
+                url.query_pairs_mut().append_pair("pageToken", token);
+            }
+        }
+        CustomWireFormat::Messages => {
+            url.query_pairs_mut().append_pair("limit", "1000");
+            if let Some(after_id) = cursor {
+                url.query_pairs_mut().append_pair("after_id", after_id);
+            }
+        }
+        CustomWireFormat::ChatCompletions | CustomWireFormat::Responses => {}
+    }
+    Ok(url.into())
+}
+
+/// The cursor for the next page, when the format paginates and the server
+/// reported more.
+fn next_page_cursor(value: &serde_json::Value, format: CustomWireFormat) -> Option<String> {
+    let field = match format {
+        CustomWireFormat::GoogleAiStudio => "nextPageToken",
+        CustomWireFormat::Messages
+            if value.get("has_more").and_then(serde_json::Value::as_bool) == Some(true) =>
+        {
+            "last_id"
+        }
+        _ => return None,
+    };
+    value
+        .get(field)
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|cursor| !cursor.is_empty())
+        .map(str::to_owned)
+}
+
+/// `GET` the endpoint's model list with the credential header this format
+/// expects, following bounded pagination for Google AI Studio and Anthropic.
 async fn list_models(
     base_url: &str,
     format: CustomWireFormat,
     api_key: Option<&str>,
 ) -> Result<Vec<DiscoveredModel>> {
-    let url = format!("{base_url}/models");
+    let models_url = models_list_url(base_url, format);
     // Never follow a redirect: it would carry the user's key to a host they did
     // not type. A server that needs a different address should be typed as one.
     let http = reqwest::Client::builder()
@@ -332,64 +426,91 @@ async fn list_models(
         .build()
         .context("failed to build the model discovery client")?;
 
-    let mut request = http.get(&url).header("accept", "application/json");
-    if let Some(api_key) = api_key {
-        request = match format {
-            CustomWireFormat::Messages => request
-                .header("x-api-key", api_key)
-                .header("anthropic-version", ANTHROPIC_VERSION),
-            CustomWireFormat::GoogleAiStudio => request.header("x-goog-api-key", api_key),
-            CustomWireFormat::ChatCompletions | CustomWireFormat::Responses => {
-                request.bearer_auth(api_key)
+    let mut models = Vec::new();
+    let mut seen_cursors = Vec::new();
+    let mut total_bytes = 0usize;
+    let mut cursor: Option<String> = None;
+    for _ in 0..MAX_DISCOVERY_PAGES {
+        let url = models_page_url(&models_url, format, cursor.as_deref())?;
+        let mut request = http.get(&url).header("accept", "application/json");
+        if let Some(api_key) = api_key {
+            request = match format {
+                CustomWireFormat::Messages => request
+                    .header("x-api-key", api_key)
+                    .header("anthropic-version", ANTHROPIC_VERSION),
+                CustomWireFormat::GoogleAiStudio => request.header("x-goog-api-key", api_key),
+                CustomWireFormat::ChatCompletions | CustomWireFormat::Responses => {
+                    request.bearer_auth(api_key)
+                }
+            };
+        }
+
+        let response = request.send().await.map_err(|error| {
+            anyhow!(
+                "could not reach {models_url}: {}",
+                redact(&error.to_string(), api_key)
+            )
+        })?;
+        let status = response.status();
+        if status.is_redirection() {
+            bail!(
+                "{models_url} redirected ({status}); a custom provider must serve the model list directly so your key is not forwarded to another host"
+            );
+        }
+        if !status.is_success() {
+            let body = response.text().await.unwrap_or_default();
+            bail!(
+                "{models_url} returned {status}: {}",
+                safe_error_excerpt(&body, api_key)
+            );
+        }
+        let length = response.content_length().unwrap_or(0);
+        if length > MAX_RESPONSE_BYTES.saturating_sub(total_bytes) as u64 {
+            bail!("{models_url} returned an implausibly large model list ({length} bytes)");
+        }
+        let body = response.text().await.map_err(|error| {
+            anyhow!(
+                "could not read the model list: {}",
+                redact(&error.to_string(), api_key)
+            )
+        })?;
+        total_bytes = total_bytes.saturating_add(body.len());
+        if total_bytes > MAX_RESPONSE_BYTES {
+            bail!("{models_url} returned an implausibly large model list");
+        }
+
+        let value: serde_json::Value = serde_json::from_str(&body).map_err(|_| {
+            anyhow!(
+                "{models_url} did not return JSON; expected a model list. {}",
+                safe_error_excerpt(&body, api_key)
+            )
+        })?;
+        for model in parse_model_entries(&value, base_url, format) {
+            if !models
+                .iter()
+                .any(|known: &DiscoveredModel| known.id == model.id)
+            {
+                models.push(model);
             }
-        };
+        }
+        match next_page_cursor(&value, format) {
+            Some(next) if !seen_cursors.contains(&next) => {
+                seen_cursors.push(next.clone());
+                cursor = Some(next);
+            }
+            _ => break,
+        }
     }
-
-    let response = request.send().await.map_err(|error| {
-        anyhow!(
-            "could not reach {url}: {}",
-            redact(&error.to_string(), api_key)
-        )
-    })?;
-    let status = response.status();
-    if status.is_redirection() {
-        bail!(
-            "{url} redirected ({status}); a custom provider must serve the model list directly so your key is not forwarded to another host"
-        );
-    }
-    if !status.is_success() {
-        let body = response.text().await.unwrap_or_default();
-        bail!(
-            "{url} returned {status}: {}",
-            safe_error_excerpt(&body, api_key)
-        );
-    }
-    let length = response.content_length().unwrap_or(0);
-    if length > MAX_RESPONSE_BYTES as u64 {
-        bail!("{url} returned an implausibly large model list ({length} bytes)");
-    }
-    let body = response.text().await.map_err(|error| {
-        anyhow!(
-            "could not read the model list: {}",
-            redact(&error.to_string(), api_key)
-        )
-    })?;
-    if body.len() > MAX_RESPONSE_BYTES {
-        bail!("{url} returned an implausibly large model list");
-    }
-
-    let value: serde_json::Value = serde_json::from_str(&body).map_err(|_| {
-        anyhow!(
-            "{url} did not return JSON; expected a model list. {}",
-            safe_error_excerpt(&body, api_key)
-        )
-    })?;
-    Ok(parse_model_entries(&value, base_url))
+    Ok(models)
 }
 
 /// Accept both documented envelopes: `{"data": [...]}` (OpenAI and Anthropic)
 /// and a bare array (several local runtimes), plus `{...: {"data": [...]}}`.
-fn parse_model_entries(value: &serde_json::Value, base_url: &str) -> Vec<DiscoveredModel> {
+fn parse_model_entries(
+    value: &serde_json::Value,
+    base_url: &str,
+    format: CustomWireFormat,
+) -> Vec<DiscoveredModel> {
     let entries = match value {
         serde_json::Value::Array(items) => items.clone(),
         _ => value
@@ -409,6 +530,27 @@ fn parse_model_entries(value: &serde_json::Value, base_url: &str) -> Vec<Discove
             .map(str::trim)
             .find(|id| !id.is_empty());
         let Some(id) = id else { continue };
+        let id = if format == CustomWireFormat::GoogleAiStudio {
+            // Google lists resource names (`models/gemini-...`); requests take
+            // the bare id. Skip models that cannot generate content (embedding
+            // and AQA models) when the listing says so.
+            let methods = entry
+                .get("supportedGenerationMethods")
+                .and_then(serde_json::Value::as_array);
+            if methods.is_some_and(|methods| {
+                !methods.iter().any(|method| {
+                    matches!(
+                        method.as_str(),
+                        Some("generateContent" | "streamGenerateContent")
+                    )
+                })
+            }) {
+                continue;
+            }
+            id.strip_prefix("models/").unwrap_or(id)
+        } else {
+            id
+        };
         if !seen.iter().any(|known: &String| known == id) {
             seen.push(id.to_owned());
         } else {
@@ -500,10 +642,13 @@ fn safe_error_excerpt(body: &str, api_key: Option<&str>) -> String {
 }
 
 fn redact(text: &str, api_key: Option<&str>) -> String {
-    match api_key {
+    // Newlines are scrubbed whether or not a key is present: this text lands
+    // in single-line TUI notes and logs.
+    let scrubbed = match api_key {
         Some(key) if !key.is_empty() => text.replace(key, "[redacted]"),
-        _ => text.replace(['\r', '\n'], " "),
-    }
+        _ => text.to_owned(),
+    };
+    scrubbed.replace(['\r', '\n'], " ")
 }
 
 #[cfg(test)]
@@ -689,7 +834,11 @@ mod tests {
             r#"{"data":[{"id":"a"},{"id":"b","context_window":8192},{"id":"a"}]}"#,
         )
         .unwrap();
-        let parsed = parse_model_entries(&openai, "https://gw.example.com/v1");
+        let parsed = parse_model_entries(
+            &openai,
+            "https://gw.example.com/v1",
+            CustomWireFormat::ChatCompletions,
+        );
         assert_eq!(
             parsed.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
             vec!["a", "b"]
@@ -700,13 +849,21 @@ mod tests {
 
         let ollama: serde_json::Value =
             serde_json::from_str(r#"[{"name":"llama3:latest"}]"#).unwrap();
-        let parsed = parse_model_entries(&ollama, "http://localhost:11434/v1");
+        let parsed = parse_model_entries(
+            &ollama,
+            "http://localhost:11434/v1",
+            CustomWireFormat::ChatCompletions,
+        );
         assert_eq!(parsed.len(), 1);
         assert_eq!(parsed[0].id, "llama3:latest");
 
         assert!(
-            parse_model_entries(&serde_json::json!({"error": "boom"}), "https://x.test/v1")
-                .is_empty()
+            parse_model_entries(
+                &serde_json::json!({"error": "boom"}),
+                "https://x.test/v1",
+                CustomWireFormat::ChatCompletions
+            )
+            .is_empty()
         );
     }
 
@@ -718,6 +875,125 @@ mod tests {
         assert!(!excerpt.contains("sk-secret-value"));
         let long = "x".repeat(5_000);
         assert_eq!(safe_error_excerpt(&long, None).chars().count(), 300);
+    }
+
+    #[test]
+    fn google_ai_studio_addresses_mount_v1beta_and_drop_pasted_actions() {
+        let bare = normalize_server_address_for_format(
+            "generativelanguage.googleapis.com",
+            CustomWireFormat::GoogleAiStudio,
+        )
+        .expect("bare host");
+        assert_eq!(
+            bare.base_url,
+            "https://generativelanguage.googleapis.com/v1beta"
+        );
+
+        let pasted = normalize_server_address_for_format(
+            "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:streamGenerateContent",
+            CustomWireFormat::GoogleAiStudio,
+        )
+        .expect("pasted action");
+        assert_eq!(
+            pasted.base_url,
+            "https://generativelanguage.googleapis.com/v1beta"
+        );
+
+        // Other formats keep the `/v1` default.
+        let openai = normalize_server_address("api.example.com").expect("bare host");
+        assert_eq!(openai.base_url, "https://api.example.com/v1");
+    }
+
+    #[test]
+    fn google_listing_uses_bare_ids_and_skips_non_generative_models() {
+        let listing = serde_json::json!({
+            "models": [
+                {
+                    "name": "models/gemini-2.5-flash",
+                    "displayName": "Gemini 2.5 Flash",
+                    "inputTokenLimit": 1048576,
+                    "supportedGenerationMethods": ["generateContent", "countTokens"]
+                },
+                {
+                    "name": "models/text-embedding-004",
+                    "supportedGenerationMethods": ["embedContent"]
+                }
+            ]
+        });
+        let parsed = parse_model_entries(
+            &listing,
+            "https://generativelanguage.googleapis.com/v1beta",
+            CustomWireFormat::GoogleAiStudio,
+        );
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].id, "gemini-2.5-flash");
+        assert_eq!(parsed[0].name, "Gemini 2.5 Flash");
+        assert_eq!(parsed[0].context_window, 1_048_576);
+    }
+
+    #[test]
+    fn redact_scrubs_newlines_even_when_a_key_is_present() {
+        assert_eq!(
+            redact("bad key sk-1\nsecond line\r", Some("sk-1")),
+            "bad key [redacted] second line "
+        );
+    }
+
+    #[tokio::test]
+    async fn google_discovery_follows_page_tokens_with_the_goog_key() {
+        use axum::extract::Query;
+        use std::collections::HashMap;
+
+        let seen: Arc<Mutex<Vec<(Option<String>, Option<String>)>>> = Arc::default();
+        let sink = Arc::clone(&seen);
+        let app = Router::new().route(
+            "/v1beta/models",
+            get(
+                move |Query(query): Query<HashMap<String, String>>, headers: HeaderMap| {
+                    let sink = Arc::clone(&sink);
+                    async move {
+                        let token = query.get("pageToken").cloned();
+                        sink.lock().unwrap().push((
+                            token.clone(),
+                            headers
+                                .get("x-goog-api-key")
+                                .and_then(|value| value.to_str().ok())
+                                .map(str::to_owned),
+                        ));
+                        Json(match token.as_deref() {
+                            None => serde_json::json!({
+                                "models": [{"name": "models/gemini-a"}],
+                                "nextPageToken": "page-2"
+                            }),
+                            _ => serde_json::json!({
+                                "models": [{"name": "models/gemini-b"}]
+                            }),
+                        })
+                    }
+                },
+            ),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let models = list_models(
+            &format!("http://{address}/v1beta"),
+            CustomWireFormat::GoogleAiStudio,
+            Some("goog-test"),
+        )
+        .await
+        .expect("google discovery");
+        let ids: Vec<_> = models.iter().map(|model| model.id.as_str()).collect();
+        assert_eq!(ids, ["gemini-a", "gemini-b"]);
+        let seen = seen.lock().unwrap();
+        assert_eq!(
+            *seen,
+            vec![
+                (None, Some("goog-test".to_owned())),
+                (Some("page-2".to_owned()), Some("goog-test".to_owned())),
+            ]
+        );
     }
 
     #[tokio::test]
