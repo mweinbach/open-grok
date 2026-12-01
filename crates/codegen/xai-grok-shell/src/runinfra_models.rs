@@ -337,7 +337,12 @@ fn fallback_entries(base_url: &str) -> IndexMap<String, ModelEntry> {
 #[derive(Clone, Debug)]
 pub(crate) struct RuninfraModelsCatalog {
     entries: IndexMap<String, ModelEntry>,
-    credential_fingerprint: Option<String>,
+    /// Fingerprint of the credential this catalog was resolved for. The
+    /// curated fallback is bound too, so a refresh that fell back still
+    /// passes the manager's credential check and keeps the picker populated.
+    credential_fingerprint: String,
+    /// True only for a non-empty live `/models` listing.
+    authoritative: bool,
     wire_context_present: bool,
 }
 
@@ -345,17 +350,24 @@ impl RuninfraModelsCatalog {
     fn dynamic(entries: IndexMap<String, ModelEntry>, api_key: &str) -> Self {
         Self {
             entries,
-            credential_fingerprint: Some(credential_fingerprint(api_key)),
+            credential_fingerprint: credential_fingerprint(api_key),
+            authoritative: true,
             wire_context_present: false,
         }
     }
 
-    fn fallback(base_url: &str) -> Self {
+    fn fallback_for_credential(base_url: &str, api_key: &str) -> Self {
         Self {
             entries: fallback_entries(base_url),
-            credential_fingerprint: None,
+            credential_fingerprint: credential_fingerprint(api_key),
+            authoritative: false,
             wire_context_present: false,
         }
+    }
+
+    #[cfg(test)]
+    fn fallback(base_url: &str) -> Self {
+        Self::fallback_for_credential(base_url, "test-fallback-key")
     }
 
     pub(crate) fn entries(&self) -> IndexMap<String, ModelEntry> {
@@ -363,7 +375,7 @@ impl RuninfraModelsCatalog {
     }
 
     pub(crate) fn is_authoritative(&self) -> bool {
-        self.credential_fingerprint.is_some()
+        self.authoritative
     }
 }
 
@@ -412,7 +424,8 @@ impl RuninfraModelsClient {
                         "error": error.to_string(),
                     })),
                 );
-                let catalog = RuninfraModelsCatalog::fallback(&self.base_url);
+                let catalog =
+                    RuninfraModelsCatalog::fallback_for_credential(&self.base_url, api_key);
                 log_catalog_refreshed(&catalog.entries, false, false);
                 catalog
             }
@@ -427,9 +440,7 @@ impl RuninfraModelsClient {
         &self,
         catalog: &RuninfraModelsCatalog,
     ) -> bool {
-        let Some(fingerprint) = catalog.credential_fingerprint.as_ref() else {
-            return false;
-        };
+        let fingerprint = &catalog.credential_fingerprint;
         api_key_for_base_url(&self.base_url)
             .map(|key| credential_fingerprint(&key))
             .is_some_and(|current| &current == fingerprint)
@@ -496,7 +507,7 @@ impl RuninfraModelsClient {
             })
             .collect();
         if entries.is_empty() {
-            RuninfraModelsCatalog::fallback(&self.base_url)
+            RuninfraModelsCatalog::fallback_for_credential(&self.base_url, api_key)
         } else {
             let mut catalog = RuninfraModelsCatalog::dynamic(entries, api_key);
             catalog.wire_context_present = wire_context_present;
@@ -814,6 +825,12 @@ mod tests {
     async fn query_falls_back_when_models_endpoint_unavailable() {
         let client = RuninfraModelsClient::with_base_url("http://127.0.0.1:1/v1");
         let catalog = client.query_with_fallback("test-key").await;
+        // The fallback is bound to the credential that produced it, so the
+        // manager's credential check installs it instead of discarding it.
+        assert_eq!(
+            catalog.credential_fingerprint,
+            credential_fingerprint("test-key")
+        );
         assert!(!catalog.is_authoritative());
         assert!(catalog.entries().contains_key("runinfra:glm-5-3-flash"));
     }
