@@ -1633,11 +1633,27 @@ impl SamplingClient {
             }
         }
 
-        let http = if config.force_http1 {
-            tracing::info!("Using HTTP/1.1 for sampling client (force_http1=true)");
-            crate::shared_http::client_http1().map_err(SamplingError::Http)?
-        } else {
-            crate::shared_http::client().map_err(SamplingError::Http)?
+        // Custom endpoints are user-supplied hosts. reqwest strips
+        // `Authorization` on a cross-host redirect but replays every other
+        // header, so a 3xx could forward `x-api-key` / `x-goog-api-key` to a
+        // host the user never configured. Custom sampling never follows
+        // redirects; discovery already refuses them (`custom_providers`).
+        let no_redirect = config.provider == ModelProvider::Custom;
+        let http = match (config.force_http1, no_redirect) {
+            (true, true) => {
+                tracing::info!(
+                    "Using redirect-free HTTP/1.1 for sampling client (force_http1=true)"
+                );
+                crate::shared_http::client_http1_no_redirect().map_err(SamplingError::Http)?
+            }
+            (true, false) => {
+                tracing::info!("Using HTTP/1.1 for sampling client (force_http1=true)");
+                crate::shared_http::client_http1().map_err(SamplingError::Http)?
+            }
+            (false, true) => {
+                crate::shared_http::client_no_redirect().map_err(SamplingError::Http)?
+            }
+            (false, false) => crate::shared_http::client().map_err(SamplingError::Http)?,
         };
 
         tracing::info!(
