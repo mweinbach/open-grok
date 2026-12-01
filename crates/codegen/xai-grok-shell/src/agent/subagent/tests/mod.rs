@@ -2164,7 +2164,7 @@ fn codex_model_rebind_preserves_explore_read_only_shape() {
         .collect();
     assert!(tool_ids.contains(&"Codex:read_file"), "{tool_ids:?}");
     assert!(tool_ids.contains(&"Codex:grep_files"), "{tool_ids:?}");
-    assert!(!tool_ids.contains(&"Codex:list_dir"), "{tool_ids:?}");
+    assert!(tool_ids.contains(&"Codex:list_dir"), "{tool_ids:?}");
     assert!(!tool_ids.contains(&"Codex:apply_patch"), "{tool_ids:?}");
     assert!(
         definition
@@ -2174,6 +2174,39 @@ fn codex_model_rebind_preserves_explore_read_only_shape() {
             .all(|tool| tool.kind != Some(ToolKind::Execute)),
         "{tool_ids:?}"
     );
+}
+#[test]
+fn codex_model_rebind_preserves_list_dir_for_read_only_general_purpose() {
+    let ctx = ctx_with_toggle(HashMap::new());
+    let mut definition = resolve_agent_definition("general-purpose", &ctx).expect("resolves");
+    let read_only = Some(xai_tool_types::SubagentCapabilityMode::ReadOnly);
+
+    xai_grok_subagent_resolution::apply_child_tool_policy(&mut definition, read_only, false);
+    assert!(
+        rebind_builtin_subagent_to_strict_harness(&mut definition, "codex", &ctx)
+            .expect("codex harness resolves")
+    );
+    xai_grok_subagent_resolution::apply_child_tool_policy(&mut definition, read_only, false);
+
+    let tool_ids: Vec<&str> = definition
+        .tool_config
+        .tools
+        .iter()
+        .map(|tool| tool.id.as_str())
+        .collect();
+    assert!(tool_ids.contains(&"Codex:read_file"), "{tool_ids:?}");
+    assert!(tool_ids.contains(&"Codex:grep_files"), "{tool_ids:?}");
+    assert!(tool_ids.contains(&"Codex:list_dir"), "{tool_ids:?}");
+    assert!(!tool_ids.contains(&"Codex:apply_patch"), "{tool_ids:?}");
+    assert!(
+        definition
+            .tool_config
+            .tools
+            .iter()
+            .all(|tool| !matches!(tool.kind, Some(ToolKind::Execute | ToolKind::Edit | ToolKind::Write))),
+        "{tool_ids:?}"
+    );
+    assert_eq!(definition.capability_mode, read_only);
 }
 fn test_gcs_context(ctx: &SubagentSpawnContext) -> GcsUploadContext {
     GcsUploadContext {

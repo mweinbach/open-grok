@@ -2486,6 +2486,21 @@ fn resolve_subagent_toolset(
         let _ = rebind_builtin_subagent_to_strict_harness(definition, harness_agent_type, ctx);
     }
 }
+/// Match a strict-harness tool's kind against the role's allowed kinds.
+///
+/// Grok Build `list_dir` reports [`ToolKind::List`] whereas Codex `list_dir`
+/// reports [`ToolKind::ListDir`]. Treat both as the same directory-listing
+/// capability so rebinding a built-in role (`general-purpose`, `explore`,
+/// `plan`) to the `codex` harness keeps `Codex:list_dir`.
+fn strict_harness_kind_allowed(kind: ToolKind, allowed_kinds: &[ToolKind]) -> bool {
+    match kind {
+        ToolKind::List | ToolKind::ListDir => {
+            allowed_kinds.contains(&ToolKind::List) || allowed_kinds.contains(&ToolKind::ListDir)
+        }
+        other => allowed_kinds.contains(&other),
+    }
+}
+
 /// Rebind a built-in subagent role to the strict harness required by its
 /// effective model while preserving the role's capability shape.
 ///
@@ -2539,9 +2554,10 @@ fn rebind_builtin_subagent_to_strict_harness(
         .cloned()
         .collect();
     let mut tool_config = harness.tool_config;
-    tool_config
-        .tools
-        .retain(|tool| tool.kind.is_some_and(|kind| allowed_kinds.contains(&kind)));
+    tool_config.tools.retain(|tool| {
+        tool.kind
+            .is_some_and(|kind| strict_harness_kind_allowed(kind, &allowed_kinds))
+    });
     for tool in original_untyped_tools {
         if !tool_config
             .tools

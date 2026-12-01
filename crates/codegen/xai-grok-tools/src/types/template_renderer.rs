@@ -200,9 +200,23 @@ impl TemplateRenderer {
     /// The `params` map keys are converted to snake_case strings to match
     /// how `tools.by_kind` keys appear in templates.
     pub fn new(
-        tools: HashMap<ToolKind, String>,
+        mut tools: HashMap<ToolKind, String>,
         params: HashMap<ToolKind, HashMap<String, String>>,
     ) -> Self {
+        // Codex `list_dir` registers as `ToolKind::ListDir` while Grok Build
+        // `list_dir` registers as `ToolKind::List`. Prompt and tool templates
+        // reference `${{ tools.by_kind.list }}`, so mirror whichever listing
+        // kind is present when its sibling key is absent.
+        if !tools.contains_key(&ToolKind::List)
+            && let Some(name) = tools.get(&ToolKind::ListDir).cloned()
+        {
+            tools.insert(ToolKind::List, name);
+        } else if !tools.contains_key(&ToolKind::ListDir)
+            && let Some(name) = tools.get(&ToolKind::List).cloned()
+        {
+            tools.insert(ToolKind::ListDir, name);
+        }
+
         // ToolKind keys → snake_case strings so templates can write
         // `${{ params.edit.old_string }}`.
         let params = params
@@ -897,6 +911,24 @@ After.";
             .render_with_extra(template, &serde_json::json!({"flag": false}))
             .unwrap();
         assert_eq!(off, "before FLAG_OFF after");
+    }
+
+    #[test]
+    fn list_dir_kind_aliases_tools_by_kind_list() {
+        let r = make_renderer(
+            &[
+                (ToolKind::Read, "read_file"),
+                (ToolKind::ListDir, "list_dir"),
+                (ToolKind::Search, "grep_files"),
+            ],
+            &[],
+        );
+        let template = "\
+${%- if tools.by_kind.search and tools.by_kind.list %}Use ${{ tools.by_kind.search }} or ${{ tools.by_kind.list }}; ${{ tools.by_kind.read }} for known paths.${%- endif %}";
+        assert_eq!(
+            r.render(template).unwrap(),
+            "Use grep_files or list_dir; read_file for known paths."
+        );
     }
 
     #[test]

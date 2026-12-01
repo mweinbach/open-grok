@@ -231,7 +231,10 @@ pub fn apply_child_tool_policy(
             tool.kind, &tool.id,
         )
     });
-    if let Some(mode) = capability_mode {
+    if let Some(mode) =
+        crate::intersect_capability_modes(capability_mode, definition.capability_mode)
+    {
+        definition.capability_mode = Some(mode);
         mode.filter_tool_config(&mut definition.tool_config);
     }
     if !allow_nested_subagents {

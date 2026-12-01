@@ -1682,6 +1682,7 @@ impl AgentDefinition {
         Self {
             description: xai_tool_types::EXPLORE_SUBAGENT.description.to_string(),
             tool_config: explore_toolset(),
+            capability_mode: Some(xai_tool_types::SubagentCapabilityMode::ReadOnly),
             permission_mode: PermissionMode::Plan,
             prompt_body: Some(subagent_prompts::EXPLORE_PROMPT.to_string()),
             inherit_skills: false,
@@ -1694,6 +1695,7 @@ impl AgentDefinition {
         Self {
             description: xai_tool_types::PLAN_SUBAGENT.description.to_string(),
             tool_config: plan_toolset(),
+            capability_mode: Some(xai_tool_types::SubagentCapabilityMode::ReadOnly),
             permission_mode: PermissionMode::Plan,
             prompt_body: Some(subagent_prompts::PLAN_PROMPT.to_string()),
             inherit_skills: false,

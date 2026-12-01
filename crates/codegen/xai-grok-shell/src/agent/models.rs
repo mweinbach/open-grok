@@ -2010,6 +2010,19 @@ impl ModelsManager {
             .is_some_and(|entry| config::supports_codex_multi_agent_v2(entry.info()))
     }
 
+    /// True when `model_id` routes to Codex Responses with native multi-agent
+    /// v2 enabled, so it can safely accept provider-private encrypted agent
+    /// messages without crossing a provider boundary.
+    pub fn model_supports_encrypted_codex_native_messages(&self, model_id: &str) -> bool {
+        let catalog = self.inner.catalog.read();
+        config::find_model_by_id(&catalog.models, model_id).is_some_and(|entry| {
+            let info = entry.info();
+            info.provider == xai_grok_sampling_types::ModelProvider::Codex
+                && info.api_backend == xai_grok_sampling_types::ApiBackend::Responses
+                && config::supports_codex_multi_agent_v2(info)
+        })
+    }
+
     pub fn model_supports_freeform_apply_patch(&self, model_id: &str) -> bool {
         let catalog = self.inner.catalog.read();
         config::find_model_by_id(&catalog.models, model_id).is_some_and(|entry| {

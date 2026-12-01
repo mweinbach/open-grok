@@ -172,41 +172,27 @@ impl coordinator::ChildRunner for ShellChildRunner {
         root_session_id: &str,
         message: &xai_grok_tools::implementations::grok_build::task::types::AgentMailboxMessage,
     ) -> bool {
+        let this = self.agent_ref.get();
+        let session_id = acp::SessionId::new(root_session_id);
+        let Some(handle) = this.session_registry.resident_handle(&session_id) else {
+            return false;
+        };
         if message
             .native
             .as_ref()
             .is_some_and(|native| native.encrypted)
+            && !this
+                .models_manager
+                .model_supports_encrypted_codex_native_messages(handle.model_id.0.as_ref())
         {
-            let Some(context) = self
-                .agent_ref
-                .get()
-                .try_build_subagent_spawn_context(root_session_id)
-            else {
-                return false;
-            };
-            if context.sampling_config.provider != xai_grok_sampling_types::ModelProvider::Codex
-                || context.sampling_config.api_backend
-                    != xai_grok_sampling_types::ApiBackend::Responses
-                || !context
-                    .models_manager
-                    .model_supports_codex_multi_agent_v2(&context.sampling_config.model)
-            {
-                return false;
-            }
+            return false;
         }
-        let session_id = acp::SessionId::new(root_session_id);
-        let command_tx = self
-            .agent_ref
-            .get()
-            .session_registry
-            .resident_handle(&session_id)
-            .map(|handle| handle.cmd_tx.clone());
-        command_tx.is_some_and(|tx| {
-            tx.send(crate::session::SessionCommand::AgentMessage {
+        handle
+            .cmd_tx
+            .send(crate::session::SessionCommand::AgentMessage {
                 message: message.clone(),
             })
             .is_ok()
-        })
     }
     fn on_agent_message(
         &self,

@@ -3077,3 +3077,46 @@ fn config_models_survive_and_override_gemini_catalog_replace() {
     assert_ne!(custom.info.provider, ModelProvider::Gemini);
     assert_eq!(custom.info.context_window.get(), 128_000);
 }
+
+#[test]
+fn encrypted_codex_native_messages_requires_codex_responses_v2_model() {
+    let manager = test_manager();
+
+    let mut codex_v2 =
+        ModelEntry::fallback("codex-v2-test", &config::EndpointsConfig::default());
+    codex_v2.info.provider = xai_grok_sampling_types::ModelProvider::Codex;
+    codex_v2.info.api_backend = xai_grok_sampling_types::ApiBackend::Responses;
+    codex_v2.info.codex_multi_agent_v2 = true;
+
+    let mut codex_v1 =
+        ModelEntry::fallback("codex-v1-test", &config::EndpointsConfig::default());
+    codex_v1.info.provider = xai_grok_sampling_types::ModelProvider::Codex;
+    codex_v1.info.api_backend = xai_grok_sampling_types::ApiBackend::Responses;
+    codex_v1.info.codex_multi_agent_v2 = false;
+
+    let mut codex_chat =
+        ModelEntry::fallback("codex-chat-test", &config::EndpointsConfig::default());
+    codex_chat.info.provider = xai_grok_sampling_types::ModelProvider::Codex;
+    codex_chat.info.api_backend = xai_grok_sampling_types::ApiBackend::ChatCompletions;
+    codex_chat.info.codex_multi_agent_v2 = true;
+
+    let mut xai_model =
+        ModelEntry::fallback("xai-v2-test", &config::EndpointsConfig::default());
+    xai_model.info.provider = xai_grok_sampling_types::ModelProvider::Xai;
+    xai_model.info.api_backend = xai_grok_sampling_types::ApiBackend::Responses;
+    xai_model.info.codex_multi_agent_v2 = true;
+
+    {
+        let mut catalog = manager.inner.catalog.write();
+        catalog.models.insert("codex-v2-test".into(), codex_v2);
+        catalog.models.insert("codex-v1-test".into(), codex_v1);
+        catalog.models.insert("codex-chat-test".into(), codex_chat);
+        catalog.models.insert("xai-v2-test".into(), xai_model);
+    }
+
+    assert!(manager.model_supports_encrypted_codex_native_messages("codex-v2-test"));
+    assert!(!manager.model_supports_encrypted_codex_native_messages("codex-v1-test"));
+    assert!(!manager.model_supports_encrypted_codex_native_messages("codex-chat-test"));
+    assert!(!manager.model_supports_encrypted_codex_native_messages("xai-v2-test"));
+    assert!(!manager.model_supports_encrypted_codex_native_messages("unknown-model"));
+}

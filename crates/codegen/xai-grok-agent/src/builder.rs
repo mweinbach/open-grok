@@ -16,7 +16,9 @@ use xai_grok_tools::computer::types::{AsyncFileSystem, TerminalBackend};
 use xai_grok_tools::implementations::grok_build::task::model_policy::{
     TaskModelSelection, TaskParams,
 };
-use xai_grok_tools::implementations::grok_build::task::types::strip_plan_mode_tools;
+use xai_grok_tools::implementations::grok_build::task::types::{
+    SubagentCapabilityModeExt, strip_plan_mode_tools,
+};
 use xai_grok_tools::notification::ToolNotificationHandle;
 use xai_grok_tools::registry::types::SessionContext;
 use xai_grok_tools::types::tool::ToolKind;
@@ -1095,6 +1097,12 @@ impl AgentBuilder {
         if self.prompt_audience == PromptAudience::Subagent {
             strip_plan_mode_tools(&mut tool_config);
         }
+        // Keep capability_mode enforcement after default-tool injection so
+        // injected tools (such as `write` or media-generation tools) cannot
+        // leak into `read-only` or `execute` agents.
+        if let Some(mode) = definition.capability_mode {
+            mode.filter_tool_config(&mut tool_config);
+        }
         if self.memory_backend.is_none() {
             let grok_build_ns = xai_grok_tools::types::tool::ToolNamespace::GrokBuild.to_string();
             let mem_search_id = format!(
@@ -2101,6 +2109,65 @@ mod tests {
                 !names.contains(&"send_feedback"),
                 "[{label}] subagent must not expose send_feedback; got tools: {names:?}"
             );
+        }
+    }
+    #[tokio::test]
+    async fn capability_mode_read_only_strips_injected_write_tool() {
+        use xai_grok_tools::computer::local::LocalTerminalBackend;
+        use xai_grok_tools::notification::ToolNotificationHandle;
+        use xai_tool_types::SubagentCapabilityMode;
+
+        let mut gp_read_only = crate::config::AgentDefinition::general_purpose();
+        gp_read_only.capability_mode = Some(SubagentCapabilityMode::ReadOnly);
+
+        let mut codex_read_only = crate::config::AgentDefinition::codex();
+        codex_read_only.capability_mode = Some(SubagentCapabilityMode::ReadOnly);
+
+        for profile in [
+            crate::config::AgentDefinition::explore(),
+            crate::config::AgentDefinition::plan(),
+            gp_read_only,
+            codex_read_only,
+        ] {
+            let label = profile.name.clone();
+            let directory = tempfile::tempdir().unwrap();
+            let agent = AgentBuilder::new(
+                directory.path().to_owned(),
+                Arc::new(LocalTerminalBackend::new()),
+                ToolNotificationHandle::noop(),
+            )
+            .from_definition(profile)
+            .with_write_file_enabled(true)
+            .with_subagents_enabled(false)
+            .with_prompt_audience(PromptAudience::Subagent)
+            .build()
+            .await
+            .unwrap();
+            let definitions = agent.tool_definitions().await;
+            let names: Vec<&str> = definitions
+                .iter()
+                .map(|definition| definition.function.name.as_str())
+                .collect();
+
+            assert!(
+                names.contains(&"read_file"),
+                "[{label}] read-only subagent must keep read_file: {names:?}"
+            );
+            assert!(
+                names.contains(&"list_dir"),
+                "[{label}] read-only subagent must keep list_dir: {names:?}"
+            );
+            for forbidden in [
+                "write",
+                "run_terminal_command",
+                "search_replace",
+                "apply_patch",
+            ] {
+                assert!(
+                    !names.contains(&forbidden),
+                    "[{label}] read-only subagent must not expose `{forbidden}`: {names:?}"
+                );
+            }
         }
     }
     #[tokio::test]
