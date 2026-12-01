@@ -623,7 +623,9 @@ mod tests {
                 Some("spawn_failure")
             );
         }
-        assert!(!grep_result(-1).is_error());
+        // -1 is a timeout / spawn failure: a real tool error (the grep card
+        // contract), and the projection below reports it as failed.
+        assert!(grep_result(-1).is_error());
         assert!(grep_result(2).is_error());
         let failed = source_projection(Some(&grep_result(-1)));
         assert_eq!(coarse_span_outcome("success", &failed), "error");

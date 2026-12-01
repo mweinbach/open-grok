@@ -3787,7 +3787,8 @@ mod tests {
             .expect("read_file concise should succeed");
         match &result.output {
             ToolOutput::ReadFile(ReadFileOutput::FileContent(fc)) => {
-                assert_eq!(fc.content, "1→hello\nworld\n");
+                // Same concise shape the read_file tools assert directly.
+                assert_eq!(fc.content, "1→hello\nworld");
             }
             other => panic!("Expected ReadFile(FileContent), got: {other:?}"),
         }

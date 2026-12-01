@@ -319,6 +319,7 @@ impl ChildRunner for SoakRunner {
         Box::pin(async move {
             let ChildRunRequest {
                 request,
+                admission_generation: _,
                 cancellation,
                 reporter,
                 wake_origin: _,

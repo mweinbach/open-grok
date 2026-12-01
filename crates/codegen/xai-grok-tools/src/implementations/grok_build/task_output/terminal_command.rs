@@ -255,14 +255,14 @@ mod tests {
                     .expect("footer missing");
                 let hint = r
                     .output
-                    .find("do not kill this task")
+                    .find("You will be notified automatically when the task completes.")
                     .expect("wait hint missing");
                 assert!(
                     footer < hint,
                     "wait hint must follow the truncated dump: {}",
                     r.output
                 );
-                assert!(r.output.contains("It is still working."));
+                assert!(r.output.contains("Use timeout_ms to wait for completion."));
             }
             other => panic!("Expected Result, got {other:?}"),
         }
@@ -330,7 +330,7 @@ mod tests {
             "multi prompt dropped the real size: {rendered}"
         );
         assert!(
-            rendered.contains("do not kill this task"),
+            rendered.contains("You will be notified automatically when the task completes."),
             "multi prompt dropped the wait hint: {rendered}"
         );
     }

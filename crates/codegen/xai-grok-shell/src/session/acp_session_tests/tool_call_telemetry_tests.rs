@@ -102,6 +102,10 @@ async fn renamed_grep_keeps_its_output_after_a_later_model_request() {
                 .update_sampling_config(config.clone());
             assert_eq!(prepared.model_id.as_deref(), Some("grok-4.6"));
 
+            super::support::seed_assistant_tool_calls(
+                &actor,
+                &[search_call("grep-1", file.to_str().unwrap())],
+            );
             actor
                 .execute_tool_calls(
                     vec![search_call("grep-1", file.to_str().unwrap())],

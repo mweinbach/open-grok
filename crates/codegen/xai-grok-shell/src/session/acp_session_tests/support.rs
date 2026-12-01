@@ -819,6 +819,24 @@ pub(crate) fn install_permission_manager(
     actor.permissions = handle;
 }
 #[cfg(test)]
+/// Record the assistant message that owns `calls`, as a real turn does before
+/// executing them. Without it the integrity repair strips their results as
+/// orphans (no assistant message declares the call id).
+pub(crate) fn seed_assistant_tool_calls(actor: &SessionActor, calls: &[ToolCallResponse]) {
+    let tool_calls = calls
+        .iter()
+        .map(|call| xai_grok_sampling_types::ToolCall {
+            id: std::sync::Arc::from(call.id.as_str()),
+            name: call.function.name.clone(),
+            arguments: std::sync::Arc::from(call.function.arguments.as_str()),
+            thought_signature: None,
+        })
+        .collect();
+    actor.chat_state_handle.push_assistant_response(
+        xai_grok_sampling_types::ConversationItem::assistant_tool_calls(tool_calls),
+    );
+}
+
 pub(crate) fn read_file_call(id: &str) -> ToolCallResponse {
     ToolCallResponse {
         id: id.to_string(),

@@ -203,9 +203,11 @@ async fn responses_compaction_omits_unset_reasoning_effort() {
 #[tokio::test]
 async fn messages_compaction_sends_session_reasoning_effort() {
     let body = compaction_request_body(ApiBackend::Messages, Some(ReasoningEffort::Xhigh)).await;
+    // The Messages wire format folds Xhigh/Max/Ultra onto `max`
+    // (see `test_messages_request_wire_format_for_supported_variants`).
     assert_eq!(
         body.pointer("/output_config/effort"),
-        Some(&json!("xhigh")),
+        Some(&json!("max")),
         "{body:#}"
     );
     assert_eq!(

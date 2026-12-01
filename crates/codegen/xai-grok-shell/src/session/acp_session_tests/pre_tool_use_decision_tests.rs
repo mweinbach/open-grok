@@ -643,6 +643,7 @@ async fn pre_tool_use_additional_context_reaches_the_model_after_the_tool_result
             .await;
             spawn_gateway_loop(gateway_rx);
 
+            seed_assistant_tool_calls(&actor, &[read_file_call("call_context")]);
             tokio::time::timeout(
                 Duration::from_secs(10),
                 actor.execute_tool_calls(vec![read_file_call("call_context")], None),

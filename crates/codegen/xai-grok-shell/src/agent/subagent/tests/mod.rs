@@ -2346,8 +2346,16 @@ async fn cancel_pending_at_promote_removes_fresh_worktree_preserves_resumed() {
     let fresh = temp.path().join("subagent-fresh");
     xai_fast_worktree::WorktreeBuilder::new(&repo, &fresh)
         .standalone(true)
+        .worktree_kind(xai_fast_worktree::WorktreeKind::Subagent)
+        .session_id("worktree-cancel-fresh")
         .create()
         .unwrap();
+    // Production removal only removes registered, inactive managed
+    // worktrees; this isolated fixture declares its test owner inactive.
+    let db = xai_grok_workspace::worktree::open_db().unwrap();
+    let mut record = db.get(fresh.to_str().unwrap()).unwrap().unwrap();
+    record.creator_pid = None;
+    db.register(&record).unwrap();
     assert!(fresh.exists());
     run_promote_cancel_with_worktree(&fresh, true).await;
     assert!(

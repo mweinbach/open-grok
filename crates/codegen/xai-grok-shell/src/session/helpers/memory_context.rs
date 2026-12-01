@@ -266,9 +266,12 @@ mod tests {
     #[test]
     fn v2_compact_index_omits_observations_and_topic_descriptions() {
         let temp = tempfile::TempDir::new().unwrap();
-        let cwd = temp.path().join("workspace");
+        // A workspace under the system temp dir counts as ephemeral, which
+        // skips workspace memory entirely. The cwd only names the workspace
+        // (hash + ephemeral check), so use a stable non-temp path; the memory
+        // root itself still lives in the temp dir.
+        let cwd = std::path::PathBuf::from("/opengrok-test-workspace/v2-compact-index");
         let root = temp.path().join("memory-v2");
-        std::fs::create_dir_all(&cwd).unwrap();
         let storage = crate::session::memory::MemoryStorage::new_for_mode(
             &cwd,
             Some(&root),
