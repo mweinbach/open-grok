@@ -1001,11 +1001,20 @@ fn splice_plugins(request_body: &mut serde_json::Value, plugins: Vec<serde_json:
 }
 
 fn extract_retry_after(headers: &reqwest::header::HeaderMap) -> Option<u64> {
-    headers
+    let seconds = headers
         .get(reqwest::header::RETRY_AFTER)
         .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.parse::<u64>().ok())
-        .map(|s| s.min(120))
+        .and_then(|s| s.parse::<u64>().ok());
+    // OpenAI-compatible gateways (OpenRouter among them) may send only the
+    // millisecond variant; round it up to whole seconds.
+    let millis = || {
+        headers
+            .get("retry-after-ms")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .map(|ms| ms.div_ceil(1000))
+    };
+    seconds.or_else(millis).map(|s| s.min(120))
 }
 
 fn extract_should_retry(headers: &reqwest::header::HeaderMap) -> Option<bool> {
@@ -5099,6 +5108,19 @@ mod tests {
             "Fri, 31 Dec 2025 23:59:59 GMT".parse().unwrap(),
         );
         assert_eq!(extract_retry_after(&headers), None);
+    }
+
+    #[test]
+    fn extract_retry_after_reads_millisecond_variant() {
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert("retry-after-ms", "1500".parse().unwrap());
+        assert_eq!(extract_retry_after(&headers), Some(2));
+        headers.insert(reqwest::header::RETRY_AFTER, "7".parse().unwrap());
+        assert_eq!(
+            extract_retry_after(&headers),
+            Some(7),
+            "seconds header wins"
+        );
     }
 
     #[test]
