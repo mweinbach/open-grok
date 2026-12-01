@@ -41,6 +41,12 @@ pub(crate) const RUNINFRA_SESSION_ID_HEADER: &str = "x-session-id";
 pub(crate) const OPENROUTER_SESSION_ID_HEADER: &str = "x-session-id";
 pub(crate) const X_OPENCODE_SESSION_HEADER: &str = "x-opencode-session";
 
+/// Fallback `x-opencode-session` for requests that carry no session id.
+fn process_opencode_session_id() -> &'static str {
+    static ID: OnceLock<String> = OnceLock::new();
+    ID.get_or_init(|| format!("open-grok-{}", uuid::Uuid::new_v4()))
+}
+
 pub(crate) const MULTI_AGENT_MODE_OPEN_TAG: &str = "<multi_agent_mode>";
 pub(crate) const MULTI_AGENT_MODE_CLOSE_TAG: &str = "</multi_agent_mode>";
 pub(crate) const EXPLICIT_REQUEST_ONLY_MULTI_AGENT_MODE_TEXT: &str = "Any earlier instruction enabling proactive multi-agent delegation no longer applies. Do not spawn sub-agents unless the user or applicable AGENTS.md/skill instructions explicitly ask for sub-agents, delegation, or parallel agent work.";
@@ -217,10 +223,17 @@ pub trait ProviderAdapter: std::fmt::Debug + Send + Sync {
         builder: RequestBuilder,
         session_id: Option<&str>,
     ) -> RequestBuilder {
+        let affinity = self.profile().cache_policy.affinity;
         let Some(session_id) = session_id.filter(|value| !value.is_empty()) else {
+            // OpenCode Go rejects any request without `x-opencode-session`
+            // (`MissingSessionID`), including session-less auxiliary calls.
+            // Those get one stable per-process id, which also keeps their
+            // sticky routing consistent.
+            if affinity.opencode_go_session {
+                return builder.header(X_OPENCODE_SESSION_HEADER, process_opencode_session_id());
+            }
             return builder;
         };
-        let affinity = self.profile().cache_policy.affinity;
         let mut builder = builder;
         if affinity.codex_session_headers {
             builder = builder

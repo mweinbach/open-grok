@@ -5660,6 +5660,22 @@ mod tests {
                 "empty session id must not synthesize affinity header {name}"
             );
         }
+
+        // OpenCode Go rejects requests without `x-opencode-session`, so a
+        // session-less call still sends one stable per-process id.
+        let opencode_session = || {
+            anonymous
+                .apply_for_provider(http.post("https://example.test"), ModelProvider::OpenCodeGo)
+                .build()
+                .expect("OpenCode Go request should build")
+                .headers()
+                .get("x-opencode-session")
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_owned)
+        };
+        let first = opencode_session().expect("OpenCode Go always sends a session header");
+        assert!(!first.is_empty());
+        assert_eq!(opencode_session().as_deref(), Some(first.as_str()));
     }
 
     #[test]
