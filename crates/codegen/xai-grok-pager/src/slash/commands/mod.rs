@@ -699,7 +699,8 @@ mod tests {
                 "zai",
                 "runinfra",
                 "gemini",
-                "openrouter"
+                "openrouter",
+                "antigravity"
             ]
         );
         assert_eq!(items[2].description, "API key · saved");
@@ -712,6 +713,10 @@ mod tests {
         assert_eq!(items[9].description, "API key · not configured");
         assert_eq!(items[10].description, "API key · saved");
         assert_eq!(items[11].description, "API key · not configured");
+        assert_eq!(
+            items[12].description,
+            "Connect a Google Antigravity account"
+        );
     }
     #[test]
     fn logout_bare_preserves_xai_flow() {
