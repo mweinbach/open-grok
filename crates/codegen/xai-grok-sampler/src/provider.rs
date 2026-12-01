@@ -277,7 +277,7 @@ pub trait ProviderAdapter: std::fmt::Debug + Send + Sync {
             Some(ResponsesDialect::DeepSeek) => {
                 patch_deepseek_responses_request(request_body, policy)
             }
-            Some(ResponsesDialect::Meta) => patch_meta_responses_request(request_body),
+            Some(ResponsesDialect::Meta) => patch_meta_responses_request(request_body, policy),
             Some(ResponsesDialect::OpenAi) => patch_openai_responses_request(request_body, policy),
         }
     }
@@ -1830,25 +1830,53 @@ fn patch_openai_responses_request(request_body: &mut Value, policy: ResponsesReq
     }
 }
 
-fn patch_meta_responses_request(request_body: &mut Value) {
-    if let Some(body) = request_body.as_object_mut() {
-        // Meta's default `store` is true. Pin false for ZDR and keep encrypted
-        // CoT in `include` plus the prompt-cache body key.
-        body.insert("store".to_owned(), Value::Bool(false));
-        body.remove("prompt_cache_retention");
-        match body.get_mut("include") {
-            Some(Value::Array(include)) => {
-                if !include
-                    .iter()
-                    .any(|item| item.as_str() == Some("reasoning.encrypted_content"))
-                {
-                    include.push(Value::String("reasoning.encrypted_content".to_owned()));
-                }
+/// Meta's documented Responses effort set is low/medium/high/xhigh/max.
+/// `ReasoningEffort::to_responses_api` collapses Max/Ultra onto Xhigh, so
+/// restore the advertised wire token from `local_effort` after serialize.
+fn meta_responses_effort(effort: ReasoningEffort) -> &'static str {
+    match effort {
+        ReasoningEffort::None | ReasoningEffort::Minimal | ReasoningEffort::Low => "low",
+        ReasoningEffort::Medium => "medium",
+        ReasoningEffort::High => "high",
+        ReasoningEffort::Xhigh => "xhigh",
+        ReasoningEffort::Max | ReasoningEffort::Ultra => "max",
+    }
+}
+
+fn patch_meta_responses_request(request_body: &mut Value, policy: ResponsesRequestPolicy) {
+    let Some(body) = request_body.as_object_mut() else {
+        return;
+    };
+    // Meta's default `store` is true. Pin false for ZDR and keep encrypted
+    // CoT in `include` plus the prompt-cache body key.
+    body.insert("store".to_owned(), Value::Bool(false));
+    body.remove("prompt_cache_retention");
+    match body.get_mut("include") {
+        Some(Value::Array(include)) => {
+            if !include
+                .iter()
+                .any(|item| item.as_str() == Some("reasoning.encrypted_content"))
+            {
+                include.push(Value::String("reasoning.encrypted_content".to_owned()));
             }
-            _ => {
+        }
+        _ => {
+            body.insert(
+                "include".to_owned(),
+                serde_json::json!(["reasoning.encrypted_content"]),
+            );
+        }
+    }
+    if let Some(effort) = policy.local_effort {
+        let wire = meta_responses_effort(effort);
+        match body.get_mut("reasoning").and_then(Value::as_object_mut) {
+            Some(reasoning) => {
+                reasoning.insert("effort".to_owned(), Value::String(wire.to_owned()));
+            }
+            None => {
                 body.insert(
-                    "include".to_owned(),
-                    serde_json::json!(["reasoning.encrypted_content"]),
+                    "reasoning".to_owned(),
+                    serde_json::json!({ "effort": wire }),
                 );
             }
         }
@@ -2432,7 +2460,7 @@ mod tests {
                 }
                 ModelProvider::Meta => {
                     assert_eq!(request["input"], original["input"]);
-                    assert_eq!(request["reasoning"]["effort"], "xhigh");
+                    assert_eq!(request["reasoning"]["effort"], "max");
                     assert_eq!(
                         request["reasoning"]["summary"],
                         original["reasoning"]["summary"]
@@ -2652,6 +2680,35 @@ mod tests {
             assert_eq!(input[3]["type"], "function_call");
             assert_eq!(input[4]["type"], "function_call_output");
             assert_eq!(input[5]["role"], "user");
+        }
+    }
+
+    #[test]
+    fn meta_responses_maps_local_effort_including_max() {
+        for (effort, expected) in [
+            (ReasoningEffort::None, "low"),
+            (ReasoningEffort::Minimal, "low"),
+            (ReasoningEffort::Low, "low"),
+            (ReasoningEffort::Medium, "medium"),
+            (ReasoningEffort::High, "high"),
+            (ReasoningEffort::Xhigh, "xhigh"),
+            (ReasoningEffort::Max, "max"),
+            (ReasoningEffort::Ultra, "max"),
+        ] {
+            let mut request = serde_json::json!({
+                "reasoning": {"effort": "xhigh", "summary": "concise"},
+                "store": true,
+            });
+            provider_adapter(ModelProvider::Meta).patch_responses_request(
+                &mut request,
+                ResponsesRequestPolicy {
+                    local_effort: Some(effort),
+                    ..Default::default()
+                },
+            );
+            assert_eq!(request["reasoning"]["effort"], expected, "{effort:?}");
+            assert_eq!(request["reasoning"]["summary"], "concise");
+            assert_eq!(request["store"], false);
         }
     }
 

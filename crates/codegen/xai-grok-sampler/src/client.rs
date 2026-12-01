@@ -1526,6 +1526,22 @@ fn auth_rejected(message: String, sent_bearer: Option<&str>) -> SamplingError {
     }
 }
 
+/// Fill a missing Gemini cache-create model from the client's selected default
+/// so `cachedContents.create` never silently falls back to a hardcoded slug.
+fn apply_google_cached_content_client_model(
+    request: &mut ConversationRequest,
+    default_model: &str,
+) {
+    if request
+        .model
+        .as_deref()
+        .map(str::trim)
+        .is_none_or(str::is_empty)
+    {
+        request.model = Some(default_model.to_owned());
+    }
+}
+
 impl SamplingClient {
     /// Construct a sampling client from a [`SamplerConfig`].
     ///
@@ -1997,6 +2013,7 @@ impl SamplingClient {
             self.defaults.provider,
             ApiBackend::GoogleAiStudio,
         );
+        apply_google_cached_content_client_model(&mut request, &self.defaults.model);
         let model = request
             .model
             .as_deref()
@@ -2009,7 +2026,9 @@ impl SamplingClient {
         let url = self.google_cached_contents_endpoint();
         let body =
             xai_grok_sampling_types::conversation::cached_contents_create_request_from_conversation(
-                &request, ttl,
+                &request,
+                ttl,
+                &self.defaults.model,
             );
         let SentRequest {
             builder,
@@ -7630,6 +7649,26 @@ mod tests {
             client.google_cached_contents_endpoint(),
             "https://generativelanguage.googleapis.com/v1beta/cachedContents"
         );
+    }
+
+    #[test]
+    fn google_cached_content_create_fills_missing_model_from_client_defaults() {
+        let mut request =
+            ConversationRequest::from_items(vec![xai_grok_sampling_types::ConversationItem::user(
+                "hi",
+            )]);
+        apply_google_cached_content_client_model(&mut request, "gemini-3-flash");
+        let body =
+            xai_grok_sampling_types::conversation::cached_contents_create_request_from_conversation(
+                &request,
+                "3600s",
+                "gemini-3-flash",
+            );
+        assert_eq!(body.model, "models/gemini-3-flash");
+
+        request.model = Some("gemini-3.6-flash".to_owned());
+        apply_google_cached_content_client_model(&mut request, "gemini-3-flash");
+        assert_eq!(request.model.as_deref(), Some("gemini-3.6-flash"));
     }
 
     #[test]
