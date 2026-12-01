@@ -16,7 +16,8 @@ use xai_grok_sampler::{AuthScheme, SamplerConfig};
 use xai_grok_sampling_types::{
     CompactionAtTokens, CompactionsRemaining, ModelNotice, ModelProvider,
     REASONING_EFFORT_META_KEY, REASONING_EFFORTS_META_KEY, ReasoningEffort, ReasoningEffortOption,
-    ReasoningSummary, ToolMode, reasoning_effort_meta_value, reasoning_efforts_meta_value,
+    ReasoningSummary, ToolMode, effective_supports_backend_search, reasoning_effort_meta_value,
+    reasoning_efforts_meta_value,
 };
 use xai_grok_tools::types::compat::{
     COMPAT_CELLS, CompatConfig, CompatConfigToml, CompatRemoteKey, CompatSurface, CompatVendor,
@@ -6833,7 +6834,11 @@ pub fn sampling_config_for_model(
                 codex_credentials.as_ref(),
             )) as xai_grok_sampler::SharedBearerResolver
         }),
-        supports_backend_search: info.supports_backend_search,
+        supports_backend_search: effective_supports_backend_search(
+            info.supports_backend_search,
+            info.provider,
+            api_backend,
+        ),
         supports_standalone_web_search: supports_standalone_web_search(info, uses_codex_oauth),
         // Preserve the live Codex `multi_agent_version` contract through the sampler.
         codex_multi_agent_v2: supports_codex_multi_agent_v2(info),
@@ -9228,6 +9233,39 @@ reasoning_effort = "low"
         let client = xai_grok_sampler::SamplingClient::new(config).expect("client should build");
         let info = client.auth_info();
         assert_eq!(info.auth_type, "bearer");
+    }
+    #[test]
+    fn gemini_hosted_search_only_on_google_ai_studio_backend() {
+        let mut model = test_model_entry(
+            "gemini:gemini-3.7-flash",
+            crate::gemini_models::GEMINI_API_BASE_URL,
+            Some("gemini-test-key"),
+            None,
+            None,
+        );
+        model.info.provider = ModelProvider::Gemini;
+        model.info.api_backend = ApiBackend::ChatCompletions;
+        model.info.supports_backend_search = true;
+        let chat = sampling_config_for_model(
+            &model,
+            resolve_credentials(&model, None),
+            None,
+            None,
+            None,
+            None,
+        );
+        assert!(!chat.supports_backend_search);
+
+        model.info.api_backend = ApiBackend::GoogleAiStudio;
+        let studio = sampling_config_for_model(
+            &model,
+            resolve_credentials(&model, None),
+            None,
+            None,
+            None,
+            None,
+        );
+        assert!(studio.supports_backend_search);
     }
     #[test]
     fn has_own_credentials_guards_session_vs_external_key() {

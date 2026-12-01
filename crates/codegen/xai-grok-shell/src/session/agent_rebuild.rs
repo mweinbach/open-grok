@@ -1230,6 +1230,43 @@ mod tests {
         assert!(!flash.native_hosted_web_search_suppressed(ModelProvider::DeepSeek));
     }
 
+    /// Gemini Chat Completions cannot host generateContent `googleSearch`.
+    /// Native would otherwise disable client search while splicing an invalid
+    /// `{ "type": "google_search" }` tool; fall back to xAI when available.
+    #[test]
+    fn gemini_chat_completions_without_backend_search_falls_back_to_xai_client() {
+        let native_candidates = candidates(
+            xai_enabled_config(),
+            None,
+            WebSearchSourceConfig::default(),
+            false,
+            true,
+        );
+        let chat = ResolvedWebSearchState::resolved_for(
+            native_candidates.clone(),
+            &xai_grok_sampler::SamplerConfig {
+                provider: ModelProvider::Gemini,
+                api_backend: xai_grok_sampling_types::ApiBackend::ChatCompletions,
+                supports_backend_search: false,
+                ..Default::default()
+            },
+        );
+        assert!(chat.allowed_for_provider(ModelProvider::Gemini));
+        assert!(chat.native_hosted_web_search_suppressed(ModelProvider::Gemini));
+
+        let studio = ResolvedWebSearchState::resolved_for(
+            native_candidates,
+            &xai_grok_sampler::SamplerConfig {
+                provider: ModelProvider::Gemini,
+                api_backend: xai_grok_sampling_types::ApiBackend::GoogleAiStudio,
+                supports_backend_search: true,
+                ..Default::default()
+            },
+        );
+        assert!(!studio.allowed_for_provider(ModelProvider::Gemini));
+        assert!(!studio.native_hosted_web_search_suppressed(ModelProvider::Gemini));
+    }
+
     /// Legacy rule preserved: an explicitly configured web-search model
     /// (non-implicit) opts Codex into the xAI client search by default.
     #[test]

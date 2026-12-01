@@ -4899,6 +4899,8 @@ fn build_responses_tools(req: &ConversationRequest) -> Vec<rs::Tool> {
 /// rejects as a duplicate; the JSON built here is byte-identical to the native
 /// `rs::Tool::WebSearch` for the no-filter and allowlist-only cases.
 /// `client_custom` is skipped because it ships as a typed `rs::Tool::Custom`.
+/// Google `googleSearch` / `urlContext` are generateContent fields, not Chat
+/// Completions or Responses tools-array entries, so they are omitted here.
 pub fn extra_tool_entries(hosted_tools: &[HostedTool]) -> Vec<serde_json::Value> {
     let mut entries = Vec::new();
     for tool in hosted_tools {
@@ -4919,12 +4921,11 @@ pub fn extra_tool_entries(hosted_tools: &[HostedTool]) -> Vec<serde_json::Value>
                 entries.push(serde_json::json!({ "type": "deepseek_web_search" }));
                 entries.push(serde_json::json!({ "type": "deepseek_read_url" }));
             }
-            HostedTool::GoogleSearch { .. } => {
-                entries.push(serde_json::json!({ "type": "google_search" }));
-            }
-            HostedTool::UrlContext => {
-                entries.push(serde_json::json!({ "type": "url_context" }));
-            }
+            // Native generateContent tools. Google's OpenAI-compat Chat
+            // Completions API only accepts function tools; splicing
+            // `{ "type": "google_search" }` is invented and rejected.
+            // Native mapping lives in `build_google_ai_studio_request`.
+            HostedTool::GoogleSearch { .. } | HostedTool::UrlContext => {}
             HostedTool::OpenRouterWebSearch => {
                 entries.push(serde_json::json!({
                     "type": "openrouter:web_search",
@@ -8404,15 +8405,23 @@ mod tests {
                 serde_json::json!({ "type": "deepseek_read_url" }),
             ]
         );
-        assert_eq!(
-            extra_tool_entries(&[HostedTool::GoogleSearch { options: None }]),
-            vec![serde_json::json!({ "type": "google_search" })]
+        assert!(
+            extra_tool_entries(&[
+                HostedTool::GoogleSearch { options: None },
+                HostedTool::UrlContext
+            ])
+            .is_empty(),
+            "Google hosted search is generateContent-only, not a tools-array entry"
         );
         let mapped =
             crate::HostedToolDialect::DeepSeek.hosted_tools(&[HostedTool::web_search(None)]);
         assert_eq!(mapped, vec![HostedTool::DeepSeekSearch]);
         let google = crate::HostedToolDialect::Google.hosted_tools(&[HostedTool::web_search(None)]);
         assert!(matches!(google[0], HostedTool::GoogleSearch { .. }));
+        assert!(
+            extra_tool_entries(&google).is_empty(),
+            "Google dialect WebSearch must not splice google_search onto Chat Completions"
+        );
         let openrouter =
             crate::HostedToolDialect::OpenRouter.hosted_tools(&[HostedTool::web_search(None)]);
         assert_eq!(openrouter, vec![HostedTool::OpenRouterWebSearch]);

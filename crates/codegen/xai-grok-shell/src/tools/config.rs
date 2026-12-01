@@ -568,8 +568,8 @@ impl WebSearchCandidates {
 
     /// Like [`Self::effective_source_for`], but Native without hosted search
     /// falls back to the xAI client tool when that candidate is available.
-    /// DeepSeek V4 Pro is the canonical case: Native would otherwise mean no
-    /// hosted tools and no client search.
+    /// DeepSeek V4 Pro and Gemini Chat Completions are the canonical cases:
+    /// Native would otherwise mean no hosted tools and no client search.
     pub fn effective_source_for_model(
         &self,
         target: WebSearchSourceTarget,

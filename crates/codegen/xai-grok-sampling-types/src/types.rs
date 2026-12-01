@@ -1976,8 +1976,9 @@ impl ProviderProfile {
 
     /// Google Gemini API / AI Studio OpenAI-compatible Chat Completions and
     /// native Google AI Studio API. Gemini 3 models reason by default and
-    /// accept ordinary client-side function tools. No hosted tools, native
-    /// web search, or OAuth.
+    /// accept ordinary client-side function tools. Hosted Google Search is a
+    /// generateContent `googleSearch` tool on the Google AI Studio backend
+    /// only; Chat Completions does not accept `{ "type": "google_search" }`.
     pub const GEMINI: Self = Self {
         provider: ModelProvider::Gemini,
         backends: ProviderBackends {
@@ -2352,6 +2353,21 @@ pub fn should_inject_stream_tool_calls(
     backend: ApiBackend,
 ) -> bool {
     requested && provider.supports_stream_tool_calls_request(backend)
+}
+
+/// Catalog `supports_backend_search` is not enough: Gemini grounding is a
+/// generateContent `googleSearch` tool. OpenAI-compat Chat Completions rejects
+/// `{ "type": "google_search" }` and has no documented tools-array equivalent.
+pub fn effective_supports_backend_search(
+    catalog: bool,
+    provider: ModelProvider,
+    backend: ApiBackend,
+) -> bool {
+    catalog
+        && match provider {
+            ModelProvider::Gemini => matches!(backend, ApiBackend::GoogleAiStudio),
+            _ => true,
+        }
 }
 
 // ============ Responses API wrapper ============
@@ -2853,6 +2869,40 @@ mod tests {
                 assert!(!should_inject_stream_tool_calls(false, provider, backend));
             }
         }
+    }
+
+    #[test]
+    fn gemini_backend_search_is_google_ai_studio_only() {
+        assert!(!effective_supports_backend_search(
+            true,
+            ModelProvider::Gemini,
+            ApiBackend::ChatCompletions,
+        ));
+        assert!(!effective_supports_backend_search(
+            true,
+            ModelProvider::Gemini,
+            ApiBackend::Responses,
+        ));
+        assert!(effective_supports_backend_search(
+            true,
+            ModelProvider::Gemini,
+            ApiBackend::GoogleAiStudio,
+        ));
+        assert!(!effective_supports_backend_search(
+            false,
+            ModelProvider::Gemini,
+            ApiBackend::GoogleAiStudio,
+        ));
+        assert!(effective_supports_backend_search(
+            true,
+            ModelProvider::DeepSeek,
+            ApiBackend::ChatCompletions,
+        ));
+        assert!(!effective_supports_backend_search(
+            false,
+            ModelProvider::DeepSeek,
+            ApiBackend::ChatCompletions,
+        ));
     }
 
     #[test]
