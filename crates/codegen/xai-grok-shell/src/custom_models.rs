@@ -8,7 +8,7 @@ use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 use toml::Value as TomlValue;
 use toml::map::Map as TomlMap;
-use xai_grok_sampling_types::{ApiBackend, ModelProvider};
+use xai_grok_sampling_types::{ApiBackend, ModelProvider, ModelWireCapabilities};
 
 use crate::agent::config::{ConfigModelOverride, EnvKeys};
 
@@ -28,6 +28,8 @@ pub struct CustomModelRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_context_window: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_completion_tokens: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_compact_token_limit: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_backend: Option<String>,
@@ -37,12 +39,24 @@ pub struct CustomModelRecord {
     /// Codex Responses tool capabilities; an empty list explicitly disables them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub experimental_supported_tools: Option<Vec<String>>,
+    /// Explicit input modalities (e.g. `["text"]` or `["text", "image"]`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_modalities: Option<Vec<String>>,
+    /// Explicit vision / image-input override.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accepts_images: Option<bool>,
+    /// Whether this model accepts `temperature` / `top_p` sampling parameters.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supports_temperature: Option<bool>,
+    /// Fail-closed per-model wire capability overrides.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wire_capabilities: Option<ModelWireCapabilities>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub env_key: Option<String>,
     /// Persist only when the user typed one. Prefer [`Self::env_key`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_key: Option<String>,
-    /// Credential header: `bearer` or `x_api_key`.
+    /// Credential header: `bearer`, `x_api_key`, or `x_goog_api_key`.
     ///
     /// Written by the custom-provider wizard from the chosen wire format, and by
     /// any hand-written `[model.*]` table. Left unset for built-in providers,
@@ -67,6 +81,8 @@ pub struct CustomModelPublicRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_context_window: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_completion_tokens: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_compact_token_limit: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_backend: Option<String>,
@@ -74,6 +90,14 @@ pub struct CustomModelPublicRecord {
     pub use_responses_lite: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub experimental_supported_tools: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_modalities: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accepts_images: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supports_temperature: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wire_capabilities: Option<ModelWireCapabilities>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub env_key: Option<String>,
     /// Resolved credential header for this row, never the credential itself.
@@ -99,6 +123,10 @@ pub fn normalize_custom_model(
     record.env_key = trim_opt(record.env_key);
     record.api_key = trim_opt(record.api_key);
     record.auth_scheme = trim_opt(record.auth_scheme);
+    record.input_modalities = record.input_modalities.map(normalize_modalities);
+    record.wire_capabilities = record
+        .wire_capabilities
+        .and_then(normalize_wire_capabilities);
     if let Some(raw) = record.auth_scheme.as_deref() {
         // Reject a typo here rather than letting it silently fall back to a
         // bearer token against a server that wants `x-api-key`.
@@ -112,6 +140,9 @@ pub fn normalize_custom_model(
     }
     if record.context_window == Some(0) {
         bail!("context_window must be greater than 0");
+    }
+    if record.max_completion_tokens == Some(0) {
+        bail!("max_completion_tokens must be greater than 0");
     }
 
     if let Some(raw) = record.provider.as_deref() {
@@ -139,6 +170,24 @@ pub fn normalize_custom_model(
 
     apply_provider_endpoint_defaults(&mut record);
     Ok((record, warning))
+}
+
+fn normalize_modalities(raw: Vec<String>) -> Vec<String> {
+    let mut normalized = Vec::with_capacity(raw.len());
+    for item in raw {
+        let lower = item.trim().to_ascii_lowercase();
+        if !lower.is_empty() && !normalized.iter().any(|existing| existing == &lower) {
+            normalized.push(lower);
+        }
+    }
+    normalized
+}
+
+fn normalize_wire_capabilities(mut caps: ModelWireCapabilities) -> Option<ModelWireCapabilities> {
+    caps.prompt_cache_ttl = trim_opt(caps.prompt_cache_ttl);
+    caps.canonical_model_id = trim_opt(caps.canonical_model_id);
+    caps.input_modalities = normalize_modalities(caps.input_modalities);
+    (caps != ModelWireCapabilities::default()).then_some(caps)
 }
 
 pub fn validate_model_key(key: &str) -> Result<()> {
@@ -181,11 +230,19 @@ impl CustomModelRecord {
             context_window: self.context_window,
 
             max_context_window: self.max_context_window,
+            max_completion_tokens: self.max_completion_tokens,
 
             auto_compact_token_limit: self.auto_compact_token_limit,
             api_backend: self.api_backend.clone(),
             use_responses_lite: self.use_responses_lite,
             experimental_supported_tools: self.experimental_supported_tools.clone(),
+            input_modalities: self.input_modalities.clone(),
+            accepts_images: self.accepts_images,
+            supports_temperature: self.supports_temperature,
+            wire_capabilities: self
+                .wire_capabilities
+                .clone()
+                .filter(|caps| *caps != ModelWireCapabilities::default()),
             env_key: self.env_key.clone(),
             auth_scheme: self
                 .resolved_auth_scheme()
@@ -211,6 +268,12 @@ impl CustomModelRecord {
             table.insert(
                 "context_window".into(),
                 TomlValue::Integer(i64::try_from(context_window).unwrap_or(i64::MAX)),
+            );
+        }
+        if let Some(max_completion_tokens) = self.max_completion_tokens {
+            table.insert(
+                "max_completion_tokens".into(),
+                TomlValue::Integer(i64::from(max_completion_tokens)),
             );
         }
         for (key, value) in [
@@ -239,6 +302,21 @@ impl CustomModelRecord {
                 TomlValue::Array(tools.iter().cloned().map(TomlValue::String).collect()),
             );
         }
+        if let Some(modalities) = &self.input_modalities {
+            table.insert(
+                "input_modalities".into(),
+                TomlValue::Array(modalities.iter().cloned().map(TomlValue::String).collect()),
+            );
+        }
+        if let Some(accepts_images) = self.accepts_images {
+            table.insert("accepts_images".into(), TomlValue::Boolean(accepts_images));
+        }
+        if let Some(supports_temperature) = self.supports_temperature {
+            table.insert(
+                "supports_temperature".into(),
+                TomlValue::Boolean(supports_temperature),
+            );
+        }
         if let Some(env_key) = &self.env_key {
             table.insert("env_key".into(), TomlValue::String(env_key.clone()));
         }
@@ -251,6 +329,16 @@ impl CustomModelRecord {
                 TomlValue::String(auth_scheme_as_str(scheme).to_owned()),
             );
         }
+        // Keep sub-tables after all scalar keys: `toml` is compiled with
+        // `preserve_order`, so serializing a scalar after a table fails with
+        // `ValueAfterTable`.
+        if let Some(caps) = &self.wire_capabilities
+            && *caps != ModelWireCapabilities::default()
+            && let Ok(TomlValue::Table(subtable)) = TomlValue::try_from(caps)
+            && !subtable.is_empty()
+        {
+            table.insert("wire_capabilities".into(), TomlValue::Table(subtable));
+        }
         table
     }
 
@@ -258,8 +346,9 @@ impl CustomModelRecord {
     ///
     /// An explicit `auth_scheme` always wins. Otherwise only a user endpoint
     /// speaking Anthropic Messages is assumed to be a native Anthropic server
-    /// (`x-api-key`); an OpenAI-compatible server keeps the historical bearer
-    /// default, which is also what a gateway or proxy expects.
+    /// (`x-api-key`), and Google AI Studio defaults to `x-goog-api-key`;
+    /// OpenAI-compatible servers keep the historical bearer default, which is
+    /// also what a gateway or proxy expects.
     pub fn resolved_auth_scheme(&self) -> Option<xai_grok_sampler::AuthScheme> {
         if let Some(raw) = self.auth_scheme.as_deref() {
             return parse_auth_scheme(raw).ok();
@@ -296,6 +385,7 @@ impl CustomModelRecord {
             context_window: self.context_window,
 
             max_context_window: self.max_context_window,
+            max_completion_tokens: self.max_completion_tokens,
 
             auto_compact_token_limit: self.auto_compact_token_limit,
             api_backend: self
@@ -304,6 +394,13 @@ impl CustomModelRecord {
                 .and_then(|raw| parse_api_backend(raw).ok()),
             use_responses_lite: self.use_responses_lite,
             experimental_supported_tools: self.experimental_supported_tools.clone(),
+            input_modalities: self.input_modalities.clone(),
+            accepts_images: self.accepts_images,
+            supports_temperature: self.supports_temperature,
+            wire_capabilities: self
+                .wire_capabilities
+                .clone()
+                .filter(|caps| *caps != ModelWireCapabilities::default()),
             env_key: self.env_key.clone().map(EnvKeys::single),
             api_key: self.api_key.clone(),
             auth_scheme: self.resolved_auth_scheme(),
@@ -322,11 +419,19 @@ pub fn override_to_public(key: &str, model: &ConfigModelOverride) -> CustomModel
         context_window: model.context_window,
 
         max_context_window: model.max_context_window,
+        max_completion_tokens: model.max_completion_tokens,
 
         auto_compact_token_limit: model.auto_compact_token_limit,
         api_backend: model.api_backend.map(api_backend_as_str).map(str::to_owned),
         use_responses_lite: model.use_responses_lite,
         experimental_supported_tools: model.experimental_supported_tools.clone(),
+        input_modalities: model.input_modalities.clone(),
+        accepts_images: model.accepts_images,
+        supports_temperature: model.supports_temperature,
+        wire_capabilities: model
+            .wire_capabilities
+            .clone()
+            .filter(|caps| *caps != ModelWireCapabilities::default()),
         env_key: model
             .env_key
             .as_ref()
@@ -457,6 +562,7 @@ fn has_secret(value: &Option<String>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use xai_grok_sampling_types::{RemoteCompactionKind, ToolSearchCapability};
 
     fn record(key: &str, model: &str) -> CustomModelRecord {
         CustomModelRecord {
@@ -501,13 +607,24 @@ mod tests {
     }
 
     #[test]
-    fn rejects_zero_context_window() {
+    fn rejects_zero_context_window_and_max_completion_tokens() {
         let err = normalize_custom_model(CustomModelRecord {
             context_window: Some(0),
             ..record("my-ollama", "llama")
         })
         .unwrap_err();
         assert!(err.to_string().contains("greater than 0"), "{err}");
+
+        let err = normalize_custom_model(CustomModelRecord {
+            max_completion_tokens: Some(0),
+            ..record("my-ollama", "llama")
+        })
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("max_completion_tokens must be greater than 0"),
+            "{err}"
+        );
     }
 
     #[test]
@@ -637,6 +754,11 @@ mod tests {
     fn auth_scheme_is_derived_only_for_a_custom_messages_endpoint() {
         let cases = [
             (Some("custom"), Some("messages"), Some("x_api_key")),
+            (
+                Some("custom"),
+                Some("google_ai_studio"),
+                Some("x_goog_api_key"),
+            ),
             (Some("custom"), Some("responses"), None),
             (Some("custom"), Some("chat_completions"), None),
             (Some("custom"), None, None),
@@ -783,6 +905,139 @@ mod tests {
         for field in ["use_responses_lite", "experimental_supported_tools"] {
             assert!(public.get(field).is_none());
             assert!(!table.contains_key(field));
+        }
+    }
+
+    #[test]
+    fn capability_fields_round_trip_through_toml_override_and_public_record() {
+        let wire_caps = ModelWireCapabilities {
+            use_max_completion_tokens: Some(true),
+            supports_stream_options: Some(false),
+            supports_encrypted_reasoning: Some(true),
+            supports_temperature: Some(false),
+            supports_structured_outputs: Some(true),
+            supports_prompt_cache_key: Some(true),
+            prompt_cache_ttl: Some(" 24h ".to_owned()),
+            tool_search: Some(ToolSearchCapability::OpenAiResponsesToolSearch),
+            remote_compaction: Some(RemoteCompactionKind::OpenAiResponsesCompact),
+            canonical_model_id: Some(" openai/gpt-5.4 ".to_owned()),
+            input_modalities: vec![" TEXT ".to_owned(), "image".to_owned(), "text".to_owned()],
+        };
+        let (record, warning) = normalize_custom_model(CustomModelRecord {
+            provider: Some("custom".into()),
+            api_backend: Some("responses".into()),
+            base_url: Some("https://api.openai.com/v1".into()),
+            api_key: Some("sk-custom-secret".into()),
+            context_window: Some(256_000),
+            max_completion_tokens: Some(32_768),
+            input_modalities: Some(vec![
+                " Text ".into(),
+                "IMAGE".into(),
+                "text".into(),
+                "  ".into(),
+            ]),
+            accepts_images: Some(true),
+            supports_temperature: Some(false),
+            wire_capabilities: Some(wire_caps),
+            ..record("api.openai.com:gpt-5.4", "gpt-5.4")
+        })
+        .unwrap();
+        assert!(warning.is_none());
+        assert_eq!(
+            record.input_modalities,
+            Some(vec!["text".to_owned(), "image".to_owned()])
+        );
+        let expected_caps = ModelWireCapabilities {
+            use_max_completion_tokens: Some(true),
+            supports_stream_options: Some(false),
+            supports_encrypted_reasoning: Some(true),
+            supports_temperature: Some(false),
+            supports_structured_outputs: Some(true),
+            supports_prompt_cache_key: Some(true),
+            prompt_cache_ttl: Some("24h".to_owned()),
+            tool_search: Some(ToolSearchCapability::OpenAiResponsesToolSearch),
+            remote_compaction: Some(RemoteCompactionKind::OpenAiResponsesCompact),
+            canonical_model_id: Some("openai/gpt-5.4".to_owned()),
+            input_modalities: vec!["text".to_owned(), "image".to_owned()],
+        };
+        assert_eq!(record.wire_capabilities.as_ref(), Some(&expected_caps));
+
+        // Round-trip through pretty TOML text -> ConfigModelOverride -> public record.
+        let toml_text = toml::to_string_pretty(&TomlValue::Table(record.to_toml_table())).unwrap();
+        let parsed: ConfigModelOverride = toml::from_str(&toml_text).unwrap();
+        assert_eq!(parsed.max_completion_tokens, Some(32_768));
+        assert_eq!(
+            parsed.input_modalities,
+            Some(vec!["text".to_owned(), "image".to_owned()])
+        );
+        assert_eq!(parsed.accepts_images, Some(true));
+        assert_eq!(parsed.supports_temperature, Some(false));
+        assert_eq!(parsed.wire_capabilities.as_ref(), Some(&expected_caps));
+
+        let direct_override = record.to_override();
+        assert_eq!(
+            direct_override.max_completion_tokens,
+            parsed.max_completion_tokens
+        );
+        assert_eq!(direct_override.input_modalities, parsed.input_modalities);
+        assert_eq!(direct_override.accepts_images, parsed.accepts_images);
+        assert_eq!(
+            direct_override.supports_temperature,
+            parsed.supports_temperature
+        );
+        assert_eq!(direct_override.wire_capabilities, parsed.wire_capabilities);
+
+        let public = override_to_public(&record.key, &parsed);
+        assert_eq!(public, record.to_public());
+        let json = serde_json::to_value(&public).unwrap();
+        assert_eq!(json["max_completion_tokens"], 32_768);
+        assert_eq!(
+            json["input_modalities"],
+            serde_json::json!(["text", "image"])
+        );
+        assert_eq!(json["accepts_images"], true);
+        assert_eq!(json["supports_temperature"], false);
+        assert_eq!(json["wire_capabilities"]["supports_prompt_cache_key"], true);
+        assert_eq!(json["wire_capabilities"]["prompt_cache_ttl"], "24h");
+        assert!(json.get("api_key").is_none());
+        assert!(!json.to_string().contains("sk-custom-secret"));
+    }
+
+    #[test]
+    fn omitted_and_empty_capability_fields_stay_absent_for_legacy_toml_compat() {
+        let legacy_toml = r#"
+model = "llama3:latest"
+provider = "custom"
+base_url = "http://localhost:11434/v1"
+api_backend = "chat_completions"
+context_window = 131072
+"#;
+        let parsed: ConfigModelOverride = toml::from_str(legacy_toml).unwrap();
+        assert_eq!(parsed.max_completion_tokens, None);
+        assert_eq!(parsed.input_modalities, None);
+        assert_eq!(parsed.accepts_images, None);
+        assert_eq!(parsed.supports_temperature, None);
+        assert_eq!(parsed.wire_capabilities, None);
+
+        let (normalized, _) = normalize_custom_model(CustomModelRecord {
+            provider: Some("custom".into()),
+            api_backend: Some("chat_completions".into()),
+            wire_capabilities: Some(ModelWireCapabilities::default()),
+            ..record("localhost-11434:llama3", "llama3:latest")
+        })
+        .unwrap();
+        assert_eq!(normalized.wire_capabilities, None);
+        let table = normalized.to_toml_table();
+        let public = serde_json::to_value(override_to_public(&normalized.key, &parsed)).unwrap();
+        for field in [
+            "max_completion_tokens",
+            "input_modalities",
+            "accepts_images",
+            "supports_temperature",
+            "wire_capabilities",
+        ] {
+            assert!(!table.contains_key(field), "table should omit {field}");
+            assert!(public.get(field).is_none(), "public should omit {field}");
         }
     }
 

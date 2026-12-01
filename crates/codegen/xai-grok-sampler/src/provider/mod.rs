@@ -823,9 +823,19 @@ mod tests {
                     assert_eq!(request["reasoning"]["effort"], "max");
                     assert!(request["reasoning"].get("summary").is_none());
                 }
+                ModelProvider::OpenRouter => {
+                    assert_eq!(request["input"], original["input"]);
+                    assert_eq!(request["store"], false);
+                    assert_eq!(request["reasoning"]["effort"], "max");
+                    assert!(request["reasoning"].get("summary").is_none());
+                    assert_eq!(
+                        request["plugins"],
+                        serde_json::json!([{"id": "context-compression", "enabled": false}])
+                    );
+                }
                 ModelProvider::Custom => {
                     assert_eq!(request["input"], original["input"]);
-                    assert_eq!(request["reasoning"]["effort"], "high");
+                    assert_eq!(request["reasoning"]["effort"], "xhigh");
                     assert!(request["reasoning"].get("summary").is_none());
                 }
                 _ => assert_eq!(request, original),
