@@ -5699,8 +5699,9 @@ mod tests {
 
     #[test]
     fn session_affinity_headers_follow_each_provider_cache_policy() {
+        // Main turns and forks send the session id as their conversation id.
         let headers = GrokRequestHeaders {
-            conv_id: "conv-1",
+            conv_id: "session-1",
             req_id: "req-1",
             model_id: "model-1",
             session_id: "session-1",
@@ -5752,6 +5753,24 @@ mod tests {
         assert!(go.headers().get("x-session-affinity").is_none());
         assert!(fireworks.headers().get("x-opencode-session").is_none());
         assert!(xai.headers().get("session-id").is_none());
+
+        // A labeled auxiliary conversation keeps its own id; it rides the
+        // parent cache through the body `prompt_cache_key` instead.
+        let side_question = GrokRequestHeaders {
+            conv_id: "btw-1",
+            ..headers
+        };
+        let side_question = side_question
+            .apply_for_provider(http.post("https://example.test"), ModelProvider::Xai)
+            .build()
+            .expect("request builds");
+        assert_eq!(
+            side_question
+                .headers()
+                .get("x-grok-conv-id")
+                .and_then(|value| value.to_str().ok()),
+            Some("btw-1")
+        );
     }
 
     #[test]

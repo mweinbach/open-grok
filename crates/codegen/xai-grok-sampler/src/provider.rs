@@ -91,10 +91,16 @@ pub struct ProviderRequestHeaders<'a> {
 
 impl ProviderRequestHeaders<'_> {
     fn apply_x_grok(self, builder: RequestBuilder) -> RequestBuilder {
-        let conv_id = self
-            .cache_affinity_id
-            .filter(|value| !value.is_empty())
-            .unwrap_or(self.conv_id);
+        // A session-scoped conversation id (main turns and forks send the
+        // session id) follows the prompt-cache affinity so Chat Completions,
+        // which has no body cache key, stays sticky to the warmed prefix. An
+        // explicitly labeled auxiliary conversation (`btw-*`, `recap-*`) keeps
+        // its own id; it routes through `prompt_cache_key` instead.
+        let session_scoped = self.conv_id.is_empty() || self.conv_id == self.session_id;
+        let conv_id = match self.cache_affinity_id.filter(|value| !value.is_empty()) {
+            Some(affinity) if session_scoped => affinity,
+            _ => self.conv_id,
+        };
         let mut builder = builder
             .header("x-grok-conv-id", conv_id)
             .header("x-grok-req-id", self.req_id)

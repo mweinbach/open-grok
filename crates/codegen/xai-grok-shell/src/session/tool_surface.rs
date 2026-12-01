@@ -592,7 +592,7 @@ mod tests {
     }
 
     #[test]
-    fn deepseek_mixed_mode_uses_function_exec_and_openai_hosted_search() {
+    fn deepseek_mixed_mode_uses_function_exec_and_native_deepseek_search() {
         let tools = vec![tool("read_file")];
         let surface = EffectiveToolSurface::build(
             tools.clone(),
@@ -620,10 +620,13 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["read_file", "exec", "wait"]
         );
+        // DeepSeek ignores OpenAI `web_search` on Flash; hosted search maps
+        // to DeepSeek's own `deepseek_web_search` + `deepseek_read_url`, and
+        // xAI-only `x_search` is dropped.
         assert_eq!(surface.hosted_tools.len(), 1);
         assert!(matches!(
             surface.hosted_tools[0],
-            HostedTool::WebSearch { .. }
+            HostedTool::DeepSeekSearch
         ));
     }
 

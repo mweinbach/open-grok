@@ -16487,8 +16487,27 @@ default = "grok-4.5"
         let entry = &resolved["kimi-k3"];
         assert_eq!(entry.info.context_window.get(), 1_048_576);
         assert_eq!(entry.info.reasoning_effort, Some(ReasoningEffort::Max));
-        assert_eq!(entry.info.reasoning_efforts.len(), 1);
-        assert_eq!(entry.info.reasoning_efforts[0].value, ReasoningEffort::Max);
+        // Kimi Platform documents K3 efforts as low / high / max (default max).
+        assert_eq!(
+            entry
+                .info
+                .reasoning_efforts
+                .iter()
+                .map(|effort| effort.value)
+                .collect::<Vec<_>>(),
+            vec![
+                ReasoningEffort::Low,
+                ReasoningEffort::High,
+                ReasoningEffort::Max
+            ]
+        );
+        assert!(
+            entry
+                .info
+                .reasoning_efforts
+                .iter()
+                .any(|effort| effort.value == ReasoningEffort::Max && effort.default)
+        );
         assert_eq!(entry.info.provider, ModelProvider::Kimi);
     }
     #[test]
