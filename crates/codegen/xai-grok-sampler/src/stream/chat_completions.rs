@@ -10,8 +10,8 @@ use futures_util::StreamExt;
 use futures_util::stream::{BoxStream, Stream};
 
 use xai_grok_sampling_types::{
-    AssistantItem, ChatCompletionChunk, ConversationItem, ConversationResponse,
-    ResponseModelMetadata, SamplingError, StopReason, TokenUsage, ToolCall,
+    ApiErrorCode, AssistantItem, ChatCompletionChunk, ConversationItem, ConversationResponse,
+    FinishReason, ResponseModelMetadata, SamplingError, StopReason, TokenUsage, ToolCall,
 };
 
 use crate::events::{SamplingChannel, SamplingErrorInfo, SamplingEvent};
@@ -82,6 +82,7 @@ pub fn stream_chat_completions_for_provider<'a>(
         let mut usage: Option<TokenUsage> = None;
         let mut cost_usd_ticks: Option<i64> = None;
         let mut finish_reason: Option<StopReason> = None;
+        let mut raw_finish_reason: Option<FinishReason> = None;
 
         let mut content_acc = String::new();
         let mut reasoning_acc = String::new();
@@ -171,6 +172,7 @@ pub fn stream_chat_completions_for_provider<'a>(
             for choice in chunk.choices.into_iter() {
                 first_choice_seen = true;
                 if let Some(fr) = choice.finish_reason {
+                    raw_finish_reason = Some(fr);
                     finish_reason = Some(fr.into());
                     chunk_has_content = true;
                     finish_seen = true;
@@ -303,6 +305,30 @@ pub fn stream_chat_completions_for_provider<'a>(
             let err = SamplingError::EventStreamError(
                 "Chat Completions stream ended without a finish_reason".to_string(),
             );
+            yield SamplingEvent::Failed {
+                request_id: request_id.clone(),
+                error: SamplingErrorInfo::from(&err),
+            };
+            return;
+        }
+
+        // A provider-side failure or context overflow reported as a
+        // finish_reason must not be committed as a completed turn: overflow
+        // surfaces as a context-length error (compaction / veto), the rest as
+        // a retryable stream failure.
+        let terminal_error = match raw_finish_reason {
+            Some(FinishReason::ModelContextWindowExceeded) => Some(SamplingError::StreamError {
+                error_type: "model_context_window_exceeded".to_string(),
+                message: "Chat Completions stream ended: model context window exceeded"
+                    .to_string(),
+                code: Some(ApiErrorCode::parse("model_context_window_exceeded")),
+            }),
+            Some(fr) if fr.is_provider_failure() => Some(SamplingError::EventStreamError(format!(
+                "Chat Completions stream terminated with provider finish_reason `{fr:?}`"
+            ))),
+            _ => None,
+        };
+        if let Some(err) = terminal_error {
             yield SamplingEvent::Failed {
                 request_id: request_id.clone(),
                 error: SamplingErrorInfo::from(&err),
@@ -605,6 +631,68 @@ mod tests {
                 assert_eq!(t.text, "thinking...");
             }
             other => panic!("expected Completed, got {other:?}"),
+        }
+    }
+
+    async fn events_for_finish(reason: FinishReason) -> Vec<SamplingEvent> {
+        let chunks: Vec<Result<ChatCompletionChunk, SamplingError>> =
+            vec![Ok(text_chunk("partial")), Ok(final_chunk(reason))];
+        collect(stream_chat_completions(
+            stream::iter(chunks).boxed(),
+            None,
+            rid(),
+            Duration::from_secs(60),
+        ))
+        .await
+    }
+
+    #[test]
+    fn unknown_finish_reasons_parse_instead_of_failing_the_chunk() {
+        let parsed: FinishReason = serde_json::from_str("\"some_future_reason\"").unwrap();
+        assert_eq!(parsed, FinishReason::Unknown);
+        let parsed: FinishReason = serde_json::from_str("\"sensitive\"").unwrap();
+        assert_eq!(StopReason::from(parsed), StopReason::ContentFilter);
+    }
+
+    #[tokio::test]
+    async fn unknown_finish_reason_completes_as_stop() {
+        let events = events_for_finish(FinishReason::Unknown).await;
+        match events.last().unwrap() {
+            SamplingEvent::Completed { response, .. } => {
+                assert_eq!(response.stop_reason, Some(StopReason::Stop));
+            }
+            other => panic!("expected Completed, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn provider_failure_finish_reason_fails_retryably() {
+        for reason in [
+            FinishReason::Error,
+            FinishReason::NetworkError,
+            FinishReason::InsufficientSystemResource,
+            FinishReason::Aborted,
+        ] {
+            let events = events_for_finish(reason).await;
+            assert!(
+                matches!(events.last(), Some(SamplingEvent::Failed { error, .. }) if error.is_retryable),
+                "{reason:?} must not commit a partial turn: {events:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn context_window_finish_reason_fails_as_context_overflow() {
+        let events = events_for_finish(FinishReason::ModelContextWindowExceeded).await;
+        match events.last().unwrap() {
+            SamplingEvent::Failed { error, .. } => assert!(
+                error
+                    .error_code
+                    .as_ref()
+                    .is_some_and(ApiErrorCode::is_size_overflow),
+                "{error:?}"
+            ),
+            other => panic!("expected Failed, got {other:?}"),
         }
     }
 

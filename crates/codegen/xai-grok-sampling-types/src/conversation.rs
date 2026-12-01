@@ -2333,10 +2333,16 @@ impl StopReason {
 impl From<FinishReason> for StopReason {
     fn from(fr: FinishReason) -> Self {
         match fr {
-            FinishReason::Stop => StopReason::Stop,
-            FinishReason::Length => StopReason::Length,
+            FinishReason::Stop | FinishReason::Unknown => StopReason::Stop,
+            // Non-streaming callers have no failure channel here; streaming
+            // turns these into context-overflow / retryable failures first.
+            FinishReason::Length | FinishReason::ModelContextWindowExceeded => StopReason::Length,
             FinishReason::ToolCalls | FinishReason::FunctionCall => StopReason::ToolCalls,
-            FinishReason::ContentFilter => StopReason::ContentFilter,
+            FinishReason::ContentFilter | FinishReason::Sensitive => StopReason::ContentFilter,
+            FinishReason::Error
+            | FinishReason::NetworkError
+            | FinishReason::InsufficientSystemResource
+            | FinishReason::Aborted => StopReason::Stop,
         }
     }
 }

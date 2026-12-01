@@ -451,7 +451,7 @@ pub struct ChatChoice {
     pub finish_reason: Option<FinishReason>,
 }
 
-#[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq)]
+#[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum FinishReason {
     Stop,
@@ -459,6 +459,33 @@ pub enum FinishReason {
     ToolCalls,
     ContentFilter,
     FunctionCall,
+    /// OpenRouter mid-stream / terminal provider error.
+    Error,
+    /// Z AI safety filter.
+    Sensitive,
+    /// Z AI / Anthropic-compatible context-window overflow.
+    ModelContextWindowExceeded,
+    /// Z AI upstream network drop.
+    NetworkError,
+    /// DeepSeek resource exhaustion.
+    InsufficientSystemResource,
+    /// Server-aborted generation.
+    Aborted,
+    /// Any finish reason a provider adds later; parsing must never fail the
+    /// whole chunk over it.
+    #[serde(other)]
+    Unknown,
+}
+
+impl FinishReason {
+    /// The provider ended the generation because of a failure rather than a
+    /// model decision; the partial output must not be committed as a turn.
+    pub fn is_provider_failure(self) -> bool {
+        matches!(
+            self,
+            Self::Error | Self::NetworkError | Self::InsufficientSystemResource | Self::Aborted
+        )
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
