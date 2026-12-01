@@ -404,6 +404,23 @@ impl SessionActor {
                 return None;
             }
         };
+        let mut history = history;
+        if !self
+            .models_manager
+            .model_accepts_images(&sampling_config.model)
+        {
+            let mut req = xai_grok_sampling_types::ConversationRequest::from_items(history);
+            let stripped = req.strip_images();
+            if !stripped.is_empty() {
+                tracing::info!(
+                    session_id = %self.session_info.id.0,
+                    count = stripped.len(),
+                    model = %sampling_config.model,
+                    "stripped image input from two-pass compaction history for text-only model"
+                );
+            }
+            history = req.items;
+        }
         let (cancel, _cancel_scope) = self.compaction.cancel.enter();
         let compaction_tool_tokens =
             xai_chat_state::estimate_tool_specs_tokens(&surface.function_tools);

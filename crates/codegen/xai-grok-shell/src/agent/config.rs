@@ -3816,6 +3816,18 @@ fn merge_remote_provider_partition(
         if entry.info.subagent_context_default.is_none() {
             entry.info.subagent_context_default = donor.info.subagent_context_default;
         }
+        if entry.info.apply_patch_tool_type.is_none() {
+            entry
+                .info
+                .apply_patch_tool_type
+                .clone_from(&donor.info.apply_patch_tool_type);
+        }
+        if entry.info.max_request_bytes.is_none() {
+            entry.info.max_request_bytes = donor.info.max_request_bytes;
+        }
+        if !entry.info.supports_backend_search && donor.info.supports_backend_search {
+            entry.info.supports_backend_search = true;
+        }
         if entry.info.reasoning_efforts.is_empty() && !donor.info.reasoning_efforts.is_empty() {
             entry.info.reasoning_efforts = donor.info.reasoning_efforts.clone();
             entry.info.supports_reasoning_effort = donor.info.supports_reasoning_effort;
@@ -4495,6 +4507,8 @@ struct DefaultModelJson {
     auto_compact_threshold_percent: Option<u8>,
     #[serde(default)]
     system_prompt_label: Option<String>,
+    #[serde(default)]
+    max_request_bytes: Option<NonZeroU64>,
 }
 fn default_models(
     endpoints: &EndpointsConfig,
@@ -4547,7 +4561,7 @@ fn default_models(
             }
             if m.provider == ModelProvider::Meta {
                 m.base_url = Some(crate::meta_models::api_base_url());
-                m.env_key = Some(EnvKeys::single(crate::meta_models::META_API_KEY_ENV));
+                m.env_key = Some(crate::meta_models::env_keys());
             }
             if m.provider == ModelProvider::Wafer {
                 m.base_url = Some(crate::wafer_models::api_base_url());
@@ -4612,7 +4626,7 @@ fn default_models(
                 notice: m.notice.and_then(ModelNotice::normalized),
                 context_window,
                 context_windows,
-                max_request_bytes: None,
+                max_request_bytes: m.max_request_bytes,
                 auto_compact_threshold_percent: m.auto_compact_threshold_percent,
                 system_prompt_label: m.system_prompt_label,
                 temperature: m.temperature,
@@ -4988,6 +5002,7 @@ impl ConfigModelOverride {
             // into values valid for the newly selected provider.
             entry.info.api_backend = match entry.info.provider {
                 ModelProvider::Codex | ModelProvider::Meta => ApiBackend::Responses,
+                ModelProvider::Gemini => ApiBackend::GoogleAiStudio,
                 ModelProvider::Xai
                 | ModelProvider::Kimi
                 | ModelProvider::Fireworks
@@ -4995,7 +5010,6 @@ impl ConfigModelOverride {
                 | ModelProvider::Wafer
                 | ModelProvider::Zai
                 | ModelProvider::Runinfra
-                | ModelProvider::Gemini
                 | ModelProvider::OpenCodeGo
                 | ModelProvider::OpenRouter => ApiBackend::ChatCompletions,
                 // Overriding to a user endpoint resets to the most widely
@@ -5057,6 +5071,10 @@ impl ConfigModelOverride {
             entry.info.auth_scheme = v;
         } else if entry.info.api_backend == ApiBackend::GoogleAiStudio {
             entry.info.auth_scheme = AuthScheme::XGoogApiKey;
+        } else if entry.info.provider == ModelProvider::Custom
+            && entry.info.api_backend == ApiBackend::Messages
+        {
+            entry.info.auth_scheme = AuthScheme::XApiKey;
         }
         if self.base_url.is_none()
             && entry.info.provider.profile().session_auth.is_api_key_only()
@@ -5178,6 +5196,7 @@ impl ConfigModelOverride {
             entry.info.supports_reasoning_effort = v;
         } else if !entry.info.supports_reasoning_effort
             && matches!(entry.info.api_backend, ApiBackend::Messages)
+            && entry.info.provider != ModelProvider::Custom
         {
             entry.info.supports_reasoning_effort = true;
         }
@@ -6841,12 +6860,11 @@ pub fn sampling_config_for_model(
     let info = model.info();
     let model_name = info.model.clone();
     let max_completion_tokens = info.max_completion_tokens;
-    let temperature = if info.supports_temperature == Some(false) {
-        None
+    let (temperature, top_p) = if info.supports_temperature == Some(false) {
+        (None, None)
     } else {
-        info.temperature
+        (info.temperature, info.top_p)
     };
-    let top_p = info.top_p;
     let mut extra_headers = info.extra_headers.clone();
     inject_url_derived_headers(
         &mut extra_headers,
@@ -6987,9 +7005,13 @@ pub fn supports_codex_multi_agent_v2(info: &ModelInfo) -> bool {
 /// so interactive sessions stream usable summaries. Explicit `auto` /
 /// `concise` / `detailed` catalog values are honored as-is.
 pub fn model_reasoning_summary(info: &ModelInfo) -> Option<ReasoningSummary> {
-    if info.provider.profile().responses_dialect()
-        != Some(xai_grok_sampling_types::ResponsesDialect::Codex)
-        || !info.supports_reasoning_summary_parameter
+    if !matches!(
+        info.provider.profile().responses_dialect(),
+        Some(
+            xai_grok_sampling_types::ResponsesDialect::Codex
+                | xai_grok_sampling_types::ResponsesDialect::Meta
+        )
+    ) || !info.supports_reasoning_summary_parameter
     {
         return None;
     }
@@ -16138,18 +16160,60 @@ default = "grok-4.5"
     #[test]
     fn embedded_fireworks_models_are_curated_chat_only_with_provider_owned_credentials() {
         let defaults = default_model_entries(&EndpointsConfig::default());
-        for (key, slug) in [
-            ("glm-5.2", "accounts/fireworks/models/glm-5p2"),
-            ("glm-5.2-fast", "accounts/fireworks/routers/glm-5p2-fast"),
+        for (key, slug, expects_priority, accepts_images) in [
             (
-                "deepseek-v4-pro",
-                "accounts/fireworks/models/deepseek-v4-pro",
+                "fireworks:glm-5.3",
+                "accounts/fireworks/models/glm-5p3",
+                true,
+                false,
             ),
-            ("kimi-k2.7-code", "accounts/fireworks/models/kimi-k2p7-code"),
-            ("fireworks:kimi-k3", "accounts/fireworks/models/kimi-k3"),
+            (
+                "fireworks:glm-5.3-fast",
+                "accounts/fireworks/routers/glm-5p3-fast",
+                false,
+                false,
+            ),
+            (
+                "fireworks:glm-5.3-flash",
+                "accounts/fireworks/models/glm-5p3-flash",
+                true,
+                true,
+            ),
+            (
+                "fireworks:deepseek-v4.1-flash",
+                "accounts/fireworks/models/deepseek-v4p1-flash-1017",
+                true,
+                true,
+            ),
+            (
+                "fireworks:deepseek-v4.1-flash-ultrafast",
+                "accounts/fireworks/routers/deepseek-v4p1-flash-1017-ultrafast",
+                false,
+                true,
+            ),
+            (
+                "fireworks:kimi-k3",
+                "accounts/fireworks/models/kimi-k3",
+                true,
+                true,
+            ),
             (
                 "fireworks:kimi-k3-fast",
                 "accounts/fireworks/routers/kimi-k3-fast",
+                false,
+                true,
+            ),
+            (
+                "fireworks:kimi-k3.1-pro",
+                "accounts/fireworks/models/kimi-k3p1-pro",
+                true,
+                true,
+            ),
+            (
+                "fireworks:kimi-k3.1-pro-ultrafast",
+                "accounts/fireworks/routers/kimi-k3p1-pro-ultrafast",
+                false,
+                true,
             ),
         ] {
             let entry = defaults.get(key).expect("embedded Fireworks model");
@@ -16161,7 +16225,16 @@ default = "grok-4.5"
                 crate::fireworks_models::FIREWORKS_API_BASE_URL
             );
             assert_eq!(entry.info.tool_mode, Some(ToolMode::Direct));
-            assert!(!entry.info.supports_reasoning_effort);
+            assert!(entry.info.supports_reasoning_effort);
+            assert_eq!(entry.info.accepts_images(key), accepts_images);
+            assert_eq!(
+                entry
+                    .info
+                    .service_tiers
+                    .iter()
+                    .any(|tier| tier.id == "priority"),
+                expects_priority
+            );
             assert_eq!(
                 entry.env_key.as_ref().and_then(EnvKeys::primary),
                 Some(crate::fireworks_models::FIREWORKS_API_KEY_ENV)
@@ -16175,10 +16248,10 @@ default = "grok-4.5"
     }
 
     #[test]
-    fn embedded_deepseek_models_keep_flash_on_responses_and_pro_on_chat() {
+    fn embedded_deepseek_models_keep_pro_and_flash_on_responses_with_accurate_capabilities() {
         let defaults = default_model_entries(&EndpointsConfig::default());
         let pro = &defaults["deepseek:deepseek-v4-pro"];
-        let flash = &defaults["deepseek:deepseek-v4-flash"];
+        let flash = &defaults["deepseek:deepseek-flash"];
 
         for entry in [pro, flash] {
             assert_eq!(entry.info.provider, ModelProvider::DeepSeek);
@@ -16186,8 +16259,13 @@ default = "grok-4.5"
                 entry.info.base_url,
                 crate::deepseek_models::DEEPSEEK_API_BASE_URL
             );
-            assert_eq!(entry.info.context_window.get(), 1_000_000);
-            assert_eq!(entry.info.max_completion_tokens, Some(384_000));
+            assert_eq!(entry.info.api_backend, ApiBackend::Responses);
+            assert_eq!(entry.info.context_window.get(), 1_048_576);
+            assert_eq!(entry.info.max_completion_tokens, Some(393_216));
+            assert_eq!(
+                entry.info.apply_patch_tool_type.as_deref(),
+                Some("freeform")
+            );
             assert_eq!(entry.info.tool_mode, Some(ToolMode::Direct));
             assert_eq!(
                 entry.env_key.as_ref().and_then(EnvKeys::primary),
@@ -16197,24 +16275,24 @@ default = "grok-4.5"
             assert_eq!(entry.info.reasoning_effort, Some(ReasoningEffort::High));
         }
 
-        assert_eq!(pro.info.api_backend, ApiBackend::ChatCompletions);
-        assert!(!pro.info.supports_backend_search);
-        assert_eq!(flash.info.api_backend, ApiBackend::Responses);
-        assert!(flash.info.supports_backend_search);
-        assert_eq!(flash.info.name.as_deref(), Some("DeepSeek V4 Flash 0731"));
+        assert!(pro.info.supports_backend_search);
+        assert!(!pro.info.accepts_images("deepseek:deepseek-v4-pro"));
+        assert!(!flash.info.supports_backend_search);
+        assert!(flash.info.accepts_images("deepseek:deepseek-flash"));
+        assert_eq!(flash.info.name.as_deref(), Some("DeepSeek V4.1 Flash"));
     }
 
     #[test]
     fn authoritative_fireworks_catalog_replaces_only_fireworks_partition() {
         let cfg = Config::default();
         let mut fireworks = IndexMap::new();
-        let mut entry = kimi_model_entry("accounts/fireworks/models/glm-5p2", 262_144);
+        let mut entry = kimi_model_entry("accounts/fireworks/models/glm-5p3", 262_144);
         entry.info.provider = ModelProvider::Fireworks;
         entry.info.base_url = crate::fireworks_models::FIREWORKS_API_BASE_URL.to_string();
         entry.env_key = Some(EnvKeys::single(
             crate::fireworks_models::FIREWORKS_API_KEY_ENV,
         ));
-        fireworks.insert("glm-5.2".to_string(), entry);
+        fireworks.insert("fireworks:glm-5.3".to_string(), entry);
 
         let resolved = resolve_model_list_with_provider_catalogs(
             &cfg,
@@ -16234,13 +16312,19 @@ default = "grok-4.5"
         );
         assert!(resolved.contains_key("grok-4.5"));
         assert!(resolved.contains_key("kimi-k3"));
-        assert!(resolved.contains_key("glm-5.2"));
+        assert!(resolved.contains_key("fireworks:glm-5.3"));
         assert!(
-            !resolved.contains_key("deepseek-v4-pro"),
+            !resolved.contains_key("fireworks:kimi-k3"),
             "an authoritative Fireworks catalog replaces the embedded Fireworks partition"
         );
-        assert_eq!(resolved["glm-5.2"].info.provider, ModelProvider::Fireworks);
-        assert_eq!(resolved["glm-5.2"].info.context_window.get(), 262_144);
+        assert_eq!(
+            resolved["fireworks:glm-5.3"].info.provider,
+            ModelProvider::Fireworks
+        );
+        assert_eq!(
+            resolved["fireworks:glm-5.3"].info.context_window.get(),
+            262_144
+        );
     }
 
     #[test]

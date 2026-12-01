@@ -5,6 +5,50 @@
   "session_summary": "grok-4.6",
   "models": [
     {
+      "id": "grok-4.7",
+      "model": "grok-4.7",
+      "name": "Grok 4.7",
+      "description": "xAI's latest frontier reasoning model",
+      "context_window": 500000,
+      "api_backend": "responses",
+      "supports_backend_search": true,
+      "input_modalities": ["text", "image"],
+      "accepts_images": true,
+      "service_tiers": [
+        { "id": "priority", "name": "Fast", "description": "Priority low-latency routing" }
+      ],
+      "system_prompt_label": "Grok 4.7",
+      "show_model_fingerprint": true,
+      "supports_reasoning_effort": true,
+      "reasoning_effort": "high",
+      "auto_compact_threshold_percent": 80,
+      "compaction_at_tokens": true,
+      "compactions_remaining": 1,
+      "reasoning_efforts": [
+        {
+          "value": "xhigh",
+          "label": "Extra High Effort",
+          "description": "Highest effort and reasoning level"
+        },
+        {
+          "value": "high",
+          "label": "High Effort",
+          "description": "Higher implementation quality with extensive reasoning",
+          "default": true
+        },
+        {
+          "value": "medium",
+          "label": "Medium Effort",
+          "description": "Balanced effort with standard implementation and testing"
+        },
+        {
+          "value": "low",
+          "label": "Low Effort",
+          "description": "Quick, fast implementations"
+        }
+      ]
+    },
+    {
       "id": "grok-4.6",
       "model": "grok-4.6",
       "name": "Grok 4.6",
@@ -12,6 +56,11 @@
       "context_window": 500000,
       "api_backend": "responses",
       "supports_backend_search": true,
+      "input_modalities": ["text", "image"],
+      "accepts_images": true,
+      "service_tiers": [
+        { "id": "priority", "name": "Fast", "description": "Priority low-latency routing" }
+      ],
       "system_prompt_label": "Grok 4.6",
       "show_model_fingerprint": true,
       "supports_reasoning_effort": true,
@@ -50,6 +99,11 @@
       "context_window": 500000,
       "api_backend": "responses",
       "supports_backend_search": false,
+      "input_modalities": ["text", "image"],
+      "accepts_images": true,
+      "service_tiers": [
+        { "id": "priority", "name": "Fast", "description": "Priority low-latency routing" }
+      ],
       "system_prompt_label": "Grok 4.5",
       "show_model_fingerprint": true,
       "supports_reasoning_effort": true,
@@ -77,6 +131,89 @@
       ]
     },
     {
+      "id": "grok-4.3",
+      "model": "grok-4.3",
+      "name": "Grok 4.3",
+      "description": "xAI's fast 1M-context coding and auxiliary model",
+      "context_window": 1000000,
+      "api_backend": "responses",
+      "supports_backend_search": true,
+      "input_modalities": ["text", "image"],
+      "accepts_images": true,
+      "service_tiers": [
+        { "id": "priority", "name": "Fast", "description": "Priority low-latency routing" }
+      ],
+      "system_prompt_label": "Grok 4.3",
+      "show_model_fingerprint": true,
+      "supports_reasoning_effort": true,
+      "reasoning_effort": "low",
+      "auto_compact_threshold_percent": 80,
+      "compaction_at_tokens": true,
+      "compactions_remaining": 1,
+      "reasoning_efforts": [
+        {
+          "value": "medium",
+          "label": "Medium Effort",
+          "description": "Balanced effort for multi-step coding"
+        },
+        {
+          "value": "low",
+          "label": "Low Effort",
+          "description": "Fast responses with light reasoning",
+          "default": true
+        },
+        {
+          "value": "none",
+          "label": "No Reasoning",
+          "description": "Direct responses without extended reasoning"
+        }
+      ]
+    },
+    {
+      "model": "kimi-k3.1-pro",
+      "name": "Kimi K3.1 Pro",
+      "description": "Moonshot AI's flagship K3.1 Pro coding and agent model",
+      "base_url": "https://api.moonshot.ai/v1",
+      "context_window": 1048576,
+      "api_backend": "chat_completions",
+      "provider": "kimi",
+      "env_key": "MOONSHOT_API_KEY",
+      "tool_mode": "direct",
+      "supported_in_api": true,
+      "input_modalities": ["text", "image"],
+      "accepts_images": true,
+      "supports_temperature": false,
+      "supports_reasoning_effort": true,
+      "reasoning_effort": "max",
+      "reasoning_efforts": [
+        { "value": "low", "description": "Faster responses with lighter reasoning" },
+        { "value": "high", "description": "Balanced reasoning depth for everyday coding" },
+        { "value": "max", "description": "Maximum reasoning depth for hard problems", "default": true }
+      ]
+    },
+    {
+      "model": "kimi-k3.1-pro-highspeed",
+      "name": "Kimi K3.1 Pro Highspeed",
+      "description": "Low-latency Kimi K3.1 Pro coding and agent model",
+      "base_url": "https://api.moonshot.ai/v1",
+      "context_window": 1048576,
+      "api_backend": "chat_completions",
+      "provider": "kimi",
+      "env_key": "MOONSHOT_API_KEY",
+      "tool_mode": "direct",
+      "supported_in_api": true,
+      "input_modalities": ["text", "image"],
+      "accepts_images": true,
+      "supports_temperature": false,
+      "supports_reasoning_effort": true,
+      "reasoning_effort": "max",
+      "reasoning_efforts": [
+        { "value": "low", "description": "Faster responses with lighter reasoning" },
+        { "value": "high", "description": "Balanced reasoning depth for everyday coding" },
+        { "value": "max", "description": "Maximum reasoning depth for hard problems", "default": true }
+      ]
+    },
+    {
       "model": "kimi-k3",
       "name": "Kimi K3",
       "description": "Kimi's frontier coding and agent model",
@@ -87,8 +224,61 @@
       "env_key": "MOONSHOT_API_KEY",
       "tool_mode": "direct",
       "supported_in_api": true,
+      "input_modalities": ["text", "image"],
+      "accepts_images": true,
+      "supports_temperature": false,
+      "supports_reasoning_effort": true,
+      "reasoning_effort": "max",
       "reasoning_efforts": [
-        { "value": "max", "description": "Kimi K3's supported reasoning level", "default": true }
+        { "value": "low", "description": "Faster responses with lighter reasoning" },
+        { "value": "high", "description": "Balanced reasoning depth for everyday coding" },
+        { "value": "max", "description": "Maximum reasoning depth for hard problems", "default": true }
+      ]
+    },
+    {
+      "model": "k3.1-pro",
+      "name": "Kimi K3.1 Pro",
+      "description": "Kimi Code's flagship K3.1 Pro coding and agent model (1M context)",
+      "base_url": "https://api.kimi.com/coding/v1",
+      "context_window": 1048576,
+      "max_request_bytes": 2097152,
+      "api_backend": "chat_completions",
+      "provider": "kimi",
+      "env_key": "KIMI_CODE_API_KEY",
+      "tool_mode": "direct",
+      "supported_in_api": true,
+      "input_modalities": ["text", "image"],
+      "accepts_images": true,
+      "supports_temperature": false,
+      "supports_reasoning_effort": true,
+      "reasoning_effort": "high",
+      "reasoning_efforts": [
+        { "value": "low", "description": "Faster responses with lighter reasoning" },
+        { "value": "high", "description": "Balanced reasoning depth for everyday coding", "default": true },
+        { "value": "max", "description": "Maximum reasoning depth for hard problems" }
+      ]
+    },
+    {
+      "model": "k3.1-pro-highspeed",
+      "name": "Kimi K3.1 Pro Highspeed",
+      "description": "Kimi Code's low-latency K3.1 Pro coding and agent model (1M context)",
+      "base_url": "https://api.kimi.com/coding/v1",
+      "context_window": 1048576,
+      "max_request_bytes": 2097152,
+      "api_backend": "chat_completions",
+      "provider": "kimi",
+      "env_key": "KIMI_CODE_API_KEY",
+      "tool_mode": "direct",
+      "supported_in_api": true,
+      "input_modalities": ["text", "image"],
+      "accepts_images": true,
+      "supports_temperature": false,
+      "supports_reasoning_effort": true,
+      "reasoning_effort": "high",
+      "reasoning_efforts": [
+        { "value": "low", "description": "Faster responses with lighter reasoning" },
+        { "value": "high", "description": "Balanced reasoning depth for everyday coding", "default": true },
+        { "value": "max", "description": "Maximum reasoning depth for hard problems" }
       ]
     },
     {
@@ -97,11 +287,15 @@
       "description": "Kimi Code's flagship coding and agent model (up to 1M context)",
       "base_url": "https://api.kimi.com/coding/v1",
       "context_window": 1048576,
+      "max_request_bytes": 2097152,
       "api_backend": "chat_completions",
       "provider": "kimi",
       "env_key": "KIMI_CODE_API_KEY",
       "tool_mode": "direct",
       "supported_in_api": true,
+      "input_modalities": ["text", "image"],
+      "accepts_images": true,
+      "supports_temperature": false,
       "reasoning_efforts": [
         { "value": "low", "description": "Faster responses with lighter reasoning" },
         { "value": "high", "description": "Balanced reasoning depth for everyday coding", "default": true },
@@ -114,11 +308,15 @@
       "description": "Kimi Code's K3 model with a fixed 256K context window",
       "base_url": "https://api.kimi.com/coding/v1",
       "context_window": 262144,
+      "max_request_bytes": 2097152,
       "api_backend": "chat_completions",
       "provider": "kimi",
       "env_key": "KIMI_CODE_API_KEY",
       "tool_mode": "direct",
       "supported_in_api": true,
+      "input_modalities": ["text", "image"],
+      "accepts_images": true,
+      "supports_temperature": false,
       "reasoning_efforts": [
         { "value": "low", "description": "Faster responses with lighter reasoning" },
         { "value": "high", "description": "Balanced reasoning depth for everyday coding", "default": true },
@@ -128,14 +326,18 @@
     {
       "model": "kimi-for-coding",
       "name": "Kimi for Coding",
-      "description": "Kimi Code's K2.7 coding and agent model",
+      "description": "Kimi Code's K2.8 coding and agent model",
       "base_url": "https://api.kimi.com/coding/v1",
       "context_window": 262144,
+      "max_request_bytes": 2097152,
       "api_backend": "chat_completions",
       "provider": "kimi",
       "env_key": "KIMI_CODE_API_KEY",
       "tool_mode": "direct",
-      "supported_in_api": true
+      "supported_in_api": true,
+      "input_modalities": ["text", "image"],
+      "accepts_images": true,
+      "supports_temperature": false
     },
     {
       "model": "kimi-for-coding-highspeed",
@@ -143,63 +345,136 @@
       "description": "Kimi Code's low-latency K2.7 coding and agent model",
       "base_url": "https://api.kimi.com/coding/v1",
       "context_window": 262144,
+      "max_request_bytes": 2097152,
       "api_backend": "chat_completions",
       "provider": "kimi",
       "env_key": "KIMI_CODE_API_KEY",
       "tool_mode": "direct",
-      "supported_in_api": true
+      "supported_in_api": true,
+      "input_modalities": ["text", "image"],
+      "accepts_images": true,
+      "supports_temperature": false
     },
     {
-      "id": "glm-5.2",
-      "model": "accounts/fireworks/models/glm-5p2",
-      "name": "GLM 5.2",
-      "description": "Zhipu's GLM 5.2 frontier model on Fireworks AI",
+      "id": "fireworks:glm-5.3",
+      "model": "accounts/fireworks/models/glm-5p3",
+      "name": "GLM 5.3",
+      "description": "Zhipu's GLM 5.3 frontier model on Fireworks AI",
       "base_url": "https://api.fireworks.ai/inference/v1",
       "context_window": 1040000,
       "api_backend": "chat_completions",
       "provider": "fireworks",
       "env_key": "FIREWORKS_API_KEY",
       "tool_mode": "direct",
-      "supported_in_api": true
+      "supported_in_api": true,
+      "input_modalities": ["text"],
+      "accepts_images": false,
+      "service_tiers": [
+        { "id": "priority", "name": "Fast", "description": "Fireworks priority processing" }
+      ],
+      "supports_reasoning_effort": true,
+      "reasoning_effort": "max",
+      "reasoning_efforts": [
+        { "value": "none", "description": "Disable reasoning for fastest responses" },
+        { "value": "high", "description": "Balanced reasoning depth" },
+        { "value": "max", "description": "Maximum reasoning depth", "default": true }
+      ]
     },
     {
-      "id": "glm-5.2-fast",
-      "model": "accounts/fireworks/routers/glm-5p2-fast",
-      "name": "GLM 5.2 Fast",
-      "description": "GLM 5.2 on Fireworks AI's low-latency router",
+      "id": "fireworks:glm-5.3-fast",
+      "model": "accounts/fireworks/routers/glm-5p3-fast",
+      "name": "GLM 5.3 Fast",
+      "description": "GLM 5.3 on Fireworks AI's low-latency Fast router",
       "base_url": "https://api.fireworks.ai/inference/v1",
       "context_window": 1040000,
       "api_backend": "chat_completions",
       "provider": "fireworks",
       "env_key": "FIREWORKS_API_KEY",
       "tool_mode": "direct",
-      "supported_in_api": true
+      "supported_in_api": true,
+      "input_modalities": ["text"],
+      "accepts_images": false,
+      "supports_reasoning_effort": true,
+      "reasoning_effort": "max",
+      "reasoning_efforts": [
+        { "value": "none", "description": "Disable reasoning for fastest responses" },
+        { "value": "high", "description": "Balanced reasoning depth" },
+        { "value": "max", "description": "Maximum reasoning depth", "default": true }
+      ]
     },
     {
-      "id": "deepseek-v4-pro",
-      "model": "accounts/fireworks/models/deepseek-v4-pro",
-      "name": "DeepSeek V4 Pro",
-      "description": "DeepSeek V4 Pro on Fireworks AI",
+      "id": "fireworks:glm-5.3-flash",
+      "model": "accounts/fireworks/models/glm-5p3-flash",
+      "name": "GLM 5.3 Flash",
+      "description": "Zhipu's multimodal GLM 5.3 Flash model on Fireworks AI",
       "base_url": "https://api.fireworks.ai/inference/v1",
       "context_window": 1040000,
       "api_backend": "chat_completions",
       "provider": "fireworks",
       "env_key": "FIREWORKS_API_KEY",
       "tool_mode": "direct",
-      "supported_in_api": true
+      "supported_in_api": true,
+      "input_modalities": ["text", "image"],
+      "accepts_images": true,
+      "service_tiers": [
+        { "id": "priority", "name": "Fast", "description": "Fireworks priority processing" }
+      ],
+      "supports_reasoning_effort": true,
+      "reasoning_effort": "max",
+      "reasoning_efforts": [
+        { "value": "none", "description": "Disable reasoning for fastest responses" },
+        { "value": "high", "description": "Balanced reasoning depth" },
+        { "value": "max", "description": "Maximum reasoning depth", "default": true }
+      ]
     },
     {
-      "id": "kimi-k2.7-code",
-      "model": "accounts/fireworks/models/kimi-k2p7-code",
-      "name": "Kimi K2.7 Code",
-      "description": "Moonshot's Kimi K2.7 coding model on Fireworks AI",
+      "id": "fireworks:deepseek-v4.1-flash",
+      "model": "accounts/fireworks/models/deepseek-v4p1-flash-1017",
+      "name": "DeepSeek V4.1 Flash",
+      "description": "DeepSeek V4.1 Flash (1017) multimodal model on Fireworks AI",
       "base_url": "https://api.fireworks.ai/inference/v1",
-      "context_window": 262144,
+      "context_window": 1040000,
       "api_backend": "chat_completions",
       "provider": "fireworks",
       "env_key": "FIREWORKS_API_KEY",
       "tool_mode": "direct",
-      "supported_in_api": true
+      "supported_in_api": true,
+      "input_modalities": ["text", "image"],
+      "accepts_images": true,
+      "service_tiers": [
+        { "id": "priority", "name": "Fast", "description": "Fireworks priority processing" }
+      ],
+      "supports_reasoning_effort": true,
+      "reasoning_effort": "high",
+      "reasoning_efforts": [
+        { "value": "none", "description": "Disable reasoning for direct responses" },
+        { "value": "low", "description": "Faster responses with lighter reasoning" },
+        { "value": "high", "description": "Balanced reasoning depth", "default": true },
+        { "value": "max", "description": "Maximum reasoning depth" }
+      ]
+    },
+    {
+      "id": "fireworks:deepseek-v4.1-flash-ultrafast",
+      "model": "accounts/fireworks/routers/deepseek-v4p1-flash-1017-ultrafast",
+      "name": "DeepSeek V4.1 Flash Ultra-Fast",
+      "description": "DeepSeek V4.1 Flash (1017) on Fireworks AI's Ultra-fast router",
+      "base_url": "https://api.fireworks.ai/inference/v1",
+      "context_window": 1040000,
+      "api_backend": "chat_completions",
+      "provider": "fireworks",
+      "env_key": "FIREWORKS_API_KEY",
+      "tool_mode": "direct",
+      "supported_in_api": true,
+      "input_modalities": ["text", "image"],
+      "accepts_images": true,
+      "supports_reasoning_effort": true,
+      "reasoning_effort": "high",
+      "reasoning_efforts": [
+        { "value": "none", "description": "Disable reasoning for direct responses" },
+        { "value": "low", "description": "Faster responses with lighter reasoning" },
+        { "value": "high", "description": "Balanced reasoning depth", "default": true },
+        { "value": "max", "description": "Maximum reasoning depth" }
+      ]
     },
     {
       "id": "fireworks:kimi-k3",
@@ -212,61 +487,255 @@
       "provider": "fireworks",
       "env_key": "FIREWORKS_API_KEY",
       "tool_mode": "direct",
-      "supported_in_api": true
+      "supported_in_api": true,
+      "input_modalities": ["text", "image"],
+      "accepts_images": true,
+      "service_tiers": [
+        { "id": "priority", "name": "Fast", "description": "Fireworks priority processing" }
+      ],
+      "supports_reasoning_effort": true,
+      "reasoning_effort": "max",
+      "reasoning_efforts": [
+        { "value": "none", "description": "Disable reasoning for direct responses" },
+        { "value": "low", "description": "Faster responses with lighter reasoning" },
+        { "value": "high", "description": "Balanced reasoning depth" },
+        { "value": "max", "description": "Maximum reasoning depth", "default": true }
+      ]
     },
     {
       "id": "fireworks:kimi-k3-fast",
       "model": "accounts/fireworks/routers/kimi-k3-fast",
       "name": "Kimi K3 Fast",
-      "description": "Kimi K3 on Fireworks AI's low-latency router",
+      "description": "Kimi K3 on Fireworks AI's low-latency Fast router",
       "base_url": "https://api.fireworks.ai/inference/v1",
       "context_window": 1040000,
       "api_backend": "chat_completions",
       "provider": "fireworks",
       "env_key": "FIREWORKS_API_KEY",
       "tool_mode": "direct",
-      "supported_in_api": true
+      "supported_in_api": true,
+      "input_modalities": ["text", "image"],
+      "accepts_images": true,
+      "supports_reasoning_effort": true,
+      "reasoning_effort": "max",
+      "reasoning_efforts": [
+        { "value": "none", "description": "Disable reasoning for direct responses" },
+        { "value": "low", "description": "Faster responses with lighter reasoning" },
+        { "value": "high", "description": "Balanced reasoning depth" },
+        { "value": "max", "description": "Maximum reasoning depth", "default": true }
+      ]
+    },
+    {
+      "id": "fireworks:kimi-k3.1-pro",
+      "model": "accounts/fireworks/models/kimi-k3p1-pro",
+      "name": "Kimi K3.1 Pro",
+      "description": "Moonshot's Kimi K3.1 Pro frontier model on Fireworks AI",
+      "base_url": "https://api.fireworks.ai/inference/v1",
+      "context_window": 1040000,
+      "api_backend": "chat_completions",
+      "provider": "fireworks",
+      "env_key": "FIREWORKS_API_KEY",
+      "tool_mode": "direct",
+      "supported_in_api": true,
+      "input_modalities": ["text", "image"],
+      "accepts_images": true,
+      "service_tiers": [
+        { "id": "priority", "name": "Fast", "description": "Fireworks priority processing" }
+      ],
+      "supports_reasoning_effort": true,
+      "reasoning_effort": "max",
+      "reasoning_efforts": [
+        { "value": "none", "description": "Disable reasoning for direct responses" },
+        { "value": "low", "description": "Faster responses with lighter reasoning" },
+        { "value": "high", "description": "Balanced reasoning depth" },
+        { "value": "max", "description": "Maximum reasoning depth", "default": true }
+      ]
+    },
+    {
+      "id": "fireworks:kimi-k3.1-pro-ultrafast",
+      "model": "accounts/fireworks/routers/kimi-k3p1-pro-ultrafast",
+      "name": "Kimi K3.1 Pro Ultra-Fast",
+      "description": "Kimi K3.1 Pro on Fireworks AI's Ultra-fast router",
+      "base_url": "https://api.fireworks.ai/inference/v1",
+      "context_window": 1040000,
+      "api_backend": "chat_completions",
+      "provider": "fireworks",
+      "env_key": "FIREWORKS_API_KEY",
+      "tool_mode": "direct",
+      "supported_in_api": true,
+      "input_modalities": ["text", "image"],
+      "accepts_images": true,
+      "supports_reasoning_effort": true,
+      "reasoning_effort": "max",
+      "reasoning_efforts": [
+        { "value": "none", "description": "Disable reasoning for direct responses" },
+        { "value": "low", "description": "Faster responses with lighter reasoning" },
+        { "value": "high", "description": "Balanced reasoning depth" },
+        { "value": "max", "description": "Maximum reasoning depth", "default": true }
+      ]
     },
     {
       "id": "deepseek:deepseek-v4-pro",
       "model": "deepseek-v4-pro",
       "name": "DeepSeek V4 Pro",
-      "description": "DeepSeek V4 Pro through the direct DeepSeek API",
+      "description": "DeepSeek V4 Pro through the direct DeepSeek Responses API",
       "base_url": "https://api.deepseek.com",
-      "context_window": 1000000,
-      "max_completion_tokens": 384000,
-      "api_backend": "chat_completions",
-      "provider": "deepseek",
-      "env_key": "DEEPSEEK_API_KEY",
-      "tool_mode": "direct",
-      "supported_in_api": true,
-      "reasoning_effort": "high",
-      "supports_reasoning_effort": true,
-      "reasoning_efforts": [
-        { "value": "low", "description": "Faster responses with lighter reasoning" },
-        { "value": "high", "description": "DeepSeek's default reasoning level", "default": true },
-        { "value": "max", "description": "Maximum reasoning depth for difficult tasks" }
-      ]
-    },
-    {
-      "id": "deepseek:deepseek-v4-flash",
-      "model": "deepseek-v4-flash",
-      "name": "DeepSeek V4 Flash 0731",
-      "description": "DeepSeek-V4-Flash-0731 through the direct DeepSeek Responses API",
-      "base_url": "https://api.deepseek.com",
-      "context_window": 1000000,
-      "max_completion_tokens": 384000,
+      "context_window": 1048576,
+      "max_completion_tokens": 393216,
+      "max_request_bytes": 50331648,
       "api_backend": "responses",
       "provider": "deepseek",
       "env_key": "DEEPSEEK_API_KEY",
       "tool_mode": "direct",
+      "apply_patch_tool_type": "freeform",
       "supported_in_api": true,
+      "input_modalities": ["text"],
+      "accepts_images": false,
       "reasoning_effort": "high",
       "supports_reasoning_effort": true,
       "reasoning_efforts": [
+        { "value": "none", "description": "Direct responses without extended thinking" },
         { "value": "low", "description": "Faster responses with lighter reasoning" },
         { "value": "high", "description": "DeepSeek's default reasoning level", "default": true },
         { "value": "max", "description": "Maximum reasoning depth for difficult tasks" }
+      ],
+      "supports_backend_search": true
+    },
+    {
+      "id": "deepseek:deepseek-flash",
+      "model": "deepseek-flash",
+      "name": "DeepSeek V4.1 Flash",
+      "description": "DeepSeek V4.1 Flash multimodal model through the direct DeepSeek Responses API",
+      "base_url": "https://api.deepseek.com",
+      "context_window": 1048576,
+      "max_completion_tokens": 393216,
+      "max_request_bytes": 50331648,
+      "api_backend": "responses",
+      "provider": "deepseek",
+      "env_key": "DEEPSEEK_API_KEY",
+      "tool_mode": "direct",
+      "apply_patch_tool_type": "freeform",
+      "supported_in_api": true,
+      "input_modalities": ["text", "image"],
+      "accepts_images": true,
+      "reasoning_effort": "high",
+      "supports_reasoning_effort": true,
+      "reasoning_efforts": [
+        { "value": "none", "description": "Direct responses without extended thinking" },
+        { "value": "low", "description": "Faster responses with lighter reasoning" },
+        { "value": "high", "description": "DeepSeek's default reasoning level", "default": true },
+        { "value": "max", "description": "Maximum reasoning depth for difficult tasks" }
+      ],
+      "supports_backend_search": false
+    },
+    {
+      "id": "meta:muse-wonder-1.0",
+      "model": "muse-wonder-1.0",
+      "name": "Muse Wonder 1.0",
+      "description": "Meta's flagship long-horizon coding and agentic reasoning model",
+      "base_url": "https://api.meta.ai/v1",
+      "context_window": 1048576,
+      "api_backend": "responses",
+      "provider": "meta",
+      "env_key": ["META_API_KEY", "MODEL_API_KEY"],
+      "tool_mode": "direct",
+      "apply_patch_tool_type": "freeform",
+      "supported_in_api": true,
+      "input_modalities": ["text", "image", "audio", "video", "pdf"],
+      "accepts_images": true,
+      "default_reasoning_summary": "auto",
+      "reasoning_effort": "max",
+      "supports_reasoning_effort": true,
+      "reasoning_efforts": [
+        { "value": "minimal", "description": "Fastest responses with minimal reasoning" },
+        { "value": "low", "description": "Faster responses with lighter reasoning" },
+        { "value": "medium", "description": "Balanced reasoning depth for everyday tasks" },
+        { "value": "high", "description": "Greater reasoning depth for complex problems" },
+        { "value": "xhigh", "description": "Extra-high reasoning depth for difficult tasks" },
+        { "value": "max", "description": "Maximum reasoning depth for frontier tasks", "default": true }
+      ],
+      "supports_backend_search": true
+    },
+    {
+      "id": "meta:muse-spark-1.3",
+      "model": "muse-spark-1.3",
+      "name": "Muse Spark 1.3",
+      "description": "Meta's recommended Muse Spark 1.3 multimodal reasoning model",
+      "base_url": "https://api.meta.ai/v1",
+      "context_window": 1048576,
+      "api_backend": "responses",
+      "provider": "meta",
+      "env_key": ["META_API_KEY", "MODEL_API_KEY"],
+      "tool_mode": "direct",
+      "apply_patch_tool_type": "freeform",
+      "supported_in_api": true,
+      "input_modalities": ["text", "image", "audio", "video", "pdf"],
+      "accepts_images": true,
+      "default_reasoning_summary": "auto",
+      "reasoning_effort": "high",
+      "supports_reasoning_effort": true,
+      "reasoning_efforts": [
+        { "value": "minimal", "description": "Fastest responses with minimal reasoning" },
+        { "value": "low", "description": "Faster responses with lighter reasoning" },
+        { "value": "medium", "description": "Balanced reasoning depth for everyday tasks" },
+        { "value": "high", "description": "Greater reasoning depth for complex problems", "default": true },
+        { "value": "xhigh", "description": "Extra-high reasoning depth for difficult tasks" },
+        { "value": "max", "description": "Maximum reasoning depth for frontier tasks" }
+      ],
+      "supports_backend_search": true
+    },
+    {
+      "id": "meta:muse-spark-1.3-contributor",
+      "model": "muse-spark-1.3-contributor",
+      "name": "Muse Spark 1.3 Contributor",
+      "description": "Meta's discounted contributor variant of Muse Spark 1.3",
+      "base_url": "https://api.meta.ai/v1",
+      "context_window": 1048576,
+      "api_backend": "responses",
+      "provider": "meta",
+      "env_key": ["META_API_KEY", "MODEL_API_KEY"],
+      "tool_mode": "direct",
+      "apply_patch_tool_type": "freeform",
+      "supported_in_api": true,
+      "input_modalities": ["text", "image", "audio", "video", "pdf"],
+      "accepts_images": true,
+      "default_reasoning_summary": "auto",
+      "reasoning_effort": "high",
+      "supports_reasoning_effort": true,
+      "reasoning_efforts": [
+        { "value": "minimal", "description": "Fastest responses with minimal reasoning" },
+        { "value": "low", "description": "Faster responses with lighter reasoning" },
+        { "value": "medium", "description": "Balanced reasoning depth for everyday tasks" },
+        { "value": "high", "description": "Greater reasoning depth for complex problems", "default": true },
+        { "value": "xhigh", "description": "Extra-high reasoning depth for difficult tasks" }
+      ],
+      "supports_backend_search": true
+    },
+    {
+      "id": "meta:muse-ember-1.0",
+      "model": "muse-ember-1.0",
+      "name": "Muse Ember 1.0",
+      "description": "Meta's efficient execution model for subagents and background routing",
+      "base_url": "https://api.meta.ai/v1",
+      "context_window": 1048576,
+      "api_backend": "responses",
+      "provider": "meta",
+      "env_key": ["META_API_KEY", "MODEL_API_KEY"],
+      "tool_mode": "direct",
+      "apply_patch_tool_type": "freeform",
+      "supported_in_api": true,
+      "input_modalities": ["text", "image", "audio", "video", "pdf"],
+      "accepts_images": true,
+      "default_reasoning_summary": "auto",
+      "reasoning_effort": "max",
+      "supports_reasoning_effort": true,
+      "reasoning_efforts": [
+        { "value": "minimal", "description": "Fastest responses with minimal reasoning" },
+        { "value": "low", "description": "Faster responses with lighter reasoning" },
+        { "value": "medium", "description": "Balanced reasoning depth for everyday tasks" },
+        { "value": "high", "description": "Greater reasoning depth for complex problems" },
+        { "value": "xhigh", "description": "Extra-high reasoning depth for difficult tasks" },
+        { "value": "max", "description": "Maximum reasoning depth for frontier tasks", "default": true }
       ],
       "supports_backend_search": true
     },
@@ -276,40 +745,23 @@
       "name": "Muse Spark 1.2",
       "description": "Meta's Muse Spark 1.2 agentic reasoning model",
       "base_url": "https://api.meta.ai/v1",
-      "context_window": 1000000,
+      "context_window": 1048576,
       "api_backend": "responses",
       "provider": "meta",
-      "env_key": "META_API_KEY",
+      "env_key": ["META_API_KEY", "MODEL_API_KEY"],
       "tool_mode": "direct",
+      "apply_patch_tool_type": "freeform",
       "supported_in_api": true,
-      "reasoning_effort": "medium",
+      "input_modalities": ["text", "image", "audio", "video", "pdf"],
+      "accepts_images": true,
+      "default_reasoning_summary": "auto",
+      "reasoning_effort": "high",
       "supports_reasoning_effort": true,
       "reasoning_efforts": [
+        { "value": "minimal", "description": "Fastest responses with minimal reasoning" },
         { "value": "low", "description": "Faster responses with lighter reasoning" },
-        { "value": "medium", "description": "Balanced reasoning depth for everyday tasks", "default": true },
-        { "value": "high", "description": "Greater reasoning depth for complex problems" },
-        { "value": "xhigh", "description": "Extra-high reasoning depth for difficult tasks" }
-      ],
-      "supports_backend_search": true
-    },
-    {
-      "id": "meta:muse-spark-1.1",
-      "model": "muse-spark-1.1",
-      "name": "Muse Spark 1.1",
-      "description": "Meta's Muse Spark 1.1 multimodal reasoning model",
-      "base_url": "https://api.meta.ai/v1",
-      "context_window": 1000000,
-      "api_backend": "responses",
-      "provider": "meta",
-      "env_key": "META_API_KEY",
-      "tool_mode": "direct",
-      "supported_in_api": true,
-      "reasoning_effort": "medium",
-      "supports_reasoning_effort": true,
-      "reasoning_efforts": [
-        { "value": "low", "description": "Faster responses with lighter reasoning" },
-        { "value": "medium", "description": "Balanced reasoning depth for everyday tasks", "default": true },
-        { "value": "high", "description": "Greater reasoning depth for complex problems" },
+        { "value": "medium", "description": "Balanced reasoning depth for everyday tasks" },
+        { "value": "high", "description": "Greater reasoning depth for complex problems", "default": true },
         { "value": "xhigh", "description": "Extra-high reasoning depth for difficult tasks" }
       ],
       "supports_backend_search": true
@@ -320,18 +772,50 @@
       "name": "Muse Spark 1.2 Contributor",
       "description": "Meta's contributor-tuned Muse Spark 1.2 model",
       "base_url": "https://api.meta.ai/v1",
-      "context_window": 1000000,
+      "context_window": 1048576,
       "api_backend": "responses",
       "provider": "meta",
-      "env_key": "META_API_KEY",
+      "env_key": ["META_API_KEY", "MODEL_API_KEY"],
       "tool_mode": "direct",
+      "apply_patch_tool_type": "freeform",
       "supported_in_api": true,
-      "reasoning_effort": "medium",
+      "input_modalities": ["text", "image", "audio", "video", "pdf"],
+      "accepts_images": true,
+      "default_reasoning_summary": "auto",
+      "reasoning_effort": "high",
       "supports_reasoning_effort": true,
       "reasoning_efforts": [
+        { "value": "minimal", "description": "Fastest responses with minimal reasoning" },
         { "value": "low", "description": "Faster responses with lighter reasoning" },
-        { "value": "medium", "description": "Balanced reasoning depth for everyday tasks", "default": true },
-        { "value": "high", "description": "Greater reasoning depth for complex problems" },
+        { "value": "medium", "description": "Balanced reasoning depth for everyday tasks" },
+        { "value": "high", "description": "Greater reasoning depth for complex problems", "default": true },
+        { "value": "xhigh", "description": "Extra-high reasoning depth for difficult tasks" }
+      ],
+      "supports_backend_search": true
+    },
+    {
+      "id": "meta:muse-spark-1.1",
+      "model": "muse-spark-1.1",
+      "name": "Muse Spark 1.1",
+      "description": "Meta's Muse Spark 1.1 multimodal reasoning model",
+      "base_url": "https://api.meta.ai/v1",
+      "context_window": 1048576,
+      "api_backend": "responses",
+      "provider": "meta",
+      "env_key": ["META_API_KEY", "MODEL_API_KEY"],
+      "tool_mode": "direct",
+      "apply_patch_tool_type": "freeform",
+      "supported_in_api": true,
+      "input_modalities": ["text", "image", "audio", "video", "pdf"],
+      "accepts_images": true,
+      "default_reasoning_summary": "auto",
+      "reasoning_effort": "high",
+      "supports_reasoning_effort": true,
+      "reasoning_efforts": [
+        { "value": "minimal", "description": "Fastest responses with minimal reasoning" },
+        { "value": "low", "description": "Faster responses with lighter reasoning" },
+        { "value": "medium", "description": "Balanced reasoning depth for everyday tasks" },
+        { "value": "high", "description": "Greater reasoning depth for complex problems", "default": true },
         { "value": "xhigh", "description": "Extra-high reasoning depth for difficult tasks" }
       ],
       "supports_backend_search": true

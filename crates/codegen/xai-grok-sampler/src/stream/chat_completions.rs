@@ -200,7 +200,7 @@ pub fn stream_chat_completions_for_provider<'a>(
                     chunk_has_content = true;
                     for detail in &delta.reasoning_details {
                         if let Ok(val) = serde_json::to_value(detail) {
-                            reasoning_details_acc.push(val);
+                            merge_reasoning_detail(&mut reasoning_details_acc, val);
                         }
                     }
                 }
@@ -404,6 +404,57 @@ pub fn stream_chat_completions_for_provider<'a>(
 /// per token matches the heuristic used elsewhere for English/code text.
 fn estimate_reasoning_tokens(reasoning_text: &str) -> u32 {
     (reasoning_text.chars().count() as u32).div_ceil(4)
+}
+
+/// Merge chunked OpenRouter `delta.reasoning_details` entries that share the
+/// same `(index, id, type)` slot so multi-chunk Anthropic/Gemini signatures and
+/// text fragments round-trip cleanly instead of duplicating partial entries.
+fn merge_reasoning_detail(acc: &mut Vec<serde_json::Value>, incoming: serde_json::Value) {
+    let Some(in_obj) = incoming.as_object() else {
+        acc.push(incoming);
+        return;
+    };
+    let in_index = in_obj.get("index").and_then(serde_json::Value::as_u64);
+    let in_id = in_obj.get("id").and_then(serde_json::Value::as_str);
+    let in_type = in_obj.get("type").and_then(serde_json::Value::as_str);
+
+    if let Some(existing) = acc.iter_mut().rev().find(|entry| {
+        let Some(obj) = entry.as_object() else {
+            return false;
+        };
+        let same_type = obj.get("type").and_then(serde_json::Value::as_str) == in_type;
+        if !same_type {
+            return false;
+        }
+        if in_index.is_some() {
+            return obj.get("index").and_then(serde_json::Value::as_u64) == in_index
+                && (in_id.is_none()
+                    || obj.get("id").and_then(serde_json::Value::as_str).is_none()
+                    || obj.get("id").and_then(serde_json::Value::as_str) == in_id);
+        }
+        in_id.is_some() && obj.get("id").and_then(serde_json::Value::as_str) == in_id
+    }) && let Some(ex_obj) = existing.as_object_mut()
+    {
+        for (key, value) in in_obj {
+            if matches!(key.as_str(), "text" | "summary" | "data")
+                && let Some(delta_str) = value.as_str()
+            {
+                if let Some(serde_json::Value::String(existing_str)) = ex_obj.get_mut(key) {
+                    existing_str.push_str(delta_str);
+                } else {
+                    ex_obj.insert(key.clone(), serde_json::Value::String(delta_str.to_owned()));
+                }
+            } else if !value.is_null()
+                && (!ex_obj.contains_key(key)
+                    || matches!(key.as_str(), "signature" | "format" | "id"))
+            {
+                ex_obj.insert(key.clone(), value.clone());
+            }
+        }
+        return;
+    }
+
+    acc.push(incoming);
 }
 
 #[cfg(test)]
@@ -1417,5 +1468,31 @@ mod tests {
 
         assert!(completes(&events).is_empty());
         assert!(matches!(events.last(), Some(SamplingEvent::Failed { .. })));
+    }
+
+    #[test]
+    fn merge_reasoning_detail_coalesces_chunked_openrouter_deltas() {
+        let mut acc = Vec::new();
+        merge_reasoning_detail(
+            &mut acc,
+            serde_json::json!({"type": "reasoning.text", "index": 0, "id": "r1", "text": "step 1 "}),
+        );
+        merge_reasoning_detail(
+            &mut acc,
+            serde_json::json!({"type": "reasoning.text", "index": 0, "id": "r1", "text": "step 2"}),
+        );
+        merge_reasoning_detail(
+            &mut acc,
+            serde_json::json!({"type": "reasoning.text", "index": 0, "id": "r1", "signature": "sig-abc"}),
+        );
+        merge_reasoning_detail(
+            &mut acc,
+            serde_json::json!({"type": "reasoning.encrypted", "index": 1, "data": "enc-blob"}),
+        );
+
+        assert_eq!(acc.len(), 2);
+        assert_eq!(acc[0]["text"], "step 1 step 2");
+        assert_eq!(acc[0]["signature"], "sig-abc");
+        assert_eq!(acc[1]["data"], "enc-blob");
     }
 }

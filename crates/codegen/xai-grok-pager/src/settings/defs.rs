@@ -690,6 +690,11 @@ const CUSTOM_MODEL_BACKEND_CHOICES: &[EnumChoice] = &[
         display: "Messages",
         description: "Anthropic-compatible /v1/messages.",
     },
+    EnumChoice {
+        canonical: "google_ai_studio",
+        display: "Google AI Studio",
+        description: "Gemini-compatible /v1beta/models/:streamGenerateContent.",
+    },
 ];
 
 /// Web-search-source choices for providers whose default is xAI search.

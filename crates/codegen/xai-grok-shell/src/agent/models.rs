@@ -1269,6 +1269,13 @@ impl ModelsManager {
         let _refresh_guard = self.inner.zai_refresh_lock.lock().await;
         let generation = self.inner.zai_catalog_generation.load(Ordering::Acquire);
         let client = self.inner.zai_client.clone();
+        let prior_authoritative = self
+            .inner
+            .zai_catalog
+            .read()
+            .as_ref()
+            .filter(|catalog| client.catalog_matches_current_credential(catalog))
+            .map(ZaiModelsCatalog::is_authoritative);
         let Some(refreshed) = client.query().await? else {
             tracing::debug!("Z AI model query skipped: no Z AI API key");
             return Ok(false);
@@ -1278,6 +1285,12 @@ impl ModelsManager {
         {
             tracing::debug!(
                 "discarded Z AI model query completed after catalog clear or credential change"
+            );
+            return Ok(false);
+        }
+        if prior_authoritative == Some(true) && !refreshed.is_authoritative() {
+            tracing::debug!(
+                "kept existing authoritative Z AI model catalog instead of non-authoritative fallback"
             );
             return Ok(false);
         }
@@ -1338,6 +1351,13 @@ impl ModelsManager {
             .runinfra_catalog_generation
             .load(Ordering::Acquire);
         let client = self.inner.runinfra_client.clone();
+        let prior_authoritative = self
+            .inner
+            .runinfra_catalog
+            .read()
+            .as_ref()
+            .filter(|catalog| client.catalog_matches_current_credential(catalog))
+            .map(RuninfraModelsCatalog::is_authoritative);
         let Some(refreshed) = client.query().await? else {
             tracing::debug!("RunInfra model query skipped: no RunInfra API key");
             return Ok(false);
@@ -1351,6 +1371,12 @@ impl ModelsManager {
         {
             tracing::debug!(
                 "discarded RunInfra model query completed after catalog clear or credential change"
+            );
+            return Ok(false);
+        }
+        if prior_authoritative == Some(true) && !refreshed.is_authoritative() {
+            tracing::debug!(
+                "kept existing authoritative RunInfra model catalog instead of non-authoritative fallback"
             );
             return Ok(false);
         }

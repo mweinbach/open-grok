@@ -335,6 +335,7 @@ pub(crate) fn stream_responses_tracked<'a>(
         // parts and `reasoning_text_acc` stay separator-free because they
         // feed the durable item replayed to the provider.
         let mut last_reasoning_unit: Option<ReasoningUnitKey> = None;
+        let mut reasoning_text_units: BTreeSet<(u32, String, u32)> = BTreeSet::new();
         // Codex treats `response.output_item.done` as the durable output
         // carrier. Its terminal `response.completed` frame can contain only
         // response metadata and usage, with an empty `response.output`.
@@ -551,6 +552,11 @@ pub(crate) fn stream_responses_tracked<'a>(
                             };
                         }
                         chunk_index += 1;
+                        reasoning_text_units.insert((
+                            reasoning_event.output_index,
+                            reasoning_event.item_id.clone(),
+                            reasoning_event.content_index,
+                        ));
                         let unit = ReasoningUnitKey::RawText(
                             reasoning_event.output_index,
                             reasoning_event.item_id.clone(),
@@ -567,6 +573,42 @@ pub(crate) fn stream_responses_tracked<'a>(
                                 format!("\n\n{delta}")
                             } else {
                                 delta
+                            },
+                            chunk_index,
+                        };
+                    }
+                }
+
+                ResponseStreamEvent::ResponseReasoningTextDone(reasoning_event) => {
+                    let unit_key = (
+                        reasoning_event.output_index,
+                        reasoning_event.item_id.clone(),
+                        reasoning_event.content_index,
+                    );
+                    if !reasoning_event.text.is_empty() && reasoning_text_units.insert(unit_key) {
+                        if !first_token_emitted {
+                            first_token_emitted = true;
+                            yield SamplingEvent::FirstToken {
+                                request_id: request_id.clone(),
+                            };
+                        }
+                        chunk_index += 1;
+                        let unit = ReasoningUnitKey::RawText(
+                            reasoning_event.output_index,
+                            reasoning_event.item_id,
+                            reasoning_event.content_index,
+                        );
+                        let needs_break = last_reasoning_unit
+                            .replace(unit.clone())
+                            .is_some_and(|prev| prev != unit);
+                        reasoning_text_acc.push_str(&reasoning_event.text);
+                        yield SamplingEvent::ChannelToken {
+                            request_id: request_id.clone(),
+                            channel: SamplingChannel::Reasoning,
+                            text: if needs_break {
+                                format!("\n\n{}", reasoning_event.text)
+                            } else {
+                                reasoning_event.text
                             },
                             chunk_index,
                         };

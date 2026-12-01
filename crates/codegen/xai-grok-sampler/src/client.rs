@@ -495,8 +495,22 @@ fn normalize_response_output_item(item: &mut serde_json::Value) {
     normalize_x_search_call(item);
     fill_missing_custom_tool_call_id(item);
     fill_missing_compaction_output_id(item);
+    fill_missing_reasoning_summary(item);
     fill_missing_web_search_action(item);
     normalize_web_search_action(item);
+}
+
+/// async-openai 0.33.1 requires `summary` on `ReasoningItem`, while stateless
+/// Responses hosts such as DeepSeek emit raw `content` without `summary`.
+fn fill_missing_reasoning_summary(item: &mut serde_json::Value) {
+    let Some(item) = item.as_object_mut() else {
+        return;
+    };
+    if item.get("type").and_then(serde_json::Value::as_str) == Some("reasoning")
+        && item.get("summary").is_none_or(serde_json::Value::is_null)
+    {
+        item.insert("summary".to_owned(), serde_json::Value::Array(Vec::new()));
+    }
 }
 
 /// async-openai 0.33.1 requires `CompactionBody.id`, while the Responses
@@ -2243,7 +2257,8 @@ impl SamplingClient {
         &self,
         request: ChatCompletionRequest,
     ) -> Result<ChatCompletionResponse> {
-        let payload = self.apply_defaults(request)?;
+        let mut payload = self.apply_defaults(request)?;
+        payload.tool_stream = None;
         let _provider_request_permit = self.acquire_provider_request_permit().await;
         let x_grok_conv_id = &payload.x_grok_conv_id.clone().unwrap_or_default();
         let x_grok_req_id = &payload.x_grok_req_id.clone().unwrap_or_default();
@@ -4233,6 +4248,10 @@ impl SamplingClient {
         Option<ResponseModelMetadata>,
     )> {
         self.apply_conversation_defaults(&mut request)?;
+        request.hosted_tools = xai_grok_sampling_types::hosted_tools_for_provider(
+            &request.hosted_tools,
+            self.defaults.provider,
+        );
         self.project_function_backend_conversation(&mut request)?;
         self.create_google_ai_studio_stream(request).await
     }

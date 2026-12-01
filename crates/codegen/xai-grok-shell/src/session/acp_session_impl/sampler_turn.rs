@@ -149,7 +149,7 @@ fn auxiliary_reasoning_effort(
     supported.then(|| {
         if provider.is_codex() {
             xai_grok_sampling_types::ReasoningEffort::Medium
-        } else if provider.is_xai() {
+        } else if provider.is_xai() || provider.is_zai() || provider.is_deepseek() {
             xai_grok_sampling_types::ReasoningEffort::Low
         } else {
             model_default.unwrap_or(xai_grok_sampling_types::ReasoningEffort::Low)

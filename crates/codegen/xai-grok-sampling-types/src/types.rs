@@ -587,10 +587,33 @@ pub struct RuninfraUsage {
 }
 
 /// RunInfra-specific choice status block (`choices[].runinfra`).
+/// Accepts either a plain status string or an object `{"code": "..."}`.
 #[derive(Debug, Serialize, Deserialize, Clone, Default)]
 pub struct RuninfraChoiceMeta {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_runinfra_output_status")]
     pub output_status: Option<String>,
+}
+
+fn deserialize_runinfra_output_status<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum WireOutputStatus {
+        Text(String),
+        Object {
+            #[serde(default)]
+            code: Option<String>,
+        },
+    }
+    Ok(
+        match Option::<WireOutputStatus>::deserialize(deserializer)? {
+            Some(WireOutputStatus::Text(code)) if !code.is_empty() => Some(code),
+            Some(WireOutputStatus::Object { code }) => code.filter(|value| !value.is_empty()),
+            _ => None,
+        },
+    )
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone, Default)]
@@ -3740,5 +3763,29 @@ mod tests {
             );
             assert_eq!(summary.wire_value(), value);
         }
+    }
+
+    #[test]
+    fn runinfra_choice_meta_accepts_string_and_object_output_status() {
+        let string_meta: RuninfraChoiceMeta =
+            serde_json::from_str(r#"{"output_status":"generation_limit_reached_before_answer"}"#)
+                .unwrap();
+        assert_eq!(
+            string_meta.output_status.as_deref(),
+            Some("generation_limit_reached_before_answer")
+        );
+
+        let object_meta: RuninfraChoiceMeta = serde_json::from_str(
+            r#"{"output_status":{"code":"generation_limit_reached_before_answer"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            object_meta.output_status.as_deref(),
+            Some("generation_limit_reached_before_answer")
+        );
+
+        let empty_meta: RuninfraChoiceMeta =
+            serde_json::from_str(r#"{"output_status":null}"#).unwrap();
+        assert_eq!(empty_meta.output_status, None);
     }
 }

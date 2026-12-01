@@ -24,8 +24,8 @@ This page is the agent-oriented map: where code lives, how to change it safely, 
 - Selecting Codex ≠ overriding an explicit model API key.
 - Provider identity comes from **model metadata**, never slug or URL alone.
 
-Types: `xai-grok-sampling-types` (`ApiBackend`, `ModelProvider`, `ProviderProfile`, `ToolMode`, …).  
-Adapters (credential-free): `xai-grok-sampler/src/provider.rs`.
+Types: `xai-grok-sampling-types` (`ApiBackend`, `ModelProvider`, `ProviderProfile`, `PromptCachePolicy`, `ToolSearchCapability`, `RemoteCompactionKind`, `ModelWireCapabilities`, `ToolMode`, …).  
+Adapters (credential-free, one disjoint submodule per provider): `xai-grok-sampler/src/provider/mod.rs` + `xai-grok-sampler/src/provider/<id>.rs`.
 
 ### Retry and child-session integration
 
@@ -51,149 +51,109 @@ compile and regression-test gates.
 | --- | --- | --- | --- | --- | --- |
 | xAI | Chat, Responses, Messages | xAI | xAI | xAI session | allowed |
 | OpenAI Codex | Responses | Codex | OpenAI | Codex OAuth | **denied** |
-| Kimi | Chat | none | client function tools | API key only | **denied** |
-| Fireworks AI | Chat | none | client function tools | API key only | **denied** |
-| DeepSeek direct | Chat, Responses (V4 Flash) | DeepSeek | OpenAI hosted search + client functions | API key only | **denied** |
-| Meta API | Responses | Meta | OpenAI hosted search + client functions | API key only | **denied** |
+| Kimi | Chat, Responses, Messages | Kimi | OpenAI (Responses) + client functions | API key only | **denied** |
+| Fireworks AI | Chat, Messages | none | client function tools | API key only | **denied** |
+| DeepSeek direct | Chat, Responses, Messages | DeepSeek | OpenAI (Pro search, Flash tool search) | API key only | **denied** |
+| Meta API | Chat, Responses, Messages | Meta | OpenAI hosted search + client functions | API key only | **denied** |
 | Wafer AI | Chat | none | client function tools | API key only | **denied** |
 | Z AI | Chat | none | client function tools | API key only | **denied** |
-| RunInfra | Chat | none | client function tools | API key only | **denied** |
-| Google Gemini | Chat, Google AI Studio | none | client function tools | API key only | **denied** |
-| OpenCode Go | Chat, Messages (per model) | none | client function tools | API key only | **denied** |
-| OpenRouter | Chat | none | client function tools | API key only | **denied** |
+| RunInfra | Chat, Messages | none | client function tools | API key only | **denied** |
+| Google Gemini | Google AI Studio (default), Chat | none | Google (`googleSearch`, `urlContext`, `codeExecution`) | API key only | **denied** |
+| OpenCode Go | Chat, Responses, Messages, Google AI Studio | OpenCodeGo | client functions | API key only | **denied** |
+| OpenRouter | Chat, Responses, Messages | OpenRouter | OpenRouter + client functions | API key only | **denied** |
+| Custom endpoint | Chat, Responses, Messages, Google AI Studio | Custom | client function tools | user key on model row | **denied** |
 
 ### Wafer AI ([wafer.ai](https://www.wafer.ai/))
 
-Wafer AI is an isolated, API-key-only OpenAI-compatible provider. Its base URL
-is `https://pass.wafer.ai/v1`; use Chat Completions for inference and
-`GET /v1/models` for dynamic model discovery. Wafer accepts standard client
-function tools, does not provide native hosted web search, and must not receive
-xAI credentials, private metadata, or xAI-only exports. Live `/models` objects
-are ids only, so Open Grok assigns published windows by normalized id:
-`kimi-k3` / `kimi-k3-fast`, `deepseek-v4-flash`, and `glm-5.2` / `glm-5.2-flash`
-→ 1_000_000; `kimi-k2.6` → 262_144; `glm-5.1` → 203_000; unknown ids stay at
-the 200_000 fallback. User `[model.*]` `context_window` overrides still win.
+Wafer AI is an isolated, API-key-only OpenAI-compatible provider trusting
+`https://pass.wafer.ai/v1` and `https://us.pass.wafer.ai/v1`. `GET /v1/models`
+parses full live capability metadata (`max_model_len`/`context_length`,
+`max_output_tokens`, `capabilities.vision`/`input_modalities`,
+`reasoning_effort.{efforts, default}`, `zdr_supported`) with refreshed active
+curated fallbacks for id-only responses. `WaferProvider` preserves and
+normalizes `reasoning_effort` (`Minimal -> Low`, `Ultra -> Max`), strips
+foreign Chat extensions, and backfills missing `reasoning_content` on active
+thinking tool loops.
 
 ### Z AI ([z.ai](https://z.ai/))
 
 Z AI is an isolated, API-key-only OpenAI-compatible provider offering GLM
-models. Its default base URL is the GLM Coding Plan endpoint
-`https://api.z.ai/api/coding/paas/v4` (overridable via
-`OPENGROK_ZAI_API_BASE_URL`); use Chat Completions for inference and
-`GET /models` for dynamic model discovery, with a curated fallback catalog when
-the endpoint is unavailable. Known reasoning-capable models (e.g. GLM-4.6,
-GLM-5.x) expose an authoritative `reasoning_effort` menu of low/medium/high/max
-(high default); the `ZaiProvider` adapter turns any requested effort into the
-explicit `thinking` object (`{"type":"enabled","clear_thinking":false}`) Z AI
-requires alongside it. Z AI accepts standard client function tools,
-does not provide native hosted web search, and must not receive xAI credentials,
-private metadata, or xAI-only exports.
-
-Live `/models` objects are `{id, object, created, owned_by}` only — there is
-no `context_window`, `context_length`, or `max_model_len`. Open Grok assigns
-curated windows by case-insensitive prefix (most-specific first): `glm-5.3`
-and `glm-5.2` → 1_000_000 (max completion 131072); `glm-4-32b` or any id containing `128k`
-→ 128_000; other `glm-5`, `glm-4.7`, `glm-4.6`, `glm-4.5`, and `glm-4` ids
-→ 200_000; unknown ids → 200_000. `glm-5`, `glm-5.1`, `glm-5.2`, and
-`glm-5.3` (including Fireworks `glm-5p2` slugs) are text-only: they do not
-accept image input, and a `read_file` / `view_image` of an image returns a
-model-facing error. Vision variants such as `glm-5v` stay multimodal. A positive wire context field, if the
-endpoint ever sends one, wins over the curated value. After a live Z AI (or
-Wafer) catalog replace, user `[model.*]` / `cfg.config_models` are re-applied
-so custom entries and field overrides survive.
+models at `https://api.z.ai/api/coding/paas/v4` (overridable via
+`OPENGROK_ZAI_API_BASE_URL`). Discovery binds `credential_fingerprint` on both
+live and curated fallback catalogs (never discarding fallbacks or overwriting an
+authoritative live catalog on transient error). `ZaiProvider` enforces
+per-family thinking and effort contracts (forced thinking on `glm-5.4` /
+`glm-5.3*` without `"medium"`, `glm-5.2` toggleable, pre-5.2 binary toggle),
+enables `tool_stream: true` on streaming tool turns, clamps
+`temperature`/`top_p`/`max_tokens`, and distinguishes multimodal models
+(`glm-5.4*`, `glm-5.3-flash*`, `glm-5v*`) from text-only GLM models via
+`ModelInfo.{input_modalities, accepts_images}`.
 
 ### RunInfra ([runinfra.ai](https://runinfra.ai/))
 
-RunInfra is an isolated, API-key-only OpenAI-compatible provider. Its base URL
-is `https://api.runinfra.ai/v1` (overridable via
-`OPENGROK_RUNINFRA_API_BASE_URL`); use Chat Completions only — `/v1/responses`
-is a compatibility adapter, not a real Responses dialect. Auth is Bearer
-(`RUNINFRA_GATEWAY_KEY`, alias `RUNINFRA_API_KEY`; keys start with `rp_`).
-Stored keys are sent only to `https://api.runinfra.ai`. Live `GET /v1/models`
-is authoritative when present (including `context_window` / `max_output_tokens`
-when > 0); a curated hosted fallback keeps the picker populated when the
-endpoint is empty or unreachable. Known hosted models reason by default:
-`deepseek-v4-flash` defaults to Max and rewrites High/Xhigh/Max/Ultra to
-`max`; `qwen3-8-2-4t-a95b` cannot turn thinking off; other known hosted ids
-expose none/low/medium/high/max (High default). Unknown live deployments stay
-fail-closed with no reasoning menu. RunInfra accepts standard client function
-tools, does not provide native hosted web search, and must not receive xAI
-credentials, private metadata, or xAI-only exports.
+RunInfra is an isolated, API-key-only provider trusting
+`https://api.runinfra.ai/v1` and `https://api.rightnowai.co/v1` (auth priority:
+`RUNINFRA_GATEWAY_KEY` > `RIGHTNOW_API_KEY` > `RUNINFRA_API_KEY` > stored key).
+`RuninfraProvider` emits `x-session-id`, `x-parent-session-id`, and
+`prompt_cache_key` for session/subagent prefix sharing, normalizes effort per
+hosted model family, strips empty `tools: []`, and guards Nemotron/GLM-5.3
+forced tool choices. Live `GET /v1/models` parses `display_name`, limits,
+`input_modalities`, `reasoning_efforts`, and lifecycle notices (`paused`,
+`deprecated`), filters `tool_calling: false` entries, and uses a
+credential-bound Nov 2026 curated fallback.
 
 ### Google Gemini (AI Studio)
 
 Google AI Studio discovery reads every page of `GET /v1beta/models` with
-`x-goog-api-key`. It lists the Gemini text-generation models visible to the key as
-`gemini:{id}` and uses the returned display names and token limits. Discovered models
-use the OpenAI-compatible Chat Completions route. Explicit compatible endpoints
-(`OPENGROK_GEMINI_API_BASE_URL`) use their own `/models` route with Bearer auth.
-Four bundled entries are available when discovery fails. Stored Gemini credentials
-are restricted to `https://generativelanguage.googleapis.com`.
-
-Gemini 3 cannot use reasoning effort `none`. `gemini-3.7-flash`
-and `gemini-3.1-pro-preview` reject `minimal` (menu is low/medium/high);
-`gemini-3.6-flash` and `gemini-3.5-flash-lite` offer minimal/low/medium/high.
-Defaults: 3.7-flash Medium, 3.6-flash Medium, 3.5-flash-lite Minimal,
-3.1-pro-preview High. Gemini accepts standard client function tools, has no
-Responses dialect, hosted tools, or native search, and must not receive xAI
-credentials or xAI-only exports.
+`x-goog-api-key` (no redirect following), parses `thinking`, limits, and
+modalities, and filters out non-chat/`gemini-decision-*` models. Official AI
+Studio URLs default to native `ApiBackend::GoogleAiStudio` (`/v1beta`,
+`x-goog-api-key`) covering the Gemini 4 (`hydrogen`, `neon`, `carbon`, `argon`)
+and `gemini-3.8-flash` lineup with native `googleSearch`/`urlContext`/`codeExecution`,
+generation-aware `thinkingLevel`/`thinkingBudget`, `serviceTier` (`PRIORITY`/`FLEX`),
+and `thoughtSignature` preservation + cross-provider `"skip_thought_signature_validator"`
+fallback. Explicit `/v1beta/openai` or custom `OPENGROK_GEMINI_API_BASE_URL`
+overrides keep `ApiBackend::ChatCompletions` + Bearer auth.
 
 ### OpenRouter ([openrouter.ai](https://openrouter.ai/))
 
-OpenRouter is an isolated, API-key-only OpenAI-compatible Chat Completions
-gateway. Its base URL is `https://openrouter.ai/api/v1` (overridable via
-`OPENGROK_OPENROUTER_API_BASE_URL`). Auth is Bearer (`OPENROUTER_API_KEY`).
-Stored keys are sent only to `https://openrouter.ai`. Open Grok queries
-`GET /models` and shows a checklist of text-input/output, tool-capable models,
-including per-model `reasoning.supported_efforts`. Image/embedding-only and
-non-tool models are omitted. No models are enabled by default: only selected
-entries reach normal model settings and subagent selection. Requests include the optional
-`HTTP-Referer` and `X-Title` attribution headers. Reasoning menus use only
-the live `supported_efforts` array (`default_effort` / `mandatory` apply
-to that list). `null` means the full gateway set
-(max/xhigh/high/medium/low/minimal/none). Omitted `supported_efforts`
-hides the selector — those models reason without an effort control, or
-only via `reasoning.max_tokens`. Absent or unsupported defaults remain unset
-instead of selecting the first effort. Chat
-Completions inference sends OpenRouter's nested `reasoning: { effort }`
-object (not top-level `reasoning_effort`) and reads thinking tokens from
-stream `delta.reasoning`. OpenRouter
-accepts standard client function tools, has no Responses dialect, hosted
-tools, or native search, and must not receive xAI credentials or xAI-only
-exports.
+OpenRouter is an isolated, API-key-only gateway trusting `openrouter.ai`,
+`eu.openrouter.ai`, and `us.openrouter.ai`. Discovery prefers `GET /models/user`
+(falling back to `/models`), filters `:batch` and non-tool models, preserves
+`architecture.input_modalities` into `ModelInfo.{input_modalities, accepts_images}`,
+and parses `supported_parameters`, `canonical_slug`, and `top_provider` limits.
+`OpenRouterProvider` sends `X-OpenRouter-Title` / `X-OpenRouter-Categories: cli-agent`
+and `x-session-id` / `session_id` / `prompt_cache_key`, injects top-level
+`cache_control` on eligible automatic-caching families, disables silent
+`context-compression` via `plugins`, sets `provider.require_parameters = true`
+for `json_schema`, and supports Chat Completions, Responses, and Messages while
+merging chunked `delta.reasoning_details`.
 
 ### Custom endpoint (user-supplied server address)
 
-`custom` (`ModelProvider::Custom`, profile `CUSTOM`) is not a service but the
-profile for an address the user typed. There is no stored credential scope and no
-curated catalog: each wizard-saved `[model.<key>]` row owns its `base_url`,
-`api_backend`, `auth_scheme`, context window, and credential
-(`api_key`/`env_key`). Provider identity still comes from model metadata; the
-host name is never consulted to pick a protocol or a credential.
-
-Backends: Chat Completions, Responses, and Messages. The Responses variant is the
-`OpenAi` dialect (vanilla, stateless, `store: false`), which strips
-`previous_response_id`, cache-key affinity, service tier, `x-grok-*` fields, and
-any background/stream-options state, and replays no opaque history. Code Mode,
-hosted tools, native web search, and xAI services are all off.
-
-Discovery is `GET {base}/models`: `Authorization: Bearer` for the OpenAI formats,
-`x-api-key` + `anthropic-version` for Messages, no redirect following, 20 s
-timeout, key-redacted error excerpts. `open-grok/custom-providers/discover` only
-reads; `open-grok/custom-models/upsert-many` is what persists the user's
-selection as one atomic config write.
+`custom` (`ModelProvider::Custom`, profile `CUSTOM`) is the least-privileged
+profile for a user-supplied server address across all four protocols
+(`chat_completions`, `responses`, `messages`, `google_ai_studio`). Each
+`[model.<key>]` row owns its `base_url`, `api_backend`, `auth_scheme`, optional
+capability overrides (`max_completion_tokens`, `input_modalities`,
+`accepts_images`, `supports_temperature`, `wire_capabilities`), and credential.
+Both discovery and inference use redirect-free HTTP (`Policy::none()`),
+newline-scrubbing key redaction, fail-closed Responses sanitization with opt-in
+`ModelWireCapabilities` (including salted `ogc:` prompt-cache keys), and
+paginated OpenAI / Anthropic / Google AI Studio `/models` discovery.
 
 ## Layer map (paths)
 
 ```text
 Identity & policy
   xai-grok-sampling-types/src/types.rs
-  xai-grok-sampling-types/src/conversation.rs   # provider-neutral Conversation*
+  xai-grok-sampling-types/src/conversation.rs   # provider-neutral Conversation* + provenance
 
 Transport adapters (no auth)
-  xai-grok-sampler/src/provider.rs              # Xai / Codex / Kimi + PROVIDER_REGISTRY
+  xai-grok-sampler/src/provider/mod.rs          # ProviderAdapter trait + PROVIDER_REGISTRY
+  xai-grok-sampler/src/provider/<id>.rs         # 13 disjoint per-provider adapters
   xai-grok-sampler/src/client.rs
-  xai-grok-sampler/src/stream/{chat_completions,responses,messages}.rs
+  xai-grok-sampler/src/stream/{chat_completions,responses,messages,google_ai_studio}.rs
 
 xAI auth
   xai-grok-shell/src/auth/                      # AuthManager, OIDC, storage
