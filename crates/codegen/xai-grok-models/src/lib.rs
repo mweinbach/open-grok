@@ -68,3 +68,31 @@ pub fn default_session_summary_model() -> &'static str {
         .as_deref()
         .unwrap_or(&DEFAULTS.default)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bundled_default_is_grok_4_7() {
+        assert_eq!(default_model(), "grok-4.7");
+        assert_eq!(default_web_search_model(), "grok-4.7");
+        assert_eq!(default_image_description_model(), "grok-4.7");
+        assert_eq!(default_session_summary_model(), "grok-4.7");
+        let root: serde_json::Value = serde_json::from_str(DEFAULT_MODELS_JSON).unwrap();
+        let ids: Vec<&str> = root["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| {
+                entry["id"]
+                    .as_str()
+                    .or_else(|| entry["model"].as_str())
+                    .unwrap()
+            })
+            .collect();
+        assert_eq!(ids[0], "grok-4.7");
+        assert!(ids.contains(&"grok-4.6"));
+        assert!(!ids.iter().any(|id| *id == "grok-4.7-fast"));
+    }
+}
