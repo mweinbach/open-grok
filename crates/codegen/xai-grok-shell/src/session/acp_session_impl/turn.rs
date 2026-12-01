@@ -1055,7 +1055,7 @@ impl SessionActor {
                 .await
                 .map(|c| c.model)
                 .unwrap_or_default();
-            let accepts_images = crate::model_image_input::model_accepts_images(&model_id);
+            let accepts_images = self.current_model_accepts_images().await;
             if self.telemetry_enabled || xai_grok_telemetry::external::is_active() {
                 let effective_client_identifier =
                     prompt_client_identifier.or_else(|| self.client_identifier.clone());
@@ -3115,7 +3115,10 @@ impl SessionActor {
         let schema_ok = matches!(structured_output_validator, Some(Ok(_)));
         let native_backend = if json_schema.is_some() {
             match self.chat_state_handle.get_sampling_config().await {
-                Some(c) => c.api_backend.supports_native_schema(),
+                Some(c) => c
+                    .provider
+                    .profile()
+                    .supports_native_json_schema(&c.api_backend),
                 None => {
                     tracing::warn!(
                         "structured output: no sampling config; using StructuredOutput tool"
@@ -3353,9 +3356,7 @@ impl SessionActor {
             );
             let mut request = request;
             self.add_experimental_context_guidance(&mut request);
-            if !crate::model_image_input::model_accepts_images(
-                request.model.as_deref().unwrap_or(""),
-            ) {
+            if !self.current_model_accepts_images().await {
                 let stripped = request.strip_images();
                 if !stripped.is_empty() {
                     tracing::info!(
@@ -3368,6 +3369,7 @@ impl SessionActor {
             }
             request.x_grok_session_id = Some(self.session_info.id.to_string());
             request.x_grok_cache_affinity_id = Some(self.prompt_cache_affinity_id());
+            request.x_grok_parent_session_id = self.startup_hints.parent_session_id.clone();
             request.x_grok_turn_idx =
                 Some(self.chat_state_handle.get_prompt_index().await.to_string());
             request.x_grok_agent_id = Some(xai_grok_telemetry::id::agent_id());

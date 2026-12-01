@@ -4453,6 +4453,14 @@ struct DefaultModelJson {
     #[serde(default)]
     codex_model: xai_grok_sampling_types::CodexModelMetadata,
     #[serde(default)]
+    input_modalities: Vec<String>,
+    #[serde(default)]
+    accepts_images: Option<bool>,
+    #[serde(default)]
+    supports_temperature: Option<bool>,
+    #[serde(default)]
+    wire_capabilities: xai_grok_sampling_types::ModelWireCapabilities,
+    #[serde(default)]
     use_responses_lite: bool,
     #[serde(default)]
     experimental_supported_tools: Vec<String>,
@@ -4617,6 +4625,10 @@ fn default_models(
                 codex_multi_agent_v2: m.provider == ModelProvider::Codex
                     && m.multi_agent_version.as_deref() == Some("v2"),
                 codex_model: m.codex_model,
+                input_modalities: m.input_modalities,
+                accepts_images: m.accepts_images,
+                supports_temperature: m.supports_temperature,
+                wire_capabilities: m.wire_capabilities,
                 use_responses_lite: m.use_responses_lite,
                 experimental_supported_tools: m.experimental_supported_tools,
                 apply_patch_tool_type: m.apply_patch_tool_type,
@@ -4712,6 +4724,14 @@ pub struct ModelEntryConfig {
     pub codex_multi_agent_v2: bool,
     #[serde(default)]
     pub codex_model: xai_grok_sampling_types::CodexModelMetadata,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub input_modalities: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accepts_images: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supports_temperature: Option<bool>,
+    #[serde(default)]
+    pub wire_capabilities: xai_grok_sampling_types::ModelWireCapabilities,
     #[serde(default, skip_serializing_if = "is_false")]
     pub use_responses_lite: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -4872,6 +4892,14 @@ pub struct ConfigModelOverride {
     /// Replace the model's experimental tool list; `None` inherits and
     /// `Some([])` disables it. Only Codex Responses routes consume this list.
     pub experimental_supported_tools: Option<Vec<String>>,
+    /// Explicit input modalities (e.g. `["text"]` or `["text", "image"]`).
+    pub input_modalities: Option<Vec<String>>,
+    /// Explicit vision / image-input override.
+    pub accepts_images: Option<bool>,
+    /// Whether this model accepts a `temperature` sampling parameter.
+    pub supports_temperature: Option<bool>,
+    /// Per-model wire feature capabilities (search, reasoning, caching).
+    pub wire_capabilities: Option<xai_grok_sampling_types::ModelWireCapabilities>,
     #[serde(default)]
     pub extra_headers: IndexMap<String, String>,
     #[serde(default)]
@@ -4984,6 +5012,10 @@ impl ConfigModelOverride {
             entry.info.subagent_context_default = None;
             entry.info.codex_multi_agent_v2 = false;
             entry.info.codex_model = Default::default();
+            entry.info.input_modalities.clear();
+            entry.info.accepts_images = None;
+            entry.info.supports_temperature = None;
+            entry.info.wire_capabilities = Default::default();
             entry.info.use_responses_lite = false;
             entry.info.experimental_supported_tools.clear();
             entry.info.apply_patch_tool_type = None;
@@ -5046,6 +5078,18 @@ impl ConfigModelOverride {
         }
         if let Some(v) = self.subagent_context_default {
             entry.info.subagent_context_default = Some(v);
+        }
+        if let Some(modalities) = &self.input_modalities {
+            entry.info.input_modalities.clone_from(modalities);
+        }
+        if let Some(accepts) = self.accepts_images {
+            entry.info.accepts_images = Some(accepts);
+        }
+        if let Some(supports_temp) = self.supports_temperature {
+            entry.info.supports_temperature = Some(supports_temp);
+        }
+        if let Some(caps) = &self.wire_capabilities {
+            entry.info.wire_capabilities = caps.clone();
         }
         if entry.info.provider == ModelProvider::Codex
             && entry.info.api_backend == ApiBackend::Responses
@@ -5227,6 +5271,14 @@ pub struct ModelInfo {
     pub codex_multi_agent_v2: bool,
     #[serde(default)]
     pub codex_model: xai_grok_sampling_types::CodexModelMetadata,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub input_modalities: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accepts_images: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supports_temperature: Option<bool>,
+    #[serde(default)]
+    pub wire_capabilities: xai_grok_sampling_types::ModelWireCapabilities,
     #[serde(default)]
     pub use_responses_lite: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -5328,6 +5380,47 @@ impl ModelInfo {
     pub(crate) fn supports_context_window(&self, window: NonZeroU64) -> bool {
         self.context_window == window || self.context_windows.contains(&window)
     }
+
+    /// Whether this model accepts image / vision input.
+    ///
+    /// Precedence: explicit `accepts_images` -> provider-neutral
+    /// `input_modalities` -> Codex `codex_model.input_modalities` -> slug
+    /// fallback [`crate::model_image_input::acp_accepts_images`].
+    pub fn accepts_images(&self, catalog_key: &str) -> bool {
+        if let Some(explicit) = self.accepts_images {
+            return explicit;
+        }
+        if !self.input_modalities.is_empty() {
+            return self
+                .input_modalities
+                .iter()
+                .any(|modality| modality.eq_ignore_ascii_case("image"));
+        }
+        if !self.codex_model.input_modalities.is_empty() {
+            return self
+                .codex_model
+                .input_modalities
+                .iter()
+                .any(|modality| modality.eq_ignore_ascii_case("image"));
+        }
+        crate::model_image_input::acp_accepts_images(catalog_key, &self.model)
+    }
+
+    /// Resolved input modalities list advertised to ACP clients.
+    pub fn resolved_input_modalities(&self, catalog_key: &str) -> Vec<String> {
+        if !self.input_modalities.is_empty() {
+            return self.input_modalities.clone();
+        }
+        if !self.codex_model.input_modalities.is_empty() {
+            return self.codex_model.input_modalities.clone();
+        }
+        if self.accepts_images(catalog_key) {
+            vec!["text".to_owned(), "image".to_owned()]
+        } else {
+            vec!["text".to_owned()]
+        }
+    }
+
     /// Minimal fallback descriptor for an unknown model slug.
     /// Used when a configured model ID isn't found in presets or remote models.
     pub fn fallback(slug: &str) -> Self {
@@ -5349,6 +5442,10 @@ impl ModelInfo {
             subagent_context_default: None,
             codex_multi_agent_v2: false,
             codex_model: Default::default(),
+            input_modalities: Vec::new(),
+            accepts_images: None,
+            supports_temperature: None,
+            wire_capabilities: Default::default(),
             use_responses_lite: false,
             experimental_supported_tools: Vec::new(),
             apply_patch_tool_type: None,
@@ -5404,6 +5501,10 @@ impl ModelInfo {
             subagent_context_default: entry.subagent_context_default,
             codex_multi_agent_v2: entry.codex_multi_agent_v2,
             codex_model: entry.codex_model.clone(),
+            input_modalities: entry.input_modalities.clone(),
+            accepts_images: entry.accepts_images,
+            supports_temperature: entry.supports_temperature,
+            wire_capabilities: entry.wire_capabilities.clone(),
             use_responses_lite: entry.use_responses_lite,
             experimental_supported_tools: entry.experimental_supported_tools.clone(),
             apply_patch_tool_type: entry.apply_patch_tool_type.clone(),
@@ -6497,6 +6598,10 @@ fn resolve_aux_model_sampling_config_at_home(
                 subagent_context_default: None,
                 codex_multi_agent_v2: false,
                 codex_model: Default::default(),
+                input_modalities: Vec::new(),
+                accepts_images: None,
+                supports_temperature: None,
+                wire_capabilities: Default::default(),
                 use_responses_lite: false,
                 experimental_supported_tools: Vec::new(),
                 apply_patch_tool_type: None,
@@ -6736,7 +6841,11 @@ pub fn sampling_config_for_model(
     let info = model.info();
     let model_name = info.model.clone();
     let max_completion_tokens = info.max_completion_tokens;
-    let temperature = info.temperature;
+    let temperature = if info.supports_temperature == Some(false) {
+        None
+    } else {
+        info.temperature
+    };
     let top_p = info.top_p;
     let mut extra_headers = info.extra_headers.clone();
     inject_url_derived_headers(
@@ -6783,10 +6892,11 @@ pub fn sampling_config_for_model(
         query_params: info.query_params.clone(),
         env_http_headers: info.env_http_headers.clone(),
         context_window: info.context_window.get(),
-        max_request_bytes: Some(
-            info.max_request_bytes
-                .unwrap_or_else(|| info.api_backend.default_max_request_bytes()),
-        ),
+        max_request_bytes: Some(info.max_request_bytes.unwrap_or_else(|| {
+            info.provider
+                .profile()
+                .default_max_request_bytes(&info.api_backend)
+        })),
         client_version: info
             .provider
             .profile()
@@ -6946,6 +7056,10 @@ fn resolve_hidden_default_web_search_sampling_config(
             subagent_context_default: None,
             codex_multi_agent_v2: false,
             codex_model: Default::default(),
+            input_modalities: Vec::new(),
+            accepts_images: None,
+            supports_temperature: None,
+            wire_capabilities: Default::default(),
             use_responses_lite: false,
             experimental_supported_tools: Vec::new(),
             apply_patch_tool_type: None,
@@ -7149,27 +7263,15 @@ pub fn to_acp_model_info(
                         xai_grok_sampling_types::service_tiers_meta_value(&info.service_tiers),
                     );
                 }
-                let accepts_images = if info.provider == ModelProvider::Codex
-                    && !info.codex_model.input_modalities.is_empty()
-                {
-                    info.codex_model
-                        .input_modalities
-                        .iter()
-                        .any(|modality| modality == "image")
-                } else {
-                    crate::model_image_input::acp_accepts_images(key, &info.model)
-                };
+                let accepts_images = info.accepts_images(key);
+                let input_modalities = info.resolved_input_modalities(key);
                 map.insert(
                     "acceptsImages".to_string(),
                     serde_json::Value::Bool(accepts_images),
                 );
                 map.insert(
                     "inputModalities".to_string(),
-                    if accepts_images {
-                        serde_json::json!(["text", "image"])
-                    } else {
-                        serde_json::json!(["text"])
-                    },
+                    serde_json::json!(input_modalities),
                 );
                 if map.is_empty() { None } else { Some(map) }
             };
@@ -8681,6 +8783,10 @@ reasoning_effort = "low"
                 subagent_context_default: None,
                 codex_multi_agent_v2: false,
                 codex_model: Default::default(),
+                input_modalities: Vec::new(),
+                accepts_images: None,
+                supports_temperature: None,
+                wire_capabilities: Default::default(),
                 use_responses_lite: false,
                 experimental_supported_tools: Vec::new(),
                 apply_patch_tool_type: None,
@@ -10193,6 +10299,10 @@ reasoning_effort = "low"
             subagent_context_default: None,
             codex_multi_agent_v2: false,
             codex_model: Default::default(),
+            input_modalities: Vec::new(),
+            accepts_images: None,
+            supports_temperature: None,
+            wire_capabilities: Default::default(),
             use_responses_lite: false,
             experimental_supported_tools: Vec::new(),
             apply_patch_tool_type: None,
@@ -10370,6 +10480,10 @@ reasoning_effort = "low"
             subagent_context_default: None,
             codex_multi_agent_v2: false,
             codex_model: Default::default(),
+            input_modalities: Vec::new(),
+            accepts_images: None,
+            supports_temperature: None,
+            wire_capabilities: Default::default(),
             use_responses_lite: false,
             experimental_supported_tools: Vec::new(),
             apply_patch_tool_type: None,
@@ -10907,6 +11021,10 @@ reasoning_effort = "low"
             subagent_context_default: None,
             codex_multi_agent_v2: false,
             codex_model: Default::default(),
+            input_modalities: Vec::new(),
+            accepts_images: None,
+            supports_temperature: None,
+            wire_capabilities: Default::default(),
             use_responses_lite: false,
             experimental_supported_tools: Vec::new(),
             apply_patch_tool_type: None,
@@ -15143,6 +15261,10 @@ default = "grok-4.5"
                 subagent_context_default: None,
                 codex_multi_agent_v2: false,
                 codex_model: Default::default(),
+                input_modalities: Vec::new(),
+                accepts_images: None,
+                supports_temperature: None,
+                wire_capabilities: Default::default(),
                 use_responses_lite: false,
                 experimental_supported_tools: Vec::new(),
                 apply_patch_tool_type: None,

@@ -31,7 +31,8 @@ pub(crate) struct AuxCall {
     pub(crate) model: String,
     /// Must match the main turn's, or the prompt differs before the conversation history even starts.
     pub(crate) reasoning_effort: Option<xai_grok_sampling_types::ReasoningEffort>,
-    /// Says whether the cache key gets sent, which is what decides the conv id below.
+    /// Provider + backend decide whether the cache key reaches the wire, which decides the conv id below.
+    pub(crate) provider: xai_grok_sampling_types::ModelProvider,
     pub(crate) backend: crate::sampling::ApiBackend,
     pub(crate) conv_id: String,
     pub(crate) req_id: String,
@@ -54,9 +55,14 @@ impl SessionActor {
     pub(crate) fn parent_cached_request(&self, call: AuxCall) -> ConversationRequest {
         let session_id = self.session_info.id.to_string();
         let cache_affinity_id = self.prompt_cache_affinity_id();
-        // Only the Responses mapping sends the cache key. On the other backends the conv id is what ties a call to its conversation,
+        // When the provider+backend forwards `prompt_cache_key`, keep the call's distinct conv id.
+        // On routes that drop the cache key, the conv id is what ties the call to its parent conversation,
         // so it has to stay the parent session id; the `btw-`/`recap-` label still shows up in `x_grok_req_id`.
-        let conv_id = if call.backend.forwards_prompt_cache_key() {
+        let conv_id = if call
+            .provider
+            .profile()
+            .forwards_prompt_cache_key(&call.backend)
+        {
             call.conv_id
         } else {
             session_id.clone()
@@ -73,6 +79,7 @@ impl SessionActor {
             x_grok_req_id: Some(call.req_id),
             x_grok_session_id: Some(session_id),
             x_grok_cache_affinity_id: Some(cache_affinity_id.clone()),
+            x_grok_parent_session_id: self.startup_hints.parent_session_id.clone(),
             x_grok_agent_id: Some(xai_grok_telemetry::id::agent_id()),
             prompt_cache_key: Some(cache_affinity_id),
             ..Default::default()
@@ -136,6 +143,7 @@ impl SessionActor {
             hosted_tools,
             model: setup.model.clone(),
             reasoning_effort: setup.reasoning_effort,
+            provider: setup.client.provider(),
             backend: setup.client.api_backend(),
             conv_id: x_grok_conv_id,
             req_id: x_grok_req_id,

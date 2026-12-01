@@ -96,6 +96,33 @@ fn codex_compaction_auth_refresh_allowed(
 ) -> bool {
     !already_refreshed && attempt < max_attempts
 }
+
+enum CodexRemoteCompactFailure {
+    FallbackToLocal(String),
+    Fatal(acp::Error),
+}
+
+/// Whether a failed Codex remote-compaction call should fall back cleanly to
+/// local summarization compaction instead of aborting compaction outright.
+///
+/// Auth errors (401/403), client context/validation 400s, and cancellations
+/// stay fatal; missing/retired endpoints (404/405/501), persistent server
+/// errors (5xx), and response-format mismatches fall back to local compaction.
+fn codex_remote_compaction_should_fallback_local(
+    error: &xai_grok_sampling_types::SamplingError,
+) -> bool {
+    use xai_grok_sampling_types::SamplingError;
+    match error {
+        SamplingError::Api { status, .. } => {
+            let code = status.as_u16();
+            matches!(code, 404 | 405 | 501) || status.is_server_error()
+        }
+        SamplingError::EventStreamError(_)
+        | SamplingError::Serialization(_)
+        | SamplingError::InvalidConfiguration(_) => true,
+        _ => false,
+    }
+}
 /// Cheap fingerprint of a conversation prefix for prefire NOTE₁ validity. A
 /// mismatch means the prefix changed (edit / rewind / branch) since pass-1, so
 /// the cached NOTE₁ no longer summarizes the current prefix and must be dropped.
@@ -823,14 +850,15 @@ impl SessionActor {
 
     async fn run_codex_remote_compact_request(
         &self,
-        mut client: xai_grok_sampler::SamplingClient,
+        client: &mut xai_grok_sampler::SamplingClient,
         codex_turn_state: Arc<std::sync::OnceLock<String>>,
+        uses_codex_oauth: bool,
         request: xai_grok_sampling_types::ConversationRequest,
         instructions: &str,
         auto_trigger: bool,
         estimated_tokens: u64,
         context_window: u64,
-    ) -> Result<(Vec<ConversationItem>, u32, bool), acp::Error> {
+    ) -> Result<(Vec<ConversationItem>, u32, bool), CodexRemoteCompactFailure> {
         const MAX_ATTEMPTS: u32 = 3;
         let mut refreshed_auth = false;
         let remote_v2 = self.agent.borrow().compaction_policy().remote_compaction_v2;
@@ -887,7 +915,8 @@ impl SessionActor {
             match result {
                 Ok(items) => return Ok((items, attempt, remote_v2)),
                 Err(error) => {
-                    if error.is_auth_error()
+                    if uses_codex_oauth
+                        && error.is_auth_error()
                         && codex_compaction_auth_refresh_allowed(
                             attempt,
                             MAX_ATTEMPTS,
@@ -898,12 +927,13 @@ impl SessionActor {
                         match crate::codex_auth::force_refresh().await {
                             Ok(Some(credentials)) => {
                                 if self.update_codex_chat_credentials(Some(credentials)).await {
-                                    client = self
+                                    *client = self
                                         .prepare_chat_completion_with_codex_turn_state(
                                             false,
                                             Arc::clone(&codex_turn_state),
                                         )
-                                        .await?;
+                                        .await
+                                        .map_err(CodexRemoteCompactFailure::Fatal)?;
                                     continue;
                                 }
                                 tracing::warn!(
@@ -943,6 +973,12 @@ impl SessionActor {
                         continue;
                     }
 
+                    if codex_remote_compaction_should_fallback_local(&error) {
+                        return Err(CodexRemoteCompactFailure::FallbackToLocal(
+                            error.to_string(),
+                        ));
+                    }
+
                     if auto_trigger {
                         let reason = Self::classify_suppress_reason(&error.to_string());
                         self.suppress_auto_compaction(
@@ -953,7 +989,7 @@ impl SessionActor {
                         )
                         .await;
                     }
-                    return Err(self.to_acp_error(error));
+                    return Err(CodexRemoteCompactFailure::Fatal(self.to_acp_error(error)));
                 }
             }
         }
@@ -1665,7 +1701,7 @@ impl SessionActor {
             )));
         }
         let sampling_config = self.reconstruct_full_config().await;
-        let sampling_client = self
+        let mut sampling_client = self
             .prepare_chat_completion_with_codex_turn_state(false, Arc::clone(&codex_turn_state))
             .await?;
         let use_backend_search =
@@ -1733,6 +1769,8 @@ impl SessionActor {
         if sampling_config.provider == ModelProvider::Codex
             && sampling_config.api_backend == ApiBackend::Responses
         {
+            let uses_codex_oauth = self.chat_state_handle.get_credentials().await.auth_type
+                == xai_chat_state::AuthType::SessionToken;
             let base_instruction_count = provider_conversation
                 .iter()
                 .take_while(|item| matches!(item, ConversationItem::System(_)))
@@ -1784,44 +1822,61 @@ impl SessionActor {
             let mut request =
                 xai_grok_sampling_types::ConversationRequest::from_items(compact_input)
                     .with_model(sampling_config.model.clone())
-                    .with_tools(compaction_tools);
-            request.hosted_tools = compaction_hosted_tools;
+                    .with_tools(compaction_tools.clone());
+            request.hosted_tools = compaction_hosted_tools.clone();
             request.reasoning_effort = sampling_config.reasoning_effort;
             request.x_grok_session_id = Some(self.session_info.id.0.to_string());
             request.x_grok_cache_affinity_id = Some(self.prompt_cache_affinity_id());
+            request.x_grok_parent_session_id = self.startup_hints.parent_session_id.clone();
             let pre_compaction_ms = assembly_start.elapsed().as_millis() as u64;
             let model_wait_start = std::time::Instant::now();
-            let (replacement, attempts, remote_v2) = self
+            match self
                 .run_codex_remote_compact_request(
-                    sampling_client,
+                    &mut sampling_client,
                     codex_turn_state,
+                    uses_codex_oauth,
                     request,
                     &instructions,
                     auto_trigger,
                     estimated_input_tokens,
                     context_window,
                 )
-                .await?;
-            return self
-                .install_codex_remote_compacted_history(
-                    replacement,
-                    cross_provider_fallback,
-                    system_items,
-                    &provider_conversation,
-                    &segment_messages,
-                    tokens_before,
-                    auto_continue,
-                    compact_source,
-                    attempts,
-                    remote_v2,
-                    compaction,
-                    xai_grok_telemetry::events::CompactionTiming {
-                        model_wait_ms: Some(model_wait_start.elapsed().as_millis() as u64),
-                        pre_compaction_ms: Some(pre_compaction_ms),
-                        post_compaction_ms: None,
-                    },
-                )
-                .await;
+                .await
+            {
+                Ok((replacement, attempts, remote_v2)) => {
+                    return self
+                        .install_codex_remote_compacted_history(
+                            replacement,
+                            cross_provider_fallback,
+                            system_items,
+                            &provider_conversation,
+                            &segment_messages,
+                            tokens_before,
+                            auto_continue,
+                            compact_source,
+                            attempts,
+                            remote_v2,
+                            compaction,
+                            xai_grok_telemetry::events::CompactionTiming {
+                                model_wait_ms: Some(model_wait_start.elapsed().as_millis() as u64),
+                                pre_compaction_ms: Some(pre_compaction_ms),
+                                post_compaction_ms: None,
+                            },
+                        )
+                        .await;
+                }
+                Err(CodexRemoteCompactFailure::FallbackToLocal(reason)) => {
+                    tracing::warn!(
+                        session_id = %self.session_info.id.0,
+                        model = %sampling_config.model,
+                        %reason,
+                        "Codex remote compaction unavailable; falling back to local summarization compaction"
+                    );
+                }
+                Err(CodexRemoteCompactFailure::Fatal(error)) => {
+                    return Err(error);
+                }
+            }
         }
         let mut last_error: Option<acp::Error> = None;
         let mut last_failure_outcome = CompactionOutcome::Failed;
@@ -1882,6 +1937,22 @@ impl SessionActor {
             sampling_timeout_secs: 0,
         };
         let mut request_turns = simplified_messages.clone();
+        if !self
+            .models_manager
+            .model_accepts_images(&sampling_config.model)
+        {
+            let mut req = xai_grok_sampling_types::ConversationRequest::from_items(request_turns);
+            let stripped = req.strip_images();
+            if !stripped.is_empty() {
+                tracing::info!(
+                    session_id = %self.session_info.id.0,
+                    count = stripped.len(),
+                    model = %sampling_config.model,
+                    "stripped image input from local compaction history for text-only model"
+                );
+            }
+            request_turns = req.items;
+        }
         let mut input_overflow_rejections: u32 = 0;
         let two_pass_output = self
             .try_two_pass_pass2_apply(user_context.as_deref(), summary_strips_reasoning)

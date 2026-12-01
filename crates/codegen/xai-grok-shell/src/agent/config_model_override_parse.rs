@@ -724,6 +724,13 @@ mod tests {
             subagent_context_default: Some(xai_tool_types::SubagentContextMode::Fork),
             use_responses_lite: Some(false),
             experimental_supported_tools: Some(vec!["send_user_message_async".into()]),
+            input_modalities: Some(vec!["text".into(), "image".into()]),
+            accepts_images: Some(true),
+            supports_temperature: Some(false),
+            wire_capabilities: Some(xai_grok_sampling_types::ModelWireCapabilities {
+                use_max_completion_tokens: Some(true),
+                ..Default::default()
+            }),
             inference_idle_timeout_secs: Some(60),
             max_retries: Some(3),
             subagent_rate_limit_max_attempts: Some(8),

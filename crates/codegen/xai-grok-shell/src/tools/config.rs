@@ -652,15 +652,12 @@ impl WebSearchCandidates {
         &self,
         provider: xai_grok_sampling_types::ModelProvider,
     ) -> bool {
-        matches!(
-            provider,
-            xai_grok_sampling_types::ModelProvider::Codex
-                | xai_grok_sampling_types::ModelProvider::DeepSeek
-                | xai_grok_sampling_types::ModelProvider::Meta
-        ) && !matches!(
-            self.resolved_config_for(provider),
-            xai_grok_tools::implementations::web_search::WebSearchConfig::Disabled
-        )
+        provider.profile().native_web_search
+            && provider != xai_grok_sampling_types::ModelProvider::Xai
+            && !matches!(
+                self.resolved_config_for(provider),
+                xai_grok_tools::implementations::web_search::WebSearchConfig::Disabled
+            )
     }
 }
 

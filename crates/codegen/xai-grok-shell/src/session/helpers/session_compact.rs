@@ -560,7 +560,19 @@ pub(crate) async fn generate_session_compact(
             "Applied image budget to compaction request"
         );
     }
-    let chat_history = prepared_history.items;
+    let mut chat_history = prepared_history.items;
+    if !crate::model_image_input::model_accepts_images(&sampling_config.model) {
+        let mut req = ConversationRequest::from_items(chat_history);
+        let stripped = req.strip_images();
+        if !stripped.is_empty() {
+            tracing::info!(
+                count = stripped.len(),
+                model = %sampling_config.model,
+                "stripped image input from compaction request for text-only model"
+            );
+        }
+        chat_history = req.items;
+    }
     let num_messages = chat_history.len();
     let wire_tool_choice = match tool_choice {
         crate::util::config::CompactionToolChoice::Auto => ToolChoice::auto(),
@@ -956,6 +968,9 @@ pub(crate) async fn generate_session_compact(
                             }
                             if let Some(c) = candidate.content {
                                 for part in c.parts {
+                                    if part.thought == Some(true) {
+                                        continue;
+                                    }
                                     if let Some(text) = part.text {
                                         timing.record_delta();
                                         content.push_str(&text);

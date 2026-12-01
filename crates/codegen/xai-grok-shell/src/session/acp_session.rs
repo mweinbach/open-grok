@@ -1438,8 +1438,9 @@ impl SessionActor {
             .unwrap_or_else(|| "unknown".to_string())
     }
     /// Whether the active sampling model accepts vision / image input.
-    async fn current_model_accepts_images(&self) -> bool {
-        crate::model_image_input::model_accepts_images(&self.current_model_id().await)
+    pub(super) async fn current_model_accepts_images(&self) -> bool {
+        self.models_manager
+            .model_accepts_images(&self.current_model_id().await)
     }
     /// Build a hook run context for dispatching hook events.
     fn session_id_string(&self) -> String {

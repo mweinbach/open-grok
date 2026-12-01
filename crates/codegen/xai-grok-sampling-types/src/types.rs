@@ -560,10 +560,6 @@ pub struct ToolCallResponse {
     #[serde(rename = "type")]
     pub kind: String,
     pub function: ToolCallFunction,
-    /// Provider-specific tool-call metadata (e.g. Gemini OpenAI-compat
-    /// `extra_content.google.thought_signature`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub extra_content: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -1934,7 +1930,7 @@ impl ProviderProfile {
             implicit_prefix_cache: true,
             explicit_messages_cache_control: false,
             explicit_chat_cache_control: false,
-            cache_key_mode: PromptCacheKeyMode::ResponsesAndChat,
+            cache_key_mode: PromptCacheKeyMode::ResponsesOnly,
             uses_session_affinity_headers: true,
             supports_cache_retention_24h: false,
         },
@@ -3157,6 +3153,11 @@ mod tests {
             ModelProvider::Xai
                 .profile()
                 .forwards_prompt_cache_key(&ApiBackend::Responses)
+        );
+        assert!(
+            !ModelProvider::Xai
+                .profile()
+                .forwards_prompt_cache_key(&ApiBackend::ChatCompletions)
         );
         assert!(
             ModelProvider::Kimi

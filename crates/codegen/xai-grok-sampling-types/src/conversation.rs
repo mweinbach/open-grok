@@ -8694,7 +8694,6 @@ mod tests {
                     name: "read_file".to_string(),
                     arguments: r#"{"path": "/foo.txt"}"#.to_string(),
                 },
-                extra_content: None,
             }],
             tool_call_id: None,
             citations: None,

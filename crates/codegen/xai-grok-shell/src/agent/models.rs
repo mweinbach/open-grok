@@ -2010,11 +2010,28 @@ impl ModelsManager {
             .is_some_and(|entry| config::supports_codex_multi_agent_v2(entry.info()))
     }
 
+    /// Whether `model_id` (catalog key or wire slug) accepts image / vision
+    /// input, preferring catalog metadata (`accepts_images`,
+    /// `input_modalities`, `codex_model.input_modalities`) over the slug
+    /// fallback.
+    pub fn model_accepts_images(&self, model_id: &str) -> bool {
+        let catalog = self.inner.catalog.read();
+        if let Some((key, entry)) = catalog.models.get_key_value(model_id).or_else(|| {
+            catalog
+                .models
+                .iter()
+                .find(|(_, entry)| entry.info().model == model_id)
+        }) {
+            return entry.info().accepts_images(key);
+        }
+        crate::model_image_input::model_accepts_images(model_id)
+    }
+
     pub fn model_supports_freeform_apply_patch(&self, model_id: &str) -> bool {
         let catalog = self.inner.catalog.read();
         config::find_model_by_id(&catalog.models, model_id).is_some_and(|entry| {
             let info = entry.info();
-            info.provider == xai_grok_sampling_types::ModelProvider::Codex
+            info.provider.profile().allows_custom_apply_patch
                 && info.api_backend == xai_grok_sampling_types::ApiBackend::Responses
                 && info.apply_patch_tool_type.as_deref() == Some("freeform")
         })

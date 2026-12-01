@@ -257,13 +257,17 @@ fn render_item_to_digest(out: &mut String, item: &ConversationItem) {
             push_capped(out, "Tool Result", &output.text_content(), TOOL_RESULT_CAP);
         }
         ConversationItem::BackendToolCall(b) => {
-            // CodexRawInput without a cross-provider fallback has no safe
-            // plaintext beyond a placeholder; skip pure placeholders to keep
-            // the digest signal-dense but keep real fallback/compaction text.
-            if let BackendToolKind::CodexRawInput(raw) = &b.kind
-                && raw.cross_provider_fallback.is_none()
-            {
-                return;
+            // Skip invisible turn metadata and opaque raw items that lack a
+            // safe plaintext cross-provider fallback to keep digests dense.
+            match &b.kind {
+                BackendToolKind::ProviderTurnMeta(_) => return,
+                BackendToolKind::CodexRawInput(raw) if raw.cross_provider_fallback.is_none() => {
+                    return;
+                }
+                BackendToolKind::ProviderRawInput(raw) if raw.cross_provider_fallback.is_none() => {
+                    return;
+                }
+                _ => {}
             }
             push_capped(out, "Prior Context", &b.text_summary(), BACKEND_SUMMARY_CAP);
         }

@@ -103,6 +103,7 @@ impl SessionActor {
             hosted_tools,
             model: model.clone(),
             reasoning_effort,
+            provider: sampling_client.provider(),
             backend: sampling_client.api_backend(),
             conv_id: btw_session_id.clone(),
             req_id: format!("xai-btw-{}", uuid::Uuid::new_v4()),
