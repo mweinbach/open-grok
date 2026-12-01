@@ -6368,6 +6368,7 @@ fn resolved_gemini_cached_content(req: &ConversationRequest) -> Option<String> {
 pub fn cached_contents_create_request_from_conversation(
     req: &ConversationRequest,
     ttl: &str,
+    default_model: &str,
 ) -> crate::google_ai_studio::CachedContentsCreateRequest {
     let built = build_google_ai_studio_request(&ConversationRequest {
         cached_content: None,
@@ -6384,7 +6385,12 @@ pub fn cached_contents_create_request_from_conversation(
         json_schema: None,
         ..Default::default()
     });
-    let model = req.model.as_deref().unwrap_or("gemini-3.5-flash");
+    let model = req
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|model| !model.is_empty())
+        .unwrap_or(default_model);
     let model = if model.starts_with("models/") {
         model.to_owned()
     } else {
@@ -6667,13 +6673,22 @@ mod google_ai_studio_tests {
             parameters: serde_json::json!({"type": "object"}),
         }];
         req.prompt_cache_key = Some("session-prefix".into());
-        let created = cached_contents_create_request_from_conversation(&req, "3600s");
+        let created =
+            cached_contents_create_request_from_conversation(&req, "3600s", "gemini-3-flash");
         assert_eq!(created.model, "models/gemini-3.6-flash");
         assert_eq!(created.display_name.as_deref(), Some("session-prefix"));
         assert_eq!(created.ttl.as_deref(), Some("3600s"));
         assert!(created.system_instruction.is_some());
         assert!(created.tools.is_some());
         assert!(!created.contents.is_empty());
+    }
+
+    #[test]
+    fn cached_contents_create_uses_caller_default_model_when_request_omits_it() {
+        let req = ConversationRequest::from_items(vec![ConversationItem::user("hi")]);
+        let created =
+            cached_contents_create_request_from_conversation(&req, "3600s", "gemini-3-flash");
+        assert_eq!(created.model, "models/gemini-3-flash");
     }
 
     #[test]

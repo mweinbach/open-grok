@@ -84,29 +84,59 @@ pub struct ResolvedWebSearchState {
     pub candidates: crate::tools::config::WebSearchCandidates,
     /// True only when the current route can register `web__run`.
     pub standalone_active: bool,
+    current_provider: xai_grok_sampling_types::ModelProvider,
+    supports_backend_search: bool,
 }
 
 impl ResolvedWebSearchState {
+    /// Provisional candidates that each session re-resolves for its own
+    /// provider via [`Self::resolve_active`].
+    pub(crate) fn pending(candidates: crate::tools::config::WebSearchCandidates) -> Self {
+        Self {
+            config: WebSearchConfig::Disabled,
+            candidates,
+            standalone_active: false,
+            current_provider: xai_grok_sampling_types::ModelProvider::default(),
+            supports_backend_search: false,
+        }
+    }
+
     /// State whose active config is resolved for `provider`.
     pub(crate) fn resolved_for(
         candidates: crate::tools::config::WebSearchCandidates,
         sampling_config: &xai_grok_sampler::SamplerConfig,
     ) -> Self {
-        let config = candidates.resolved_config_for(sampling_config.provider);
+        let config = candidates.resolved_config_for_model(
+            sampling_config.provider,
+            sampling_config.supports_backend_search,
+        );
         let standalone_active = standalone_web_search_active(&candidates, sampling_config);
         Self {
             config,
             candidates,
             standalone_active,
+            current_provider: sampling_config.provider,
+            supports_backend_search: sampling_config.supports_backend_search,
         }
     }
 
     /// Re-resolve the active config for `provider` in place.
     pub(crate) fn resolve_active(&mut self, sampling_config: &xai_grok_sampler::SamplerConfig) {
-        self.config = self
-            .candidates
-            .resolved_config_for(sampling_config.provider);
+        self.current_provider = sampling_config.provider;
+        self.supports_backend_search = sampling_config.supports_backend_search;
+        self.config = self.candidates.resolved_config_for_model(
+            sampling_config.provider,
+            sampling_config.supports_backend_search,
+        );
         self.standalone_active = standalone_web_search_active(&self.candidates, sampling_config);
+    }
+
+    fn native_capability_for(&self, provider: xai_grok_sampling_types::ModelProvider) -> bool {
+        if provider == self.current_provider {
+            self.supports_backend_search
+        } else {
+            true
+        }
     }
 
     /// Whether the client `web_search` tool is model-visible for `provider`.
@@ -117,7 +147,8 @@ impl ResolvedWebSearchState {
         provider: xai_grok_sampling_types::ModelProvider,
     ) -> bool {
         !matches!(
-            self.candidates.resolved_config_for(provider),
+            self.candidates
+                .resolved_config_for_model(provider, self.native_capability_for(provider)),
             WebSearchConfig::Disabled
         )
     }
@@ -131,7 +162,10 @@ impl ResolvedWebSearchState {
         self.standalone_active
             || self
                 .candidates
-                .native_hosted_web_search_suppressed(provider)
+                .native_hosted_web_search_suppressed_for_model(
+                    provider,
+                    self.native_capability_for(provider),
+                )
     }
 }
 
@@ -159,8 +193,10 @@ fn standalone_web_search_active(
         && config.provider == xai_grok_sampling_types::ModelProvider::Codex
         && config.api_backend == xai_grok_sampling_types::ApiBackend::Responses
         && config.supports_standalone_web_search
-        && candidates.effective_source_for(crate::tools::config::WebSearchSourceTarget::Codex)
-            == crate::tools::config::WebSearchSource::Native
+        && candidates.effective_source_for_model(
+            crate::tools::config::WebSearchSourceTarget::Codex,
+            config.supports_backend_search,
+        ) == crate::tools::config::WebSearchSource::Native
 }
 /// The live memory-v2 file-access policy shared by spawn, the `/memory` toggle, and rebuilds.
 /// The lock never escapes: readers get a clone, writers replace the value.
@@ -1157,6 +1193,41 @@ mod tests {
         assert!(
             !perplexity_without_key.native_hosted_web_search_suppressed(ModelProvider::DeepSeek)
         );
+    }
+
+    /// DeepSeek V4 Pro has no hosted search. Native would otherwise mean no
+    /// client tool either; fall back to xAI when that candidate is available.
+    #[test]
+    fn deepseek_without_backend_search_falls_back_to_xai_client() {
+        let native_candidates = candidates(
+            xai_enabled_config(),
+            None,
+            WebSearchSourceConfig::default(),
+            false,
+            true,
+        );
+        let pro = ResolvedWebSearchState::resolved_for(
+            native_candidates.clone(),
+            &xai_grok_sampler::SamplerConfig {
+                provider: ModelProvider::DeepSeek,
+                supports_backend_search: false,
+                ..Default::default()
+            },
+        );
+        assert!(pro.allowed_for_provider(ModelProvider::DeepSeek));
+        assert!(pro.native_hosted_web_search_suppressed(ModelProvider::DeepSeek));
+        assert!(!pro.allowed_for_provider(ModelProvider::Gemini));
+
+        let flash = ResolvedWebSearchState::resolved_for(
+            native_candidates,
+            &xai_grok_sampler::SamplerConfig {
+                provider: ModelProvider::DeepSeek,
+                supports_backend_search: true,
+                ..Default::default()
+            },
+        );
+        assert!(!flash.allowed_for_provider(ModelProvider::DeepSeek));
+        assert!(!flash.native_hosted_web_search_suppressed(ModelProvider::DeepSeek));
     }
 
     /// Legacy rule preserved: an explicitly configured web-search model

@@ -3006,11 +3006,9 @@ impl acp::Agent for MvpAgent {
                 // The active config is provisional here; each session
                 // re-resolves it for its own provider when applying the
                 // reload (`resolve_active` in the session handler).
-                let state = crate::session::agent_rebuild::ResolvedWebSearchState {
-                    config: xai_grok_tools::implementations::WebSearchConfig::Disabled,
-                    candidates: prepared.candidates,
-                    standalone_active: false,
-                };
+                let state = crate::session::agent_rebuild::ResolvedWebSearchState::pending(
+                    prepared.candidates,
+                );
                 let mut sessions = Vec::new();
                 self.for_each_resident(|session_id, handle| {
                     sessions.push((session_id.clone(), handle.cmd_tx.clone()));
