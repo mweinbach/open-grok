@@ -1824,6 +1824,7 @@ async fn cancel_with_dangling_tool_call_skips_interrupt_reminder() {
                     id: "call-1".into(),
                     name: "run_terminal_cmd".into(),
                     arguments: "{}".into(),
+                    thought_signature: None,
                 }]),
             );
             *actor
@@ -3385,6 +3386,7 @@ async fn send_now_answers_blocking_spawn_with_background_notice() {
                     id: "call-1".into(),
                     name: "spawn_subagent".into(),
                     arguments: "{}".into(),
+                    thought_signature: None,
                 }]),
             );
             *actor

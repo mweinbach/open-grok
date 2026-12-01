@@ -193,6 +193,7 @@ fn xai_function_exec_history_request() -> ConversationRequest {
             id: "call-xai-exec".into(),
             name: "exec".into(),
             arguments: r#"{"source":"return 42"}"#.into(),
+            thought_signature: None,
         }]),
         ConversationItem::custom_tool_output(
             CustomToolOutputItem::text("call-xai-exec", "progress").with_name("exec"),

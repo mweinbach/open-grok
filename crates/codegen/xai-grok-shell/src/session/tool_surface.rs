@@ -352,6 +352,7 @@ impl EffectiveToolSurface {
                 name: call.name.clone(),
                 arguments: serde_json::json!({"patch": call.arguments.as_ref()}).to_string(),
             },
+            extra_content: None,
         })
     }
 
@@ -1086,6 +1087,7 @@ mod tests {
             id: std::sync::Arc::from("call-function"),
             name: "exec".to_string(),
             arguments: std::sync::Arc::from(r#"{"source":"text('function')"}"#),
+            thought_signature: None,
         };
         assert_eq!(
             code_mode_exec_source(&function, Some(CodeModeTransport::FunctionEnvelope)).unwrap(),

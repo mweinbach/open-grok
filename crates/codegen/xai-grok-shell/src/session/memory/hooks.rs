@@ -1221,6 +1221,7 @@ mod tests {
                 id: call_id.into(),
                 name: "run_terminal_command".to_owned(),
                 arguments: serde_json::json!({ "command": command }).to_string().into(),
+                thought_signature: None,
             }]),
             ConversationItem::tool_result(call_id, output),
         ]
@@ -2344,6 +2345,7 @@ mod tests {
                 id: "fake-failure-call".into(),
                 name: "exec".to_owned(),
                 arguments: serde_json::json!({ "source": source }).to_string().into(),
+                thought_signature: None,
             }]),
             ConversationItem::tool_result(
                 "fake-failure-call",
@@ -2372,6 +2374,7 @@ mod tests {
                 })
                 .to_string()
                 .into(),
+                thought_signature: None,
             }])
         };
         let conversation = vec![
@@ -2540,6 +2543,7 @@ mod tests {
             arguments: serde_json::json!({ "command": resumed_command })
                 .to_string()
                 .into(),
+            thought_signature: None,
         }]));
         let prior_results =
             crate::session::memory_state::SessionMemory::collect_prior_tool_result_ids(

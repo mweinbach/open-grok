@@ -69,6 +69,7 @@ async fn prepare(actor: &SessionActor, name: &str, arguments: &str) -> PreparedT
         id: "call-1".to_owned(),
         kind: "function".to_owned(),
         function: crate::sampling::types::ToolCallFunction::new(name, arguments),
+        extra_content: None,
     };
     let mut deferred = Vec::new();
     match tokio::time::timeout(

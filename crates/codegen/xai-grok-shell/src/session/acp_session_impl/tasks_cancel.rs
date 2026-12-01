@@ -1004,6 +1004,7 @@ mod backgrounded_command_tests {
                         id: "direct-call".into(),
                         name: "run_terminal_command".into(),
                         arguments: "{}".into(),
+                        thought_signature: None,
                     },
                 ]));
                 chat.repair_dangling_after_harness_halt("user_cancel", HashMap::new());

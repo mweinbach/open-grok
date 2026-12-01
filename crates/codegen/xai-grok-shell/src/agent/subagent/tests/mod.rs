@@ -12,6 +12,8 @@ fn native_fork_turn_limit_keeps_system_head_and_a_clean_recent_tail() {
         ConversationItem::user("third"),
         ConversationItem::assistant_tool_calls(vec![xai_grok_sampling_types::ToolCall {
             id: "pending-spawn".into(), name: "spawn_agent".into(), arguments: "{}".into(),
+            thought_signature: None,
+
         }]),
     ];
     let selected = select_native_fork_turns(items, Some(2));
@@ -1228,6 +1230,8 @@ fn verbatim_fork_incomplete_tail_trims_to_clean_boundary() {
                     id: "tc1".into(),
                     name: "bash".into(),
                     arguments: "{}".into(),
+                    thought_signature: None,
+
                 }],
                 model_id: None,
                 model_fingerprint: None,
@@ -1326,6 +1330,8 @@ fn verbatim_fork_empty_after_filter_fails_open_to_new() {
             id: "tc1".into(),
             name: "bash".into(),
             arguments: "{}".into(),
+            thought_signature: None,
+
         }],
         model_id: None,
         model_fingerprint: None,
@@ -1418,6 +1424,8 @@ fn verbatim_fork_trims_dangling_mid_turn_tail() {
             id: id.into(),
             name: name.into(),
             arguments: "{}".into(),
+            thought_signature: None,
+
         }])
     };
     let items = vec![
@@ -1462,11 +1470,15 @@ fn verbatim_fork_trims_dangling_mid_turn_tail() {
                 id: "call-a".into(),
                 name: "read_file".into(),
                 arguments: "{}".into(),
+                thought_signature: None,
+
             },
             ToolCall {
                 id: "call-b".into(),
                 name: "read_file".into(),
                 arguments: "{}".into(),
+                thought_signature: None,
+
             },
         ]),
         ConversationItem::ToolResult(ToolResultItem {

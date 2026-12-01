@@ -126,6 +126,7 @@ async fn build_session_info_used_reflects_recorded_response() {
                     id: "call-1".into(),
                     name: "read_file".into(),
                     arguments: "{}".into(),
+                    thought_signature: None,
                 }]),
             );
             actor

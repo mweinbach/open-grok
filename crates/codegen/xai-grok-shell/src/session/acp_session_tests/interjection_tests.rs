@@ -93,6 +93,7 @@ fn seed_read_result(chat: &xai_chat_state::ChatStateHandle, content: &str) {
             id: "call-1".into(),
             name: "read_file".into(),
             arguments: "{}".into(),
+            thought_signature: None,
         },
     ]));
     chat.push_tool_result(ConversationItem::tool_result("call-1", content));

@@ -1259,6 +1259,7 @@ mod tests {
             id: "call_1".into(),
             name: "do_thing".into(),
             arguments: arguments.into(),
+            thought_signature: None,
         }];
         event
     }

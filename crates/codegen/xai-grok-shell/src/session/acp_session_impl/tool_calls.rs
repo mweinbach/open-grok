@@ -1578,6 +1578,7 @@ impl SessionActor {
                 name: tool_name.clone(),
                 arguments,
             },
+            extra_content: None,
         };
 
         let mut deferred_followups = Vec::new();
@@ -4962,6 +4963,7 @@ mod exit_plan_tail_predicate_tests {
             id: format!("call_{name}"),
             kind: "function".into(),
             function: crate::sampling::types::ToolCallFunction::new(name, args),
+            extra_content: None,
         }
     }
     /// Wire name does not matter — only [`ToolKind::ExitPlan`].
@@ -5297,6 +5299,7 @@ mod plan_mode_edit_gate_tests {
                         "apply_patch",
                         serde_json::json!({"patch":patch}).to_string(),
                     ),
+                    extra_content: None,
                 };
                 let mut deferred = Vec::new();
                 assert!(
@@ -5604,6 +5607,7 @@ mod plan_mode_edit_gate_tests {
                         "apply_patch",
                         serde_json::json!({"patch":patch}).to_string(),
                     ),
+                    extra_content: None,
                 };
                 let mut deferred = Vec::new();
                 let prepared = actor

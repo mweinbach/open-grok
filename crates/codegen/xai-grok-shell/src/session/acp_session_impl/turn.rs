@@ -4338,6 +4338,7 @@ impl SessionActor {
                         name: call.name,
                         arguments: call.arguments.as_ref().to_owned(),
                     },
+                    extra_content: None,
                 });
             }
             if !direct_tool_calls.is_empty() {
@@ -5045,6 +5046,7 @@ mod experience_replanning_tests {
             id: tool_call_id.into(),
             name: tool_name.to_owned(),
             arguments: "{}".into(),
+            thought_signature: None,
         }])
     }
 
@@ -5618,6 +5620,7 @@ mod identical_tool_call_run_tests {
             id: "id".into(),
             name: name.to_string(),
             arguments: arguments.into(),
+            thought_signature: None,
         };
         assert_eq!(
             step_signature(&[call("read_file", r#"{"path":"a","limit":10}"#)]),
@@ -5883,6 +5886,7 @@ mod last_sample_span_tests {
                     id: "call-1".into(),
                     name: "bash".to_string(),
                     arguments: "{}".into(),
+                    thought_signature: None,
                 }])
             } else {
                 ConversationItem::assistant("")

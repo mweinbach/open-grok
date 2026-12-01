@@ -425,6 +425,7 @@ mod tests {
                 id: "tc-1".into(),
                 name: "bash".to_string(),
                 arguments: json!({"command": "ls -la"}).to_string().into(),
+                thought_signature: None,
             }];
         }
         let items = vec![user("list files"), a, tool_result("total 42\nfile.txt")];
