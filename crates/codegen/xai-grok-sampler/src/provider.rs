@@ -512,6 +512,63 @@ impl ProviderAdapter for DeepSeekProvider {
         ) {
             request.response_format = Some(xai_grok_sampling_types::rs::ResponseFormat::JsonObject);
         }
+        apply_deepseek_chat_thinking_contract(request);
+    }
+}
+
+/// DeepSeek Chat Completions documents the effort set none/low/high/max.
+fn normalize_deepseek_effort(effort: ReasoningEffort) -> ReasoningEffort {
+    match effort {
+        ReasoningEffort::None => ReasoningEffort::None,
+        ReasoningEffort::Minimal | ReasoningEffort::Low => ReasoningEffort::Low,
+        ReasoningEffort::Medium | ReasoningEffort::High | ReasoningEffort::Xhigh => {
+            ReasoningEffort::High
+        }
+        ReasoningEffort::Max | ReasoningEffort::Ultra => ReasoningEffort::Max,
+    }
+}
+
+/// Thinking-mode wire rules for DeepSeek Chat Completions:
+///
+/// - A forced `tool_choice` (`required` or a named function) is HTTP 400 while
+///   thinking is on, so thinking is switched off for that request (`thinking`
+///   wins over `reasoning_effort` on DeepSeek, so both are set).
+/// - With tools in thinking mode, every prior assistant turn must carry
+///   `reasoning_content`; turns that lack it (cross-provider history,
+///   synthetic backend-tool summaries) get an empty string.
+fn apply_deepseek_chat_thinking_contract(request: &mut ChatCompletionRequest) {
+    use xai_grok_sampling_types::{ChatThinkingType, Role, ToolChoice};
+
+    request.reasoning_effort = request.reasoning_effort.map(normalize_deepseek_effort);
+    let forced_tool_choice = match request.tool_choice.as_ref() {
+        Some(ToolChoice::Function { .. }) => true,
+        Some(ToolChoice::Preset(preset)) => preset.eq_ignore_ascii_case("required"),
+        None => false,
+    };
+    if forced_tool_choice {
+        request.reasoning_effort = Some(ReasoningEffort::None);
+        request.thinking = Some(ChatThinkingMode {
+            thinking_type: ChatThinkingType::Disabled,
+            clear_thinking: None,
+        });
+        return;
+    }
+    let thinking_disabled = request.reasoning_effort == Some(ReasoningEffort::None)
+        || request
+            .thinking
+            .as_ref()
+            .is_some_and(|mode| mode.thinking_type == ChatThinkingType::Disabled);
+    let has_tools = request
+        .tools
+        .as_ref()
+        .is_some_and(|tools| !tools.is_empty());
+    if thinking_disabled || !has_tools {
+        return;
+    }
+    for message in &mut request.messages {
+        if message.role == Role::Assistant && message.reasoning_content.is_none() {
+            message.reasoning_content = Some(String::new());
+        }
     }
 }
 
@@ -565,6 +622,29 @@ impl ProviderAdapter for WaferProvider {
         request.service_tier = None;
         for message in &mut request.messages {
             message.model_id = None;
+        }
+        // Wafer's documented effort set is none/low/medium/high/xhigh/max;
+        // fold Open Grok's extra tiers onto it.
+        request.reasoning_effort = request.reasoning_effort.map(|effort| match effort {
+            ReasoningEffort::Minimal => ReasoningEffort::Low,
+            ReasoningEffort::Ultra => ReasoningEffort::Max,
+            other => other,
+        });
+        // Thinking-mode tool loops expect `reasoning_content` on replayed
+        // assistant tool-call turns (e.g. after a mid-session switch from a
+        // non-reasoning model). Never backfill when reasoning is off.
+        if request
+            .reasoning_effort
+            .is_some_and(|effort| effort != ReasoningEffort::None)
+        {
+            for message in &mut request.messages {
+                if message.role == xai_grok_sampling_types::Role::Assistant
+                    && !message.tool_calls.is_empty()
+                    && message.reasoning_content.is_none()
+                {
+                    message.reasoning_content = Some(String::new());
+                }
+            }
         }
     }
 }
@@ -3333,6 +3413,71 @@ mod tests {
         assert_eq!(request.top_p, None);
         assert_eq!(request.frequency_penalty, None);
         assert_eq!(request.presence_penalty, None);
+    }
+
+    fn deepseek_tool_request() -> ChatCompletionRequest {
+        use xai_grok_sampling_types::types::{ChatRequestMessage, ToolDefinition};
+        ChatCompletionRequest::new(
+            "deepseek-v4-pro",
+            vec![
+                ChatRequestMessage::user("hi"),
+                ChatRequestMessage::assistant("prior answer", "other-provider-model", None),
+            ],
+        )
+        .with_tools(vec![ToolDefinition::function(
+            "lookup",
+            Some("Look something up"),
+            serde_json::json!({"type": "object", "properties": {}}),
+        )])
+    }
+
+    #[test]
+    fn wafer_normalizes_effort_and_backfills_tool_turn_reasoning() {
+        use xai_grok_sampling_types::types::{ChatRequestMessage, ToolCallRequest};
+        let mut tool_turn = ChatRequestMessage::assistant("", "other-model", None);
+        tool_turn.tool_calls = vec![ToolCallRequest::function("lookup", "{}").with_id("call_1")];
+        let plain_turn = ChatRequestMessage::assistant("text", "other-model", None);
+        let mut request =
+            ChatCompletionRequest::new("GLM-5.3", vec![tool_turn.clone(), plain_turn.clone()]);
+        request.reasoning_effort = Some(ReasoningEffort::Ultra);
+        provider_adapter(ModelProvider::Wafer).sanitize_chat_request(&mut request);
+        assert_eq!(request.reasoning_effort, Some(ReasoningEffort::Max));
+        assert_eq!(request.messages[0].reasoning_content.as_deref(), Some(""));
+        assert!(request.messages[1].reasoning_content.is_none());
+
+        let mut request = ChatCompletionRequest::new("GLM-5.3", vec![tool_turn]);
+        request.reasoning_effort = Some(ReasoningEffort::None);
+        provider_adapter(ModelProvider::Wafer).sanitize_chat_request(&mut request);
+        assert!(request.messages[0].reasoning_content.is_none());
+    }
+
+    #[test]
+    fn deepseek_thinking_with_tools_backfills_reasoning_content() {
+        let mut request = deepseek_tool_request();
+        request.reasoning_effort = Some(ReasoningEffort::Xhigh);
+        provider_adapter(ModelProvider::DeepSeek).sanitize_chat_request(&mut request);
+        assert_eq!(request.reasoning_effort, Some(ReasoningEffort::High));
+        assert_eq!(
+            request.messages[1].reasoning_content.as_deref(),
+            Some(""),
+            "assistant turns need reasoning_content in thinking mode with tools"
+        );
+        assert!(request.messages[0].reasoning_content.is_none());
+    }
+
+    #[test]
+    fn deepseek_forced_tool_choice_disables_thinking() {
+        use xai_grok_sampling_types::{ChatThinkingType, ToolChoice};
+        let mut request = deepseek_tool_request();
+        request.reasoning_effort = Some(ReasoningEffort::Max);
+        request.tool_choice = Some(ToolChoice::Preset("required".to_owned()));
+        provider_adapter(ModelProvider::DeepSeek).sanitize_chat_request(&mut request);
+        assert_eq!(request.reasoning_effort, Some(ReasoningEffort::None));
+        assert_eq!(
+            request.thinking.as_ref().map(|mode| mode.thinking_type),
+            Some(ChatThinkingType::Disabled)
+        );
+        assert!(request.messages[1].reasoning_content.is_none());
     }
 
     #[test]
