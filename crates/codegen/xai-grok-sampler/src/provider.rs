@@ -59,6 +59,10 @@ pub struct ResponsesRequestPolicy {
     pub codex_permissions: Option<CodexPermissions>,
     pub session_id: Option<String>,
     pub turn_id: Option<String>,
+    /// Catalog/request service-tier id. Used to JSON-patch `ultrafast`.
+    pub service_tier: Option<String>,
+    /// When true, Codex emits `prompt_cache_options` `{mode:implicit,ttl:30m}`.
+    pub emit_prompt_cache_options: bool,
 }
 
 /// Request metadata available to providers that use the xAI proxy contract.
@@ -263,6 +267,7 @@ pub trait ProviderAdapter: std::fmt::Debug + Send + Sync {
     /// policy.
     fn sanitize_chat_request(&self, request: &mut ChatCompletionRequest) {
         self.apply_shared_chat_cache_policy(request);
+        request.plugins = None;
     }
 
     fn patch_responses_request(&self, request_body: &mut Value, policy: ResponsesRequestPolicy) {
@@ -732,6 +737,11 @@ impl ProviderAdapter for OpenRouterProvider {
                 message.reasoning_content = None;
             }
         }
+        apply_openrouter_deferred_tools(request);
+    }
+
+    fn patch_responses_request(&self, request_body: &mut Value, _policy: ResponsesRequestPolicy) {
+        patch_openrouter_responses_request(request_body);
     }
 }
 
@@ -751,6 +761,7 @@ impl ProviderAdapter for CustomProvider {
         request.reasoning = None;
         request.tool_stream = None;
         request.reasoning_effort = None;
+        request.plugins = None;
         for message in &mut request.messages {
             message.model_id = None;
             message.reasoning = None;
@@ -1093,6 +1104,20 @@ fn patch_codex_responses_request(request_body: &mut Value, policy: ResponsesRequ
             text.entry("verbosity")
                 .or_insert_with(|| Value::String(verbosity.to_owned()));
         }
+    }
+
+    if let Some(tier) = policy
+        .service_tier
+        .as_deref()
+        .and_then(xai_grok_sampling_types::service_tier_wire_value)
+    {
+        request_body["service_tier"] = Value::String(tier.to_owned());
+    }
+    if policy.emit_prompt_cache_options {
+        request_body["prompt_cache_options"] = serde_json::json!({
+            "mode": "implicit",
+            "ttl": "30m",
+        });
     }
 
     if !policy.multi_agent_v2 {
@@ -1546,6 +1571,120 @@ fn openai_responses_effort(effort: ReasoningEffort) -> Option<&'static str> {
     }
 }
 
+/// OpenRouter Responses is OpenAI-shaped but **not** Custom BYO: keep
+/// `prompt_cache_key`, pin `store: false`, and drop continuity fields.
+fn patch_openrouter_responses_request(request_body: &mut Value) {
+    if let Some(body) = request_body.as_object_mut() {
+        body.insert("store".to_owned(), Value::Bool(false));
+        for field in ["previous_response_id", "background", "conversation"] {
+            body.remove(field);
+        }
+    }
+    apply_openrouter_deferred_tools_json(request_body);
+}
+
+fn apply_openrouter_deferred_tools(request: &mut ChatCompletionRequest) {
+    let has_tool_search = request
+        .extra_tool_entries
+        .iter()
+        .any(|entry| entry.get("type").and_then(Value::as_str) == Some("openrouter:tool_search"));
+    if !has_tool_search {
+        return;
+    }
+    let Some(tools) = request.tools.as_mut() else {
+        return;
+    };
+    if tools.len() <= 8 {
+        return;
+    }
+    for tool in tools.iter_mut() {
+        if openrouter_keeps_tool_loaded(&tool.function.name) {
+            tool.function.defer_loading = None;
+        } else {
+            tool.function.defer_loading = Some(true);
+        }
+    }
+}
+
+fn openrouter_keeps_tool_loaded(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "bash"
+            | "grep"
+            | "read"
+            | "read_file"
+            | "edit"
+            | "search_replace"
+            | "glob"
+            | "list_dir"
+            | "exec"
+            | "wait"
+    ) || lower.contains("tool_search")
+        || lower.ends_with("_search")
+}
+
+fn apply_openrouter_deferred_tools_json(request_body: &mut Value) {
+    let Some(tools) = request_body.get_mut("tools").and_then(Value::as_array_mut) else {
+        return;
+    };
+    let has_tool_search = tools
+        .iter()
+        .any(|tool| tool.get("type").and_then(Value::as_str) == Some("openrouter:tool_search"));
+    if !has_tool_search {
+        return;
+    }
+    let function_count = tools
+        .iter()
+        .filter(|tool| {
+            matches!(
+                tool.get("type").and_then(Value::as_str),
+                Some("function") | None
+            )
+        })
+        .count();
+    if function_count <= 8 {
+        return;
+    }
+    for tool in tools.iter_mut() {
+        let ty = tool
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        if ty == "openrouter:tool_search" {
+            continue;
+        }
+        let name = tool
+            .get("name")
+            .and_then(Value::as_str)
+            .or_else(|| {
+                tool.get("function")
+                    .and_then(Value::as_object)
+                    .and_then(|function| function.get("name"))
+                    .and_then(Value::as_str)
+            })
+            .unwrap_or("")
+            .to_owned();
+        if openrouter_keeps_tool_loaded(&name) {
+            if let Some(object) = tool.as_object_mut() {
+                object.remove("defer_loading");
+                if let Some(function) = object.get_mut("function").and_then(Value::as_object_mut) {
+                    function.remove("defer_loading");
+                }
+            }
+            continue;
+        }
+        if let Some(object) = tool.as_object_mut() {
+            if let Some(function) = object.get_mut("function").and_then(Value::as_object_mut) {
+                function.insert("defer_loading".to_owned(), Value::Bool(true));
+            } else if ty == "function" || object.get("name").is_some() {
+                object.insert("defer_loading".to_owned(), Value::Bool(true));
+            }
+        }
+    }
+}
+
 /// Shape a Responses request for a user-supplied endpoint that speaks the
 /// vanilla OpenAI Responses protocol.
 ///
@@ -1574,6 +1713,8 @@ fn patch_openai_responses_request(request_body: &mut Value, policy: ResponsesReq
         "service_tier",
         "stream_options",
         "truncation",
+        "plugins",
+        "prompt_cache_options",
     ] {
         body.remove(field);
     }
@@ -2223,6 +2364,11 @@ mod tests {
                     assert_eq!(request["input"], original["input"]);
                     assert_eq!(request["reasoning"]["effort"], "high");
                     assert!(request["reasoning"].get("summary").is_none());
+                }
+                ModelProvider::OpenRouter => {
+                    assert_eq!(request["store"], false);
+                    assert_eq!(request["input"], original["input"]);
+                    assert_eq!(request["reasoning"], original["reasoning"]);
                 }
                 _ => assert_eq!(request, original),
             }
@@ -3216,5 +3362,88 @@ mod tests {
         assert!(request.reasoning_effort.is_none());
         let wire = serde_json::to_value(&request).expect("serializes");
         assert!(wire.get("reasoning_effort").is_none());
+    }
+
+    #[test]
+    fn openrouter_responses_keeps_prompt_cache_key_and_pins_store_false() {
+        let mut request = serde_json::json!({
+            "input": [{"type": "message", "role": "user", "content": "hi"}],
+            "prompt_cache_key": "session-identity",
+            "previous_response_id": "resp_1",
+            "background": true,
+            "conversation": "conv_1",
+            "store": true,
+        });
+        provider_adapter(ModelProvider::OpenRouter)
+            .patch_responses_request(&mut request, ResponsesRequestPolicy::default());
+        assert_eq!(request["store"], false);
+        assert_eq!(request["prompt_cache_key"], "session-identity");
+        assert!(request.get("previous_response_id").is_none());
+        assert!(request.get("background").is_none());
+        assert!(request.get("conversation").is_none());
+    }
+
+    #[test]
+    fn openrouter_defers_non_core_function_tools_when_tool_search_is_present() {
+        use xai_grok_sampling_types::types::ToolDefinition;
+
+        let mut tools = vec![
+            ToolDefinition::function(
+                "bash",
+                None::<String>,
+                serde_json::json!({"type": "object"}),
+            ),
+            ToolDefinition::function(
+                "read",
+                None::<String>,
+                serde_json::json!({"type": "object"}),
+            ),
+        ];
+        for i in 0..8 {
+            tools.push(ToolDefinition::function(
+                format!("extra_{i}"),
+                None::<String>,
+                serde_json::json!({"type": "object"}),
+            ));
+        }
+        let mut request = ChatCompletionRequest::new("openrouter/test", Vec::new());
+        request.tools = Some(tools);
+        request.extra_tool_entries = vec![serde_json::json!({ "type": "openrouter:tool_search" })];
+        provider_adapter(ModelProvider::OpenRouter).sanitize_chat_request(&mut request);
+        let tools = request.tools.as_ref().unwrap();
+        assert_eq!(
+            tools
+                .iter()
+                .find(|t| t.function.name == "bash")
+                .unwrap()
+                .function
+                .defer_loading,
+            None
+        );
+        assert_eq!(
+            tools
+                .iter()
+                .find(|t| t.function.name == "extra_0")
+                .unwrap()
+                .function
+                .defer_loading,
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn codex_ultrafast_and_prompt_cache_options_are_json_patched() {
+        let mut request = base_request();
+        provider_adapter(ModelProvider::Codex).patch_responses_request(
+            &mut request,
+            ResponsesRequestPolicy {
+                service_tier: Some("ultrafast".to_owned()),
+                emit_prompt_cache_options: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(request["service_tier"], "ultrafast");
+        assert_eq!(request["prompt_cache_options"]["mode"], "implicit");
+        assert_eq!(request["prompt_cache_options"]["ttl"], "30m");
     }
 }

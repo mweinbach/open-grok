@@ -850,6 +850,7 @@ fn retain_codex_compact_request_fields(request_body: &mut serde_json::Value) -> 
                 | "reasoning"
                 | "service_tier"
                 | "prompt_cache_key"
+                | "prompt_cache_options"
                 | "text"
                 | "client_metadata"
         )
@@ -880,6 +881,7 @@ fn retain_codex_remote_compaction_v2_request_fields(
                 | "reasoning"
                 | "service_tier"
                 | "prompt_cache_key"
+                | "prompt_cache_options"
                 | "text"
                 | "include"
                 | "store"
@@ -989,6 +991,13 @@ fn splice_extra_tool_entries(
     } else {
         request_body["tools"] = serde_json::Value::Array(entries);
     }
+}
+
+fn splice_plugins(request_body: &mut serde_json::Value, plugins: Vec<serde_json::Value>) {
+    if plugins.is_empty() {
+        return;
+    }
+    request_body["plugins"] = serde_json::Value::Array(plugins);
 }
 
 fn extract_retry_after(headers: &reqwest::header::HeaderMap) -> Option<u64> {
@@ -1943,6 +1952,73 @@ impl SamplingClient {
         format!("{base}/{model_path}")
     }
 
+    fn google_cached_contents_endpoint(&self) -> String {
+        let base = self.base_url.trim_end_matches('/');
+        let base = base
+            .strip_suffix("/openai")
+            .unwrap_or(base)
+            .trim_end_matches('/');
+        format!("{base}/cachedContents")
+    }
+
+    /// Create an explicit Gemini `cachedContents` resource (2.5 / 3 only).
+    pub async fn create_google_cached_content(
+        &self,
+        request: ConversationRequest,
+        ttl: &str,
+    ) -> Result<xai_grok_sampling_types::google_ai_studio::CachedContent> {
+        let model = request
+            .model
+            .as_deref()
+            .unwrap_or(self.defaults.model.as_str());
+        if !xai_grok_sampling_types::google_ai_studio::gemini_supports_explicit_cache(Some(model)) {
+            return Err(SamplingError::InvalidConfiguration(
+                "Gemini 4 does not support explicit cachedContents",
+            ));
+        }
+        let url = self.google_cached_contents_endpoint();
+        let body =
+            xai_grok_sampling_types::conversation::cached_contents_create_request_from_conversation(
+                &request, ttl,
+            );
+        let SentRequest {
+            builder,
+            sent_bearer,
+        } = self.post(&url);
+        let response = builder.json(&body).send().await.map_err(|e| {
+            tracing::debug!("HTTP request failed: {}", e);
+            e
+        })?;
+        let status = response.status();
+        let model_metadata = extract_model_metadata(response.headers());
+        let retry_after_secs = extract_retry_after(response.headers());
+        let should_retry = extract_should_retry(response.headers());
+        if status == reqwest::StatusCode::UNAUTHORIZED {
+            self.record_401_attribution(
+                crate::attribution::SamplingConsumer::GoogleAiStudio,
+                sent_bearer.as_deref(),
+            );
+            let bytes = response.bytes().await.unwrap_or_default();
+            let server_message = user_facing_api_error_message(status, bytes.as_ref());
+            return Err(auth_rejected(
+                format!("Unauthorized (401) from {url}: {server_message}"),
+                sent_bearer.as_deref(),
+            ));
+        }
+        let bytes = response.bytes().await?;
+        if !status.is_success() {
+            return Err(SamplingError::Api {
+                status,
+                message: user_facing_api_error_message(status, bytes.as_ref()),
+                model_metadata,
+                retry_after_secs,
+                should_retry,
+                error_code: parse_error_code(bytes.as_ref()),
+            });
+        }
+        serde_json::from_slice(&bytes).map_err(SamplingError::Serialization)
+    }
+
     async fn acquire_provider_request_permit(&self) -> Option<OwnedSemaphorePermit> {
         acquire_provider_request_permit_from(self.defaults.provider, fireworks_request_gate()).await
     }
@@ -2058,6 +2134,7 @@ impl SamplingClient {
         // not grant gateway-specific wire capabilities.
         if self.defaults.provider != ModelProvider::OpenRouter {
             request.reasoning = None;
+            request.plugins = None;
             for message in &mut request.messages {
                 message.reasoning = None;
             }
@@ -2165,6 +2242,7 @@ impl SamplingClient {
         } = self.post(self.endpoint("chat/completions"));
         let mut body = serde_json::to_value(&payload).map_err(SamplingError::Serialization)?;
         splice_extra_tool_entries(&mut body, extra_tool_entries);
+        splice_plugins(&mut body, payload.plugins.clone().unwrap_or_default());
         let http_request = self
             .provider_adapter
             .apply_request_headers(builder, grok_headers)
@@ -2235,6 +2313,7 @@ impl SamplingClient {
         let mut body =
             serde_json::to_value(&streaming_request).map_err(SamplingError::Serialization)?;
         splice_extra_tool_entries(&mut body, extra_tool_entries);
+        splice_plugins(&mut body, payload.plugins.clone().unwrap_or_default());
         let http_request = self
             .provider_adapter
             .apply_request_headers(builder, grok_headers)
@@ -2445,6 +2524,9 @@ impl SamplingClient {
                 codex_permissions: self.defaults.codex_permissions.clone(),
                 session_id: request.x_grok_session_id.clone(),
                 turn_id: request.x_grok_turn_idx.clone(),
+                service_tier: request.service_tier.clone(),
+                emit_prompt_cache_options: self.defaults.provider == ModelProvider::Codex
+                    || request.prompt_cache_options.is_some(),
             },
         );
         if remote_v2 {
@@ -2828,6 +2910,7 @@ impl SamplingClient {
         })?;
         let extra_tool_entries = std::mem::take(&mut request.extra_tool_entries);
         splice_extra_tool_entries(&mut request_body, extra_tool_entries);
+        splice_plugins(&mut request_body, std::mem::take(&mut request.plugins));
         let native_multi_agent = has_native_multi_agent_tools(&request_body);
         // async-openai's ReasoningTextContent struct omits the `type`
         // discriminator that the Responses API requires on input. Patch
@@ -2866,6 +2949,9 @@ impl SamplingClient {
                 codex_permissions: self.defaults.codex_permissions.clone(),
                 session_id: request.x_grok_session_id.clone(),
                 turn_id: request.x_grok_turn_idx.clone(),
+                service_tier: request.service_tier.clone(),
+                emit_prompt_cache_options: self.defaults.provider == ModelProvider::Codex
+                    || request.emit_prompt_cache_options,
             },
         );
         validate_responses_wire_body_for_provider(&request_body, self.defaults.provider)?;
@@ -3037,6 +3123,7 @@ impl SamplingClient {
             request_body["stream_tool_calls"] = serde_json::json!(true);
         }
         splice_extra_tool_entries(&mut request_body, extra_tool_entries);
+        splice_plugins(&mut request_body, std::mem::take(&mut request.plugins));
         let native_multi_agent = has_native_multi_agent_tools(&request_body);
         xai_grok_sampling_types::patch_reasoning_text_types(&mut request_body);
         xai_grok_sampling_types::strip_sentinel_web_search_actions(&mut request_body);
@@ -3071,6 +3158,9 @@ impl SamplingClient {
                 codex_permissions: self.defaults.codex_permissions.clone(),
                 session_id: request.x_grok_session_id.clone(),
                 turn_id: request.x_grok_turn_idx.clone(),
+                service_tier: request.service_tier.clone(),
+                emit_prompt_cache_options: self.defaults.provider == ModelProvider::Codex
+                    || request.emit_prompt_cache_options,
             },
         );
         validate_responses_wire_body_for_provider(&request_body, self.defaults.provider)?;
@@ -3935,6 +4025,11 @@ impl SamplingClient {
         wrapper.x_grok_transient_retry = x_grok_transient_retry;
         wrapper.x_grok_agent_id = x_grok_agent_id;
         wrapper.extra_tool_entries = extra_tools;
+        wrapper.plugins =
+            xai_grok_sampling_types::openrouter_plugins_for_request(&request).unwrap_or_default();
+        wrapper.service_tier = request.service_tier.clone();
+        wrapper.emit_prompt_cache_options = self.defaults.provider == ModelProvider::Codex
+            || request.prompt_cache_options.is_some();
         wrapper.named_custom_tool_outputs = named_custom_tool_outputs;
         wrapper.original_detail_custom_output_images = original_detail_custom_output_images;
         wrapper.raw_input_replacements = raw_input_replacements;
@@ -3989,6 +4084,11 @@ impl SamplingClient {
         wrapper.x_grok_transient_retry = x_grok_transient_retry;
         wrapper.x_grok_agent_id = x_grok_agent_id;
         wrapper.extra_tool_entries = extra_tools;
+        wrapper.plugins =
+            xai_grok_sampling_types::openrouter_plugins_for_request(&request).unwrap_or_default();
+        wrapper.service_tier = request.service_tier.clone();
+        wrapper.emit_prompt_cache_options = self.defaults.provider == ModelProvider::Codex
+            || request.prompt_cache_options.is_some();
         wrapper.named_custom_tool_outputs = named_custom_tool_outputs;
         wrapper.original_detail_custom_output_images = original_detail_custom_output_images;
         wrapper.raw_input_replacements = raw_input_replacements;
@@ -4886,6 +4986,7 @@ mod tests {
             x_grok_deployment_id: None,
             x_grok_user_id: None,
             extra_tool_entries: Vec::new(),
+            plugins: None,
             trace: None,
         };
 
@@ -7462,6 +7563,10 @@ mod tests {
         assert_eq!(
             client.google_ai_studio_endpoint("models/gemini-2.5-pro", true),
             "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse"
+        );
+        assert_eq!(
+            client.google_cached_contents_endpoint(),
+            "https://generativelanguage.googleapis.com/v1beta/cachedContents"
         );
     }
 
