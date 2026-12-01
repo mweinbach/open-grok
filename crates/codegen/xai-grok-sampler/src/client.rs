@@ -1964,9 +1964,14 @@ impl SamplingClient {
     /// Create an explicit Gemini `cachedContents` resource (2.5 / 3 only).
     pub async fn create_google_cached_content(
         &self,
-        request: ConversationRequest,
+        mut request: ConversationRequest,
         ttl: &str,
     ) -> Result<xai_grok_sampling_types::google_ai_studio::CachedContent> {
+        xai_grok_sampling_types::scope_reasoning_payloads_for_route(
+            &mut request.items,
+            self.defaults.provider,
+            ApiBackend::GoogleAiStudio,
+        );
         let model = request
             .model
             .as_deref()
@@ -3791,6 +3796,15 @@ impl SamplingClient {
 
     /// Apply default configuration to a ConversationRequest.
     fn apply_conversation_defaults(&self, request: &mut ConversationRequest) -> Result<()> {
+        // Opaque reasoning (Google thought signatures, Responses/Messages
+        // encrypted reasoning) is provider- and wire-private; drop whatever
+        // the selected route cannot accept before any conversion reads it.
+        xai_grok_sampling_types::scope_reasoning_payloads_for_route(
+            &mut request.items,
+            self.defaults.provider,
+            self.api_backend(),
+        );
+
         if request.model.is_none() {
             request.model = Some(self.defaults.model.clone());
         }
@@ -4229,8 +4243,13 @@ impl SamplingClient {
         let result = match self.api_backend() {
             ApiBackend::ChatCompletions => {
                 let (raw, meta) = self.conversation_stream(request).await?;
-                let events =
-                    crate::stream::stream_chat_completions(raw, meta, request_id, idle_timeout);
+                let events = crate::stream::stream_chat_completions_for_provider(
+                    raw,
+                    meta,
+                    request_id,
+                    idle_timeout,
+                    Some(self.defaults.provider),
+                );
                 crate::stream::collect_response(events).await
             }
             ApiBackend::Responses => {
@@ -4254,8 +4273,13 @@ impl SamplingClient {
             }
             ApiBackend::GoogleAiStudio => {
                 let (raw, meta) = self.conversation_stream_google_ai_studio(request).await?;
-                let events =
-                    crate::stream::stream_google_ai_studio(raw, meta, request_id, idle_timeout);
+                let events = crate::stream::stream_google_ai_studio_for_provider(
+                    raw,
+                    meta,
+                    request_id,
+                    idle_timeout,
+                    Some(self.defaults.provider),
+                );
                 crate::stream::collect_response(events).await
             }
         };

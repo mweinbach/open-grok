@@ -33,11 +33,27 @@ use crate::types::RequestId;
 ///    meaningful content (separate `last_content_chunk_at` timer).
 ///
 /// Both produce `SamplingEvent::Failed { kind: IdleTimeout }`.
+///
+/// Google thought signatures (`delta.extra_content.google.thought_signature`)
+/// are dropped here because the originating provider is unknown; production
+/// callers use [`stream_chat_completions_for_provider`].
 pub fn stream_chat_completions<'a>(
     raw_stream: BoxStream<'a, Result<ChatCompletionChunk, SamplingError>>,
     model_metadata: Option<ResponseModelMetadata>,
     request_id: RequestId,
     idle_timeout: Duration,
+) -> impl Stream<Item = SamplingEvent> + Send + 'a {
+    stream_chat_completions_for_provider(raw_stream, model_metadata, request_id, idle_timeout, None)
+}
+
+/// [`stream_chat_completions`] that keeps Google thought signatures, scoped to
+/// `signature_origin` so they can only be replayed to the same provider.
+pub fn stream_chat_completions_for_provider<'a>(
+    raw_stream: BoxStream<'a, Result<ChatCompletionChunk, SamplingError>>,
+    model_metadata: Option<ResponseModelMetadata>,
+    request_id: RequestId,
+    idle_timeout: Duration,
+    signature_origin: Option<xai_grok_sampling_types::ModelProvider>,
 ) -> impl Stream<Item = SamplingEvent> + Send + 'a {
     async_stream::stream! {
         let stream_start = Instant::now();
@@ -312,6 +328,11 @@ pub fn stream_chat_completions<'a>(
         // Build the trailing Assistant + any reasoning sibling.
         let mut items: Vec<ConversationItem> = Vec::new();
         if first_choice_seen {
+            let thought_signature = thought_signature.take().and_then(|signature| {
+                signature_origin.map(|origin| {
+                    xai_grok_sampling_types::encode_thought_signature(origin, &signature)
+                })
+            });
             if !reasoning_acc.is_empty() || thought_signature.is_some() {
                 // Some gateways (e.g. OpenRouter) omit
                 // `completion_tokens_details.reasoning_tokens` from the usage
@@ -325,7 +346,7 @@ pub fn stream_chat_completions<'a>(
                 }
                 let mut reasoning =
                     xai_grok_sampling_types::synthesized_reasoning_item(reasoning_acc);
-                reasoning.encrypted_content = thought_signature.take();
+                reasoning.encrypted_content = thought_signature;
                 items.push(ConversationItem::Reasoning(reasoning));
             }
             items.push(ConversationItem::Assistant(AssistantItem {
@@ -585,6 +606,56 @@ mod tests {
             }
             other => panic!("expected Completed, got {other:?}"),
         }
+    }
+
+    async fn streamed_thought_signature(
+        origin: Option<xai_grok_sampling_types::ModelProvider>,
+    ) -> Option<String> {
+        let mut signature_chunk = make_chunk(vec![ChatChunkDelta {
+            role: Some(Role::Assistant),
+            content: Some("ok".into()),
+            reasoning_content: None,
+            reasoning: None,
+            extra_content: Some(serde_json::json!({
+                "google": { "thought_signature": "sig-xyz" }
+            })),
+            reasoning_details: Vec::new(),
+            tool_calls: vec![],
+            tool_call_id: None,
+        }]);
+        signature_chunk.choices[0].finish_reason = None;
+        let chunks: Vec<Result<ChatCompletionChunk, SamplingError>> =
+            vec![Ok(signature_chunk), Ok(final_chunk(FinishReason::Stop))];
+        let events = collect(stream_chat_completions_for_provider(
+            stream::iter(chunks).boxed(),
+            None,
+            rid(),
+            Duration::from_secs(60),
+            origin,
+        ))
+        .await;
+        match events.last().unwrap() {
+            SamplingEvent::Completed { response, .. } => response
+                .reasoning_items()
+                .next()
+                .and_then(|r| r.encrypted_content.clone()),
+            other => panic!("expected Completed, got {other:?}"),
+        }
+    }
+
+    /// Google thought signatures are stored tagged with the provider that
+    /// produced them, so they cannot be replayed to a different provider.
+    #[tokio::test]
+    async fn thought_signature_is_tagged_with_its_provider() {
+        use xai_grok_sampling_types::{ModelProvider, decode_thought_signature};
+        let stored = streamed_thought_signature(Some(ModelProvider::Gemini))
+            .await
+            .expect("signature kept");
+        assert_eq!(
+            decode_thought_signature(&stored),
+            Some((ModelProvider::Gemini.as_str(), "sig-xyz"))
+        );
+        assert_eq!(streamed_thought_signature(None).await, None);
     }
 
     /// OpenRouter streams reasoning as `delta.reasoning` (not the DeepSeek-style

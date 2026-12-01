@@ -3084,6 +3084,72 @@ pub fn reasoning_item_text(r: &rs::ReasoningItem) -> String {
     parts.join("\n\n")
 }
 
+/// Prefix marking a Google `thoughtSignature` stored in
+/// `ReasoningItem::encrypted_content`. The full form is
+/// `ogsig:<provider>:<signature>`, so a signature captured from one provider
+/// (direct Gemini, an OpenCode Go Gemini route, OpenRouter, a custom Google
+/// AI Studio endpoint, ...) is never replayed to another provider, and never
+/// confused with a Responses / Messages encrypted reasoning blob.
+const THOUGHT_SIGNATURE_PREFIX: &str = "ogsig:";
+
+/// Encode a provider-scoped Google thought signature for storage in
+/// `ReasoningItem::encrypted_content`.
+pub fn encode_thought_signature(provider: crate::ModelProvider, signature: &str) -> String {
+    format!(
+        "{THOUGHT_SIGNATURE_PREFIX}{}:{signature}",
+        provider.as_str()
+    )
+}
+
+/// Decode a value produced by [`encode_thought_signature`] into its
+/// originating provider id and the raw signature.
+pub fn decode_thought_signature(value: &str) -> Option<(&str, &str)> {
+    value
+        .strip_prefix(THOUGHT_SIGNATURE_PREFIX)?
+        .split_once(':')
+}
+
+/// Scope opaque reasoning payloads to the route a request is about to use.
+///
+/// The Chat Completions and Google AI Studio conversions read
+/// `encrypted_content` as a Google thought signature, while the Responses and
+/// Messages conversions replay it as provider-encrypted reasoning. Neither
+/// may receive the other's payload or another provider's signature:
+///
+/// - Chat Completions / Google AI Studio keep only signatures captured from
+///   `provider` (decoded to the raw signature); every other payload is
+///   dropped.
+/// - Responses / Messages drop every thought signature and leave their own
+///   encrypted reasoning untouched.
+pub fn scope_reasoning_payloads_for_route(
+    items: &mut [ConversationItem],
+    provider: crate::ModelProvider,
+    backend: crate::ApiBackend,
+) {
+    let signature_route = matches!(
+        backend,
+        crate::ApiBackend::ChatCompletions | crate::ApiBackend::GoogleAiStudio
+    );
+    for item in items {
+        let ConversationItem::Reasoning(reasoning) = item else {
+            continue;
+        };
+        let Some(payload) = reasoning.encrypted_content.as_deref() else {
+            continue;
+        };
+        reasoning.encrypted_content = match decode_thought_signature(payload) {
+            Some((origin, signature))
+                if signature_route && origin == provider.as_str() && !signature.is_empty() =>
+            {
+                Some(signature.to_owned())
+            }
+            Some(_) => None,
+            None if signature_route => None,
+            None => continue,
+        };
+    }
+}
+
 /// Construct an `rs::ReasoningItem` carrying a single `SummaryText`
 /// part — the shape every non-Responses-API streaming consumer
 /// (`stream/chat_completions`, `stream/messages`, `stream/responses`
@@ -6643,6 +6709,88 @@ mod google_ai_studio_tests {
                 .and_then(serde_json::Value::as_str),
             Some("sig-abc")
         );
+    }
+
+    fn reasoning_with_payload(payload: &str) -> ConversationItem {
+        let mut reasoning = synthesized_reasoning_item("");
+        reasoning.encrypted_content = Some(payload.to_owned());
+        ConversationItem::Reasoning(reasoning)
+    }
+
+    fn reasoning_payloads(items: &[ConversationItem]) -> Vec<Option<String>> {
+        items
+            .iter()
+            .filter_map(|item| match item {
+                ConversationItem::Reasoning(r) => Some(r.encrypted_content.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn thought_signature_round_trips_with_provider_origin() {
+        let encoded = encode_thought_signature(crate::ModelProvider::Gemini, "abc+/=");
+        assert_eq!(
+            decode_thought_signature(&encoded),
+            Some((crate::ModelProvider::Gemini.as_str(), "abc+/="))
+        );
+        assert_eq!(decode_thought_signature("gAAAAopaque"), None);
+    }
+
+    #[test]
+    fn signature_routes_keep_only_their_own_provider_signatures() {
+        use crate::{ApiBackend, ModelProvider};
+        for backend in [ApiBackend::ChatCompletions, ApiBackend::GoogleAiStudio] {
+            let mut items = vec![
+                reasoning_with_payload(&encode_thought_signature(ModelProvider::Gemini, "own")),
+                reasoning_with_payload(&encode_thought_signature(
+                    ModelProvider::OpenCodeGo,
+                    "foreign",
+                )),
+                // Responses / Messages encrypted reasoning from another provider.
+                reasoning_with_payload("gAAAA-codex-encrypted"),
+            ];
+            scope_reasoning_payloads_for_route(&mut items, ModelProvider::Gemini, backend);
+            assert_eq!(
+                reasoning_payloads(&items),
+                vec![Some("own".to_owned()), None, None],
+                "{backend:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn encrypted_reasoning_routes_drop_signatures_and_keep_their_blobs() {
+        use crate::{ApiBackend, ModelProvider};
+        for backend in [ApiBackend::Responses, ApiBackend::Messages] {
+            let mut items = vec![
+                reasoning_with_payload(&encode_thought_signature(ModelProvider::Gemini, "sig")),
+                reasoning_with_payload("gAAAA-codex-encrypted"),
+            ];
+            scope_reasoning_payloads_for_route(&mut items, ModelProvider::Codex, backend);
+            assert_eq!(
+                reasoning_payloads(&items),
+                vec![None, Some("gAAAA-codex-encrypted".to_owned())],
+                "{backend:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn foreign_encrypted_reasoning_never_reaches_chat_extra_content() {
+        use crate::{ApiBackend, ModelProvider};
+        let mut items = vec![
+            reasoning_with_payload("gAAAA-xai-encrypted"),
+            ConversationItem::assistant("ok"),
+        ];
+        scope_reasoning_payloads_for_route(
+            &mut items,
+            ModelProvider::Kimi,
+            ApiBackend::ChatCompletions,
+        );
+        let messages = conversation_to_chat_messages(items);
+        assert_eq!(messages.len(), 1);
+        assert!(messages[0].extra_content.is_none());
     }
 
     #[test]

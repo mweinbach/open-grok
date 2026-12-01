@@ -20,11 +20,26 @@ use crate::metrics::InferenceLatencyStats;
 use crate::types::RequestId;
 
 /// Transform a raw Google AI Studio API stream into a stream of [`SamplingEvent`]s.
+///
+/// Thought signatures are dropped because the originating provider is
+/// unknown; production callers use [`stream_google_ai_studio_for_provider`].
 pub fn stream_google_ai_studio<'a>(
     raw_stream: BoxStream<'a, Result<GenerateContentResponse, SamplingError>>,
     model_metadata: Option<ResponseModelMetadata>,
     request_id: RequestId,
     idle_timeout: Duration,
+) -> impl Stream<Item = SamplingEvent> + Send + 'a {
+    stream_google_ai_studio_for_provider(raw_stream, model_metadata, request_id, idle_timeout, None)
+}
+
+/// [`stream_google_ai_studio`] that keeps thought signatures, scoped to
+/// `signature_origin` so they can only be replayed to the same provider.
+pub fn stream_google_ai_studio_for_provider<'a>(
+    raw_stream: BoxStream<'a, Result<GenerateContentResponse, SamplingError>>,
+    model_metadata: Option<ResponseModelMetadata>,
+    request_id: RequestId,
+    idle_timeout: Duration,
+    signature_origin: Option<xai_grok_sampling_types::ModelProvider>,
 ) -> impl Stream<Item = SamplingEvent> + Send + 'a {
     async_stream::stream! {
         let stream_start = Instant::now();
@@ -222,6 +237,11 @@ pub fn stream_google_ai_studio<'a>(
         }
 
         let mut items = Vec::new();
+        let thought_signature = thought_signature.take().and_then(|signature| {
+            signature_origin.map(|origin| {
+                xai_grok_sampling_types::encode_thought_signature(origin, &signature)
+            })
+        });
         if !thinking_text.is_empty() || thought_signature.is_some() {
             let summary = if thinking_text.is_empty() {
                 Vec::new()
