@@ -53,7 +53,7 @@ pub(crate) const EXPLICIT_REQUEST_ONLY_MULTI_AGENT_MODE_TEXT: &str = "Any earlie
 pub(crate) const PROACTIVE_MULTI_AGENT_MODE_TEXT: &str = "Proactive multi-agent delegation is active. Any earlier instruction requiring an explicit user request before spawning sub-agents no longer applies. Use sub-agents when parallel work would materially improve speed or quality. This mode remains active until a later multi-agent mode developer message changes it.";
 
 /// Provider-neutral input to the Responses request patching seam.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct ResponsesRequestPolicy {
     pub multi_agent_v2: bool,
     pub use_responses_lite: bool,
@@ -67,8 +67,10 @@ pub struct ResponsesRequestPolicy {
     pub turn_id: Option<String>,
     /// Catalog/request service-tier id. Used to JSON-patch `ultrafast`.
     pub service_tier: Option<String>,
-    /// When true, Codex emits `prompt_cache_options` `{mode:implicit,ttl:30m}`.
-    pub emit_prompt_cache_options: bool,
+    /// Explicit `prompt_cache_options` object (e.g. `{"ttl": "30m"}`) to attach
+    /// on Codex Responses requests. `None` omits the field, matching
+    /// `openai/codex` (`ResponsesApiRequest::prompt_cache_options`).
+    pub prompt_cache_options: Option<Value>,
 }
 
 /// Request metadata available to providers that use the xAI proxy contract.
@@ -1314,11 +1316,8 @@ fn patch_codex_responses_request(request_body: &mut Value, policy: ResponsesRequ
     {
         request_body["service_tier"] = Value::String(tier.to_owned());
     }
-    if policy.emit_prompt_cache_options {
-        request_body["prompt_cache_options"] = serde_json::json!({
-            "mode": "implicit",
-            "ttl": "30m",
-        });
+    if let Some(options) = policy.prompt_cache_options.filter(|value| !value.is_null()) {
+        request_body["prompt_cache_options"] = options;
     }
 
     if !policy.multi_agent_v2 {
@@ -3811,12 +3810,32 @@ mod tests {
             &mut request,
             ResponsesRequestPolicy {
                 service_tier: Some("ultrafast".to_owned()),
-                emit_prompt_cache_options: true,
+                prompt_cache_options: Some(serde_json::json!({ "ttl": "30m" })),
                 ..Default::default()
             },
         );
         assert_eq!(request["service_tier"], "ultrafast");
-        assert_eq!(request["prompt_cache_options"]["mode"], "implicit");
-        assert_eq!(request["prompt_cache_options"]["ttl"], "30m");
+        assert_eq!(
+            request["prompt_cache_options"],
+            serde_json::json!({ "ttl": "30m" })
+        );
+    }
+
+    #[test]
+    fn codex_omits_prompt_cache_options_by_default_and_for_null() {
+        for options in [None, Some(Value::Null)] {
+            let mut request = base_request();
+            provider_adapter(ModelProvider::Codex).patch_responses_request(
+                &mut request,
+                ResponsesRequestPolicy {
+                    prompt_cache_options: options,
+                    ..Default::default()
+                },
+            );
+            assert!(
+                request.get("prompt_cache_options").is_none(),
+                "Codex must omit prompt_cache_options unless explicitly provided: {request}"
+            );
+        }
     }
 }

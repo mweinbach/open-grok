@@ -2721,6 +2721,72 @@ async fn codex_fork_cache_affinity_overrides_session_identity() {
         Some("parent-session"),
         "prompt_cache_key must be the inherited affinity id: {body}"
     );
+    assert!(
+        body.get("prompt_cache_options").is_none(),
+        "default Codex requests must omit prompt_cache_options: {body}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn codex_responses_omits_prompt_cache_options_by_default_and_forwards_explicit_override() {
+    use std::sync::Mutex;
+
+    let captured: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let captured_handler = Arc::clone(&captured);
+    let app = Router::new().route(
+        "/v1/responses",
+        post(move |axum::Json(body): axum::Json<serde_json::Value>| {
+            let captured = Arc::clone(&captured_handler);
+            async move {
+                captured.lock().unwrap().push(body);
+                Sse::new(stream::iter(
+                    sse_events_to_axum(sse::responses_api_reasoning_and_text_events(
+                        "routing", "ok", "gpt-5.4",
+                    ))
+                    .into_iter()
+                    .map(Ok::<_, std::convert::Infallible>),
+                ))
+            }
+        }),
+    );
+    let server = MockServer::spawn(app).await;
+    let mut config = responses_config(server.base_url(), None);
+    config.provider = ModelProvider::Codex;
+    config.model = "gpt-5.4".into();
+    let (event_tx, _event_rx) = mpsc::unbounded_channel();
+    let handle = SamplerActor::spawn(config, RetryPolicy::default(), event_tx);
+
+    let mut default_request = user_request("default turn");
+    default_request.x_grok_session_id = Some("codex-session".into());
+    handle
+        .submit_and_collect(RequestId::from("codex-cache-default"), default_request)
+        .await
+        .expect("default Codex request should complete");
+
+    let mut explicit_request = user_request("explicit ttl turn");
+    explicit_request.x_grok_session_id = Some("codex-session".into());
+    explicit_request.prompt_cache_options = Some(json!({ "ttl": "12h" }));
+    handle
+        .submit_and_collect(RequestId::from("codex-cache-explicit"), explicit_request)
+        .await
+        .expect("explicit Codex request should complete");
+    server.shutdown();
+
+    let captured = captured.lock().unwrap();
+    assert_eq!(captured.len(), 2);
+    assert_eq!(captured[0]["prompt_cache_key"], "codex-session");
+    assert!(
+        captured[0].get("prompt_cache_options").is_none(),
+        "default Codex request must omit prompt_cache_options so models that reject it do not 400: {}",
+        captured[0]
+    );
+    assert_eq!(captured[1]["prompt_cache_key"], "codex-session");
+    assert_eq!(
+        captured[1]["prompt_cache_options"],
+        json!({ "ttl": "12h" }),
+        "explicit prompt_cache_options must be forwarded verbatim: {}",
+        captured[1]
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

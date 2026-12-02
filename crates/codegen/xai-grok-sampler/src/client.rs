@@ -2593,8 +2593,7 @@ impl SamplingClient {
                 session_id: request.x_grok_session_id.clone(),
                 turn_id: request.x_grok_turn_idx.clone(),
                 service_tier: request.service_tier.clone(),
-                emit_prompt_cache_options: self.defaults.provider == ModelProvider::Codex
-                    || request.prompt_cache_options.is_some(),
+                prompt_cache_options: request.prompt_cache_options.clone(),
             },
         );
         if remote_v2 {
@@ -3018,8 +3017,7 @@ impl SamplingClient {
                 session_id: request.x_grok_session_id.clone(),
                 turn_id: request.x_grok_turn_idx.clone(),
                 service_tier: request.service_tier.clone(),
-                emit_prompt_cache_options: self.defaults.provider == ModelProvider::Codex
-                    || request.emit_prompt_cache_options,
+                prompt_cache_options: request.prompt_cache_options.clone(),
             },
         );
         validate_responses_wire_body_for_provider(&request_body, self.defaults.provider)?;
@@ -3227,8 +3225,7 @@ impl SamplingClient {
                 session_id: request.x_grok_session_id.clone(),
                 turn_id: request.x_grok_turn_idx.clone(),
                 service_tier: request.service_tier.clone(),
-                emit_prompt_cache_options: self.defaults.provider == ModelProvider::Codex
-                    || request.emit_prompt_cache_options,
+                prompt_cache_options: request.prompt_cache_options.clone(),
             },
         );
         validate_responses_wire_body_for_provider(&request_body, self.defaults.provider)?;
@@ -4261,8 +4258,7 @@ impl SamplingClient {
         wrapper.plugins =
             xai_grok_sampling_types::openrouter_plugins_for_request(&request).unwrap_or_default();
         wrapper.service_tier = request.service_tier.clone();
-        wrapper.emit_prompt_cache_options = self.defaults.provider == ModelProvider::Codex
-            || request.prompt_cache_options.is_some();
+        wrapper.prompt_cache_options = request.prompt_cache_options.clone();
         wrapper.named_custom_tool_outputs = named_custom_tool_outputs;
         wrapper.original_detail_custom_output_images = original_detail_custom_output_images;
         wrapper.raw_input_replacements = raw_input_replacements;
@@ -4320,8 +4316,7 @@ impl SamplingClient {
         wrapper.plugins =
             xai_grok_sampling_types::openrouter_plugins_for_request(&request).unwrap_or_default();
         wrapper.service_tier = request.service_tier.clone();
-        wrapper.emit_prompt_cache_options = self.defaults.provider == ModelProvider::Codex
-            || request.prompt_cache_options.is_some();
+        wrapper.prompt_cache_options = request.prompt_cache_options.clone();
         wrapper.named_custom_tool_outputs = named_custom_tool_outputs;
         wrapper.original_detail_custom_output_images = original_detail_custom_output_images;
         wrapper.raw_input_replacements = raw_input_replacements;
@@ -4910,6 +4905,39 @@ mod tests {
             );
             assert_eq!(body["reasoning"]["context"], "all_turns");
             assert_eq!(body["parallel_tool_calls"], false);
+        }
+    }
+
+    #[test]
+    fn codex_compaction_omits_prompt_cache_options_by_default_and_forwards_explicit_value() {
+        let client = SamplingClient::new(SamplerConfig {
+            provider: ModelProvider::Codex,
+            api_backend: ApiBackend::Responses,
+            ..minimal_config()
+        })
+        .unwrap();
+        for remote_v2 in [false, true] {
+            let default_request = ConversationRequest::from_items(vec![
+                xai_grok_sampling_types::ConversationItem::user("Preserve this context"),
+            ]);
+            let default_body = client
+                .codex_compaction_request_body(&default_request, "Compact instructions", remote_v2)
+                .unwrap();
+            assert!(
+                default_body.get("prompt_cache_options").is_none(),
+                "Codex compaction (remote_v2={remote_v2}) must omit prompt_cache_options by default: {default_body}"
+            );
+
+            let mut explicit_request = default_request;
+            explicit_request.prompt_cache_options = Some(serde_json::json!({ "ttl": "12h" }));
+            let explicit_body = client
+                .codex_compaction_request_body(&explicit_request, "Compact instructions", remote_v2)
+                .unwrap();
+            assert_eq!(
+                explicit_body["prompt_cache_options"],
+                serde_json::json!({ "ttl": "12h" }),
+                "Codex compaction (remote_v2={remote_v2}) must forward explicit prompt_cache_options verbatim"
+            );
         }
     }
 

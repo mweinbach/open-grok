@@ -2462,8 +2462,10 @@ pub struct CreateResponseWrapper {
     /// so Codex can JSON-patch `ultrafast`.
     pub service_tier: Option<String>,
 
-    /// When true, the Codex adapter emits `prompt_cache_options`.
-    pub emit_prompt_cache_options: bool,
+    /// Explicit `prompt_cache_options` object (e.g. `{"ttl": "30m"}`) to attach
+    /// to Codex Responses requests. Omitted by default because not all Codex
+    /// models accept `prompt_cache_options`.
+    pub prompt_cache_options: Option<serde_json::Value>,
 }
 
 impl CreateResponseWrapper {
@@ -2488,7 +2490,7 @@ impl CreateResponseWrapper {
             raw_input_replacements: vec![],
             plugins: vec![],
             service_tier: None,
-            emit_prompt_cache_options: false,
+            prompt_cache_options: None,
         }
     }
 }
