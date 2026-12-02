@@ -204,6 +204,7 @@ pub fn spawn_pcm_capture(
     sample_rate: u32,
     pcm_tx: async_mpsc::Sender<Vec<u8>>,
 ) -> Result<CaptureHandle, VoiceError> {
+    let sample_rate = crate::config::clamp_sample_rate(sample_rate);
     if force_inprocess() {
         tracing::info!("voice capture forced in-process ({CAPTURE_BACKEND_ENV}=inprocess)");
         return super::capture::spawn_pcm_capture(sample_rate, pcm_tx)
@@ -215,7 +216,7 @@ pub fn spawn_pcm_capture(
         .map_err(HandshakeFailure::Broken)
         .and_then(|(child, stdout)| handshake(child, stdout, "voice capture"));
 
-    let (child, device, stdout) = match handshaken {
+    let (mut child, device, stdout) = match handshaken {
         Ok(up) => up,
         Err(HandshakeFailure::Broken(e)) => {
             tracing::warn!(error = %e, "mic helper unavailable; falling back to in-process capture");
@@ -223,6 +224,17 @@ pub fn spawn_pcm_capture(
                 .map(CaptureHandle::InProcess);
         }
         Err(HandshakeFailure::Reported(e)) => return Err(e),
+    };
+
+    let group = match xai_tty_utils::global_process_scope().enroll_std(&child) {
+        Ok(group) => Some(group),
+        Err(e) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(VoiceError::Config(format!(
+                "failed to enroll mic helper: {e}"
+            )));
+        }
     };
 
     tracing::info!(
@@ -235,7 +247,7 @@ pub fn spawn_pcm_capture(
     let reader =
         thread::spawn(move || pipe::forward_pcm(stdout, pcm_tx, stop_reader, "mic-helper"));
     Ok(CaptureHandle::Child(ChildCaptureHandle::new(
-        child, stop, reader,
+        child, group, stop, reader,
     )))
 }
 

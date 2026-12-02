@@ -126,6 +126,9 @@ impl Interims {
     }
 
     fn duration_of(&self, pcm_len: usize) -> Duration {
+        if self.sample_rate == 0 {
+            return Duration::ZERO;
+        }
         Duration::from_secs_f64(pcm_len as f64 / (f64::from(self.sample_rate) * 2.0))
     }
 

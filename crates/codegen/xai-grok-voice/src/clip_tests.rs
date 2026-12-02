@@ -843,3 +843,15 @@ async fn reader_ends_every_session_with_transcribing_then_one_terminal_event() {
         assert_eq!(expected, events_so_far(&mut events));
     }
 }
+
+#[test]
+fn interims_duration_of_zero_sample_rate_does_not_panic() {
+    let (transcriber, _release) = ScriptedTranscriber::shared(indexed, vec![]);
+    let shared: SharedClipTranscriber = transcriber;
+    let (tx, _events) = mpsc::channel(4);
+    let interims = Interims::new(shared, 0, "en".to_owned(), SessionEvents::for_test(tx));
+    assert_eq!(interims.duration_of(0), Duration::ZERO);
+    assert_eq!(interims.duration_of(1024), Duration::ZERO);
+    assert_eq!(interims.interval(0), INTERIM_INTERVAL);
+    assert!(interims.tick_armed(0));
+}

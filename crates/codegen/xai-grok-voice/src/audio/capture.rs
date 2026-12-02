@@ -453,18 +453,24 @@ fn resample_mono_i16(samples: &[i16], input_rate: u32, output_rate: u32) -> Vec<
     if samples.is_empty() || input_rate == 0 || output_rate == 0 {
         return Vec::new();
     }
+    let output_rate = crate::config::clamp_sample_rate(output_rate);
+    let input_rate = crate::config::clamp_sample_rate(input_rate);
     if input_rate == output_rate {
         return samples.to_vec();
     }
 
-    let output_len =
-        ((samples.len() as u64 * output_rate as u64) / input_rate as u64).max(1) as usize;
+    let max_ratio = (crate::config::MAX_SAMPLE_RATE / crate::config::MIN_SAMPLE_RATE) as usize;
+    let max_output_len = samples.len().saturating_mul(max_ratio).max(1);
+    let computed = ((samples.len() as u128 * output_rate as u128) / input_rate as u128).max(1);
+    let output_len = usize::try_from(computed)
+        .unwrap_or(max_output_len)
+        .min(max_output_len);
     let step = input_rate as f64 / output_rate as f64;
     let mut output = Vec::with_capacity(output_len);
 
     for i in 0..output_len {
         let src_pos = i as f64 * step;
-        let idx = src_pos.floor() as usize;
+        let idx = (src_pos.floor() as usize).min(samples.len() - 1);
         let frac = src_pos - idx as f64;
         let s0 = samples[idx] as f64;
         let s1 = *samples.get(idx + 1).unwrap_or(&samples[idx]) as f64;
@@ -540,7 +546,10 @@ fn parse_child_args(args: &[String]) -> Result<ChildMode, String> {
                 rate = args
                     .get(i)
                     .and_then(|v| v.parse().ok())
-                    .filter(|r| *r > 0)
+                    .filter(|r| {
+                        (crate::config::MIN_SAMPLE_RATE..=crate::config::MAX_SAMPLE_RATE)
+                            .contains(r)
+                    })
                     .ok_or_else(|| "bad --rate".to_string())?;
             }
             other => return Err(format!("unknown mic-capture arg: {other}")),
@@ -634,6 +643,8 @@ mod tests {
     fn child_args_reject_bad_rate_and_unknown_flags() {
         assert!(parse_child_args(&["--rate".to_string()]).is_err());
         assert!(parse_child_args(&["--rate".to_string(), "0".to_string()]).is_err());
+        assert!(parse_child_args(&["--rate".to_string(), "100".to_string()]).is_err());
+        assert!(parse_child_args(&["--rate".to_string(), u32::MAX.to_string()]).is_err());
         assert!(parse_child_args(&["--rate".to_string(), "x".to_string()]).is_err());
         assert!(parse_child_args(&["--bogus".to_string()]).is_err());
     }
@@ -661,6 +672,18 @@ mod tests {
         let input: Vec<i16> = (0..48).map(|i| (i * 100) as i16).collect();
         let out = resample_mono_i16(&input, 48_000, 16_000);
         assert_eq!(out.len(), 16);
+    }
+
+    #[test]
+    fn resample_bounds_extreme_sample_rates_without_oom() {
+        let input = vec![1000i16; 1024];
+        // u32::MAX output_rate must clamp to MAX_SAMPLE_RATE (192 kHz),
+        // producing 1024 * 12 = 12_288 samples (~24 KiB), never ~550 MB.
+        let out = resample_mono_i16(&input, 16_000, u32::MAX);
+        assert_eq!(out.len(), 1024 * (192_000 / 16_000));
+        // Zero rates return empty cleanly.
+        assert!(resample_mono_i16(&input, 16_000, 0).is_empty());
+        assert!(resample_mono_i16(&input, 0, 16_000).is_empty());
     }
 
     #[test]

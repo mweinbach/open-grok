@@ -331,7 +331,7 @@ async fn start_capture_session(
     // WebSocket + `transcript.created`). Both legs take hundreds of ms and used
     // to run in series before any capture, clipping the first word of a hold.
     let (mic_tx, mic_rx) = mpsc::channel::<Vec<u8>>(64);
-    let sample_rate = config.sample_rate;
+    let sample_rate = crate::config::clamp_sample_rate(config.sample_rate);
     // `spawn_pcm_capture` blocks until the device opens; keep it off the runtime.
     let capture_task =
         tokio::task::spawn_blocking(move || crate::audio::spawn_pcm_capture(sample_rate, mic_tx));
@@ -503,7 +503,7 @@ fn start_clip_session(
     let _ = audio_tx_tx.send(clip_tx);
     let (finish_tx, mut finish_rx) = mpsc::channel::<()>(1);
 
-    let sample_rate = config.sample_rate;
+    let sample_rate = crate::config::clamp_sample_rate(config.sample_rate);
     let language = crate::language::language_for_api(&config.language).to_owned();
     let max_bytes = max_clip_bytes(sample_rate);
     let out = events.clone();

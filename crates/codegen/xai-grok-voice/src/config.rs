@@ -6,6 +6,25 @@ use crate::error::VoiceError;
 /// argv default so parent and child agree when `--rate` is omitted.
 pub const DEFAULT_SAMPLE_RATE: u32 = 16_000;
 
+/// Lower bound for valid audio capture/transcription sample rates (Hz).
+pub const MIN_SAMPLE_RATE: u32 = 8_000;
+
+/// Upper bound for valid audio capture/transcription sample rates (Hz).
+pub const MAX_SAMPLE_RATE: u32 = 192_000;
+
+/// Clamp a configured or caller-supplied sample rate into the safe audio range
+/// [`MIN_SAMPLE_RATE`..=`MAX_SAMPLE_RATE`] so resampler allocations and clip
+/// duration math can never OOM-abort or divide by zero.
+pub const fn clamp_sample_rate(sample_rate: u32) -> u32 {
+    if sample_rate < MIN_SAMPLE_RATE {
+        MIN_SAMPLE_RATE
+    } else if sample_rate > MAX_SAMPLE_RATE {
+        MAX_SAMPLE_RATE
+    } else {
+        sample_rate
+    }
+}
+
 /// Voice settings for the STT transport.
 ///
 /// Prefer **https** `api_base` (same shape as chat). [`Self::stt_ws_url`] derives
@@ -99,6 +118,7 @@ impl VoiceConfig {
         .or_else(|| non_empty_str(resolved_endpoints_base))
         .map(|base| base.trim_end_matches('/').to_owned())
         .unwrap_or_else(|| Self::default().api_base);
+        config.sample_rate = clamp_sample_rate(config.sample_rate);
         config
     }
 }
@@ -338,6 +358,23 @@ xai_api_base_url = "https://config.example.com"
         .unwrap();
         let cfg = VoiceConfig::from_config_table(&table, Some("https://env.example.com"));
         assert_eq!(cfg.api_base, "https://config.example.com");
+    }
+
+    #[test]
+    fn sample_rate_is_clamped_to_safe_audio_range() {
+        assert_eq!(clamp_sample_rate(0), MIN_SAMPLE_RATE);
+        assert_eq!(clamp_sample_rate(1), MIN_SAMPLE_RATE);
+        assert_eq!(clamp_sample_rate(16_000), 16_000);
+        assert_eq!(clamp_sample_rate(u32::MAX), MAX_SAMPLE_RATE);
+
+        let zero_table: toml::Table = toml::from_str("[voice]\nsample_rate = 0\n").unwrap();
+        let cfg_zero = VoiceConfig::from_config_table(&zero_table, None);
+        assert_eq!(cfg_zero.sample_rate, MIN_SAMPLE_RATE);
+
+        let huge_table: toml::Table =
+            toml::from_str("[voice]\nsample_rate = 4294967295\n").unwrap();
+        let cfg_huge = VoiceConfig::from_config_table(&huge_table, None);
+        assert_eq!(cfg_huge.sample_rate, MAX_SAMPLE_RATE);
     }
 
     #[test]

@@ -202,16 +202,20 @@ fn require_recorders(
     Ok(recorders)
 }
 
-fn spawn_working_recorder(sample_rate: u32) -> Result<(Recorder, Child), VoiceError> {
+fn spawn_working_recorder(
+    sample_rate: u32,
+) -> Result<(Recorder, Child, Arc<xai_tty_utils::ProcessGroup>), VoiceError> {
+    let sample_rate = crate::config::clamp_sample_rate(sample_rate);
     let recorders = require_recorders(binary_on_path, pw_record_supports_raw)?;
-    first_success(&recorders, |recorder| {
+    let (recorder, (child, group)) = first_success(&recorders, |recorder| {
         try_spawn(recorder, sample_rate).inspect_err(|failure| {
             tracing::debug!(recorder = recorder.program(), %failure, "recorder failed to start");
         })
     })
     .map_err(|failures| {
         VoiceError::Config(format!("could not start a microphone recorder: {failures}"))
-    })
+    })?;
+    Ok((recorder, child, group))
 }
 
 fn first_success<Output>(
@@ -228,10 +232,19 @@ fn first_success<Output>(
     Err(failures.join("; "))
 }
 
-/// Spawn the chosen recorder with stdout/stderr piped, and confirm it didn't
+/// Spawn the chosen recorder with stdout/stderr piped, enroll it in the global
+/// process scope + Linux `PR_SET_PDEATHSIG(SIGTERM)`, and confirm it didn't
 /// exit immediately (no device, audio server down). On success the child is
 /// running with `stdout` available for reading.
-fn try_spawn(recorder: Recorder, sample_rate: u32) -> Result<Child, String> {
+///
+/// Must be called on a thread that stays alive for the duration of the
+/// recording (e.g. the PCM reader thread or the synchronous duration-capture
+/// caller), because Linux `PR_SET_PDEATHSIG` triggers when the spawning thread
+/// exits.
+fn try_spawn(
+    recorder: Recorder,
+    sample_rate: u32,
+) -> Result<(Child, Arc<xai_tty_utils::ProcessGroup>), String> {
     let mut cmd = Command::new(recorder.program());
     cmd.args(recorder.args(sample_rate))
         .stdin(Stdio::null())
@@ -240,16 +253,29 @@ fn try_spawn(recorder: Recorder, sample_rate: u32) -> Result<Child, String> {
     // setsid detach via the sanctioned helper (workspace subprocess rule): the
     // recorder writes to a pipe and must not share the pager's controlling TTY.
     xai_tty_utils::detach_std_command(&mut cmd);
+    // Arm PR_SET_PDEATHSIG(SIGTERM) so an abrupt parent crash/abort cannot
+    // orphan a live mic-holding recorder on Linux.
+    xai_tty_utils::kill_on_parent_death_std(&mut cmd);
     let mut child = cmd
         .spawn()
         .map_err(|error| format!("failed to start {}: {error}", recorder.program()))?;
+    let group = match xai_tty_utils::global_process_scope().enroll_std(&child) {
+        Ok(group) => group,
+        Err(error) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!("failed to enroll {}: {error}", recorder.program()));
+        }
+    };
 
     match wait_through_grace(&mut child) {
         Ok(StartOutcome::ExitedEarly(status)) => {
-            let mut stderr = String::new();
-            if let Some(mut err) = child.stderr.take() {
-                let _ = err.read_to_string(&mut stderr);
-            }
+            let stderr = child
+                .stderr
+                .take()
+                .map(|err| pipe::read_capped_stderr(err, pipe::MAX_STDERR_BYTES).0)
+                .unwrap_or_default();
+            drop(group);
             let stderr = stderr.trim();
             Err(format!(
                 "{} exited immediately ({status}){}",
@@ -261,10 +287,11 @@ fn try_spawn(recorder: Recorder, sample_rate: u32) -> Result<Child, String> {
                 },
             ))
         }
-        Ok(StartOutcome::StillRunning) => Ok(child),
+        Ok(StartOutcome::StillRunning) => Ok((child, group)),
         Err(e) => {
             let _ = child.kill();
             let _ = child.wait();
+            drop(group);
             Err(format!("failed to poll {}: {e}", recorder.program()))
         }
     }
@@ -296,22 +323,61 @@ pub fn spawn_pcm_capture(
     sample_rate: u32,
     pcm_tx: async_mpsc::Sender<Vec<u8>>,
 ) -> Result<CaptureHandle, VoiceError> {
-    let (recorder, mut child) = spawn_working_recorder(sample_rate)?;
-    let Some(stdout) = child.stdout.take() else {
-        let _ = child.kill();
-        let _ = child.wait();
-        return Err(VoiceError::Config(format!(
-            "{} produced no stdout",
-            recorder.program()
-        )));
-    };
-
-    pipe::drain_stderr(&mut child, recorder.program());
-
+    let sample_rate = crate::config::clamp_sample_rate(sample_rate);
     let stop = Arc::new(AtomicBool::new(false));
     let stop_reader = Arc::clone(&stop);
-    let device = recorder.program();
-    let reader = thread::spawn(move || pipe::forward_pcm(stdout, pcm_tx, stop_reader, device));
+
+    // Spawn the recorder ON the long-lived PCM reader thread so Linux
+    // `PR_SET_PDEATHSIG(SIGTERM)` is bound to a thread that lives for the exact
+    // lifetime of the capture session (not a transient tokio `spawn_blocking`
+    // pool thread).
+    type SpawnOutcome = Result<(Recorder, Child, Arc<xai_tty_utils::ProcessGroup>), VoiceError>;
+    let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<SpawnOutcome>(1);
+    let reader = thread::spawn(move || {
+        let spawned = spawn_working_recorder(sample_rate);
+        let (recorder, mut child, group) = match spawned {
+            Ok(ok) => ok,
+            Err(err) => {
+                let _ = ready_tx.send(Err(err));
+                return;
+            }
+        };
+        let Some(stdout) = child.stdout.take() else {
+            let _ = child.kill();
+            let _ = child.wait();
+            drop(group);
+            let _ = ready_tx.send(Err(VoiceError::Config(format!(
+                "{} produced no stdout",
+                recorder.program()
+            ))));
+            return;
+        };
+        pipe::drain_stderr(&mut child, recorder.program());
+        let device = recorder.program();
+        if let Err(std::sync::mpsc::SendError(Ok((_, mut child, group)))) =
+            ready_tx.send(Ok((recorder, child, group)))
+        {
+            let _ = child.kill();
+            let _ = child.wait();
+            drop(group);
+            return;
+        }
+        pipe::forward_pcm(stdout, pcm_tx, stop_reader, device);
+    });
+
+    let (recorder, child, group) = match ready_rx.recv() {
+        Ok(Ok(res)) => res,
+        Ok(Err(err)) => {
+            let _ = reader.join();
+            return Err(err);
+        }
+        Err(_) => {
+            let _ = reader.join();
+            return Err(VoiceError::Config(
+                "voice capture spawner thread exited unexpectedly".into(),
+            ));
+        }
+    };
 
     tracing::info!(
         recorder = recorder.program(),
@@ -319,7 +385,7 @@ pub fn spawn_pcm_capture(
         "voice capture stream (subprocess)"
     );
 
-    Ok(CaptureHandle::new(child, stop, reader))
+    Ok(CaptureHandle::new(child, Some(group), stop, reader))
 }
 
 /// Recorder that would be spawned, without recording ([`crate::probe::input_device_info`]).
@@ -339,10 +405,11 @@ pub fn capture_pcm_for_duration(
     sample_rate: u32,
     seconds: u32,
 ) -> Result<(Vec<u8>, u32), VoiceError> {
-    let (recorder, mut child) = spawn_working_recorder(sample_rate)?;
+    let (recorder, mut child, group) = spawn_working_recorder(sample_rate)?;
     let Some(mut stdout) = child.stdout.take() else {
         let _ = child.kill();
         let _ = child.wait();
+        drop(group);
         return Err(VoiceError::Config(format!(
             "{} produced no stdout",
             recorder.program()
@@ -391,6 +458,7 @@ pub fn capture_pcm_for_duration(
         let _ = child.kill();
         let _ = child.wait();
     }
+    drop(group);
     Ok((pcm, chunks))
 }
 

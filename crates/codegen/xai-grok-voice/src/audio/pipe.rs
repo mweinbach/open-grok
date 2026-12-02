@@ -11,19 +11,34 @@ use std::thread::{self, JoinHandle};
 
 use tokio::sync::mpsc as async_mpsc;
 
+/// Maximum bytes retained from a capture subprocess's stderr for debug
+/// logging. Bytes beyond this cap are still drained to EOF so a chatty
+/// recorder cannot block on a full pipe, while memory stays strictly bounded.
+pub(super) const MAX_STDERR_BYTES: usize = 16 * 1024;
+
 /// Stop handle for a capture child process (recorder or self-exec helper) and
 /// its PCM reader thread.
 pub struct ChildCaptureHandle {
     /// `Some` until `stop()` or `Drop` consumes it (kill + reap).
     child: Option<Child>,
+    /// Enrolled process-group handle kept alive until `child.wait()` completes,
+    /// so `global_process_scope().kill_all()` reaps the child on abrupt signal
+    /// exit and never signals a recycled PID after reaping.
+    process_group: Option<Arc<xai_tty_utils::ProcessGroup>>,
     stop: Arc<AtomicBool>,
     reader: Option<JoinHandle<()>>,
 }
 
 impl ChildCaptureHandle {
-    pub(super) fn new(child: Child, stop: Arc<AtomicBool>, reader: JoinHandle<()>) -> Self {
+    pub(super) fn new(
+        child: Child,
+        process_group: Option<Arc<xai_tty_utils::ProcessGroup>>,
+        stop: Arc<AtomicBool>,
+        reader: JoinHandle<()>,
+    ) -> Self {
         Self {
             child: Some(child),
+            process_group,
             stop,
             reader: Some(reader),
         }
@@ -37,6 +52,8 @@ impl ChildCaptureHandle {
             let _ = child.kill();
             let _ = child.wait();
         }
+        // Drop the enrolled process group only after `wait()` completes.
+        drop(self.process_group.take());
         if let Some(reader) = self.reader.take() {
             let _ = reader.join();
         }
@@ -52,6 +69,7 @@ impl Drop for ChildCaptureHandle {
         // executor), so the reap happens on a detached thread — without it,
         // drop-path teardowns would leave zombies until the pager exits.
         self.stop.store(true, Ordering::Release);
+        let process_group = self.process_group.take();
         if let Some(mut child) = self.child.take() {
             let _ = child.kill();
             // `Builder::spawn` so spawn failure under thread exhaustion
@@ -60,6 +78,7 @@ impl Drop for ChildCaptureHandle {
                 .name("voice-capture-reap".into())
                 .spawn(move || {
                     let _ = child.wait();
+                    drop(process_group);
                 });
         }
     }
@@ -116,21 +135,40 @@ pub(super) fn forward_pcm(
     }
 }
 
+/// Read up to `cap` bytes from `reader` and discard any remainder to EOF so
+/// memory stays bounded without blocking a chatty child on a full pipe.
+/// Returns `(retained_utf8, truncated)`.
+pub(super) fn read_capped_stderr(mut reader: impl Read, cap: usize) -> (String, bool) {
+    let mut retained = Vec::new();
+    let mut limited = reader.by_ref().take(cap.saturating_add(1) as u64);
+    let _ = limited.read_to_end(&mut retained);
+    let truncated = retained.len() > cap;
+    if truncated {
+        retained.truncate(cap);
+        let _ = std::io::copy(&mut reader, &mut std::io::sink());
+    }
+    (String::from_utf8_lossy(&retained).into_owned(), truncated)
+}
+
 /// Drain the child's stderr to EOF on a detached thread so a chatty child
 /// can't fill the pipe buffer and block its own writes (the hot path never
-/// reads stderr). Non-empty output is logged at debug. The thread ends on its
-/// own when the child exits, so it is not joined.
+/// reads stderr). Retained output is capped at [`MAX_STDERR_BYTES`] and
+/// logged at debug if non-empty. The thread ends on its own when the child
+/// exits, so it is not joined.
 pub(super) fn drain_stderr(child: &mut Child, device: &'static str) {
-    let Some(mut stderr) = child.stderr.take() else {
+    let Some(stderr) = child.stderr.take() else {
         return;
     };
     thread::spawn(move || {
-        let mut buf = String::new();
-        if stderr.read_to_string(&mut buf).is_ok() {
-            let msg = buf.trim();
-            if !msg.is_empty() {
-                tracing::debug!(device, stderr = msg, "voice capture child stderr");
-            }
+        let (buf, truncated) = read_capped_stderr(stderr, MAX_STDERR_BYTES);
+        let msg = buf.trim();
+        if !msg.is_empty() {
+            tracing::debug!(
+                device,
+                stderr = msg,
+                truncated,
+                "voice capture child stderr"
+            );
         }
     });
 }
@@ -164,6 +202,54 @@ mod tests {
             tx,
             Arc::new(AtomicBool::new(false)),
             "test",
+        );
+    }
+
+    #[test]
+    fn read_capped_stderr_bounds_memory_and_drains_eof() {
+        let payload = vec![b'x'; MAX_STDERR_BYTES * 4 + 123];
+        let mut cursor = std::io::Cursor::new(payload);
+        let (text, truncated) = read_capped_stderr(&mut cursor, MAX_STDERR_BYTES);
+        assert!(truncated, "oversized stderr must report truncation");
+        assert_eq!(text.len(), MAX_STDERR_BYTES);
+        assert_eq!(
+            cursor.position() as usize,
+            cursor.get_ref().len(),
+            "remainder must still be drained to EOF so child cannot block"
+        );
+
+        let (small, small_truncated) =
+            read_capped_stderr(std::io::Cursor::new(b"hello\n"), MAX_STDERR_BYTES);
+        assert!(!small_truncated);
+        assert_eq!(small, "hello\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn child_capture_handle_enrolls_process_group_until_stopped() {
+        let scope = xai_tty_utils::ProcessScope::new();
+        let mut cmd = std::process::Command::new("/bin/sleep");
+        cmd.arg("30")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        xai_tty_utils::detach_std_command(&mut cmd);
+        let child = cmd.spawn().expect("spawn sleep");
+        let group = scope.enroll_std(&child).expect("enroll sleep");
+        let weak = Arc::downgrade(&group);
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let reader = thread::spawn(|| {});
+        let handle = ChildCaptureHandle::new(child, Some(group), stop, reader);
+        assert!(
+            weak.upgrade().is_some(),
+            "process group must stay enrolled while capture is active"
+        );
+
+        handle.stop();
+        assert!(
+            weak.upgrade().is_none(),
+            "process group must be dropped once capture stops and reaps child"
         );
     }
 }
