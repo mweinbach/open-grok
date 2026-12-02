@@ -178,276 +178,347 @@ pub fn draw_live(app: &mut AppView, terminal: &mut PagerTerminal) {
                 return (None, None);
             }
             if let Some(modal) = super::overlay::active_modal(agent) {
-                let status_h = 1u16.min(area.height);
-                let status_line_height = status_line_frame
-                    .height()
-                    .min(area.height.saturating_sub(status_h + 1));
-                let content_w = area.width as usize;
-                let modal_h = super::overlay::modal_height(modal, agent, term_h, content_w)
-                    .min(area.height.saturating_sub(status_h + status_line_height))
-                    .max(1);
-                let tail_h = area
-                    .height
-                    .saturating_sub(status_h + modal_h + status_line_height);
-                let tick = (now_millis() / 100) as u64;
-                if tail_h > 0 {
-                    let turn_running = minimal_api::is_turn_or_wake_running(agent);
-                    draw_tail(
-                        frame.buffer_mut(),
-                        Rect {
-                            x: area.x,
-                            y: area.y,
-                            width: area.width,
-                            height: tail_h,
-                        },
-                        &agent.scrollback,
-                        turn_running,
-                        &theme,
-                        &commit_app,
-                        &agent.session.cwd,
-                        tick,
-                    );
-                }
-                render_minimal_status(
+                let cursor = render_live_modal_area(
                     frame.buffer_mut(),
-                    inset_left(
-                        Rect {
-                            x: area.x,
-                            y: area.y + tail_h,
-                            width: area.width,
-                            height: status_h,
-                        },
-                        row_inset,
-                    ),
+                    area,
                     agent,
+                    modal,
                     &status_activity,
                     transcript_progress,
-                    &theme,
-                );
-                let modal_area = Rect {
-                    x: area.x,
-                    y: area.y + tail_h + status_h,
-                    width: area.width,
-                    height: modal_h,
-                };
-                if status_line_height > 0 {
-                    render_config_status_line(
-                        frame.buffer_mut(),
-                        Rect {
-                            x: area.x,
-                            y: modal_area.y + modal_h,
-                            width: area.width,
-                            height: status_line_height,
-                        },
-                        agent,
-                        &status_line_frame,
-                        &theme,
-                    );
-                }
-                let cursor = super::overlay::render_modal(
-                    frame.buffer_mut(),
-                    modal_area,
-                    modal,
-                    agent,
-                    &theme,
+                    &status_line_frame,
+                    &commit_app,
+                    row_inset,
                     term_h,
+                    &theme,
                 );
                 return (cursor, None);
             }
-            let status_h = 1u16.min(area.height);
-            let status_line_height = status_line_frame
-                .height()
-                .min(area.height.saturating_sub(status_h + 1));
-            let overlay_h = super::overlay::overlay_rows(&agent.prompt, area.width).min(
-                area.height
-                    .saturating_sub(status_h + status_line_height + 1),
-            );
-            let info_h = if overlay_h == 0 {
-                1u16.min(
-                    area.height
-                        .saturating_sub(status_h + status_line_height + 1),
-                )
-            } else {
-                0
-            };
-            let below_h = overlay_h + info_h + status_line_height;
-            let avail = area.height.saturating_sub(status_h + below_h);
-            let prompt_h = agent
-                .prompt
-                .desired_height(area.width, &style, false, avail)
-                .min(avail)
-                .max(1);
-            let rest = avail.saturating_sub(prompt_h);
-            let raw_btw = if minimal_api::minimal_btw_surface_available(agent) {
-                xai_grok_pager::views::btw_overlay::btw_panel_height(
-                    agent.btw_state.as_ref(),
-                    area.width,
-                )
-            } else {
-                0
-            };
-            let btw_desired = minimal_api::minimal_btw_visible_height(raw_btw, area.width, rest);
-            let after_btw = rest.saturating_sub(btw_desired);
-            let todos_cap = if force_todos {
-                after_btw
-            } else {
-                after_btw.min(crate::todo::MAX_TODO_ROWS)
-            };
-            let todo_lines = if show_todos {
-                crate::todo::todo_panel_lines(agent, todos_cap, force_todos)
-            } else {
-                Vec::new()
-            };
-            let todos_h = (todo_lines.len() as u16).min(after_btw);
-            let btw_h = btw_desired;
-            let tail_h = rest.saturating_sub(todos_h + btw_h);
-            let tick = agent.scrollback.animation_tick();
-            if tail_h > 0 {
-                let tail_area = Rect {
-                    x: area.x,
-                    y: area.y,
-                    width: area.width,
-                    height: tail_h,
-                };
-                let turn_running = minimal_api::is_turn_or_wake_running(agent);
-                draw_tail(
-                    frame.buffer_mut(),
-                    tail_area,
-                    &agent.scrollback,
-                    turn_running,
-                    &theme,
-                    &commit_app,
-                    &agent.session.cwd,
-                    tick,
-                );
-            }
-            if todos_h > 0 {
-                crate::todo::render_todo_panel(
-                    frame.buffer_mut(),
-                    inset_left(
-                        Rect {
-                            x: area.x,
-                            y: area.y + tail_h,
-                            width: area.width,
-                            height: todos_h,
-                        },
-                        row_inset,
-                    ),
-                    &theme,
-                    &todo_lines,
-                );
-            }
-            let btw_area = paintable_btw_area(
+            render_live_prompt_area(
+                frame.buffer_mut(),
                 area,
+                agent,
+                &style,
+                &status_activity,
+                transcript_progress,
+                &status_line_frame,
+                &commit_app,
+                layout_cfg,
+                compact,
+                row_inset,
+                force_todos,
+                show_todos,
+                queued,
+                pending_hint.as_deref(),
+                transcript_hint,
+                &theme,
+            )
+        },
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_live_modal_area(
+    buf: &mut Buffer,
+    area: Rect,
+    agent: &mut xai_grok_pager::app::agent_view::AgentView,
+    modal: super::overlay::Modal,
+    status_activity: &Option<xai_grok_pager::acp::tracker::TurnActivity>,
+    transcript_progress: Option<(usize, usize)>,
+    status_line_frame: &xai_grok_pager::views::status_line::StatusLineFrame,
+    commit_app: &xai_grok_pager::appearance::AppearanceConfig,
+    row_inset: u16,
+    term_h: u16,
+    theme: &Theme,
+) -> Option<(u16, u16)> {
+    if area.height == 0 || area.width < 4 {
+        return None;
+    }
+    let status_h = if area.height >= 2 { 1 } else { 0 };
+    let status_line_height = status_line_frame
+        .height()
+        .min(area.height.saturating_sub(status_h + 1));
+    let content_w = area.width as usize;
+    let max_modal_h = area.height.saturating_sub(status_h + status_line_height);
+    let modal_h = super::overlay::modal_height(modal, agent, term_h, content_w)
+        .min(max_modal_h)
+        .max(1u16.min(max_modal_h));
+    let tail_h = area
+        .height
+        .saturating_sub(status_h + modal_h + status_line_height);
+    let tick = (now_millis() / 100) as u64;
+    if tail_h > 0 {
+        let turn_running = minimal_api::is_turn_or_wake_running(agent);
+        draw_tail(
+            buf,
+            Rect {
+                x: area.x,
+                y: area.y,
+                width: area.width,
+                height: tail_h,
+            },
+            &agent.scrollback,
+            turn_running,
+            theme,
+            commit_app,
+            &agent.session.cwd,
+            tick,
+        );
+    }
+    if status_h > 0 {
+        render_minimal_status(
+            buf,
+            inset_left(
                 Rect {
                     x: area.x,
-                    y: area.y.saturating_add(tail_h).saturating_add(todos_h),
-                    width: area.width,
-                    height: btw_h,
-                },
-            );
-            if let (Some(btw), Some(btw_area)) = (agent.btw_state.as_ref(), btw_area) {
-                let focused = minimal_api::btw_focused(agent);
-                xai_grok_pager::views::btw_overlay::render_btw_panel(
-                    frame.buffer_mut(),
-                    btw,
-                    btw_area,
-                    tick,
-                    focused,
-                    None,
-                    &mut agent.last_btw_selection_model,
-                    None,
-                    &[],
-                    None,
-                );
-                agent.last_btw_area = btw_area;
-            }
-            let status_area = inset_left(
-                Rect {
-                    x: area.x,
-                    y: area.y + tail_h + todos_h + btw_h,
+                    y: area.y + tail_h,
                     width: area.width,
                     height: status_h,
                 },
                 row_inset,
-            );
-            render_minimal_status(
-                frame.buffer_mut(),
-                status_area,
-                agent,
-                &status_activity,
-                transcript_progress,
-                &theme,
-            );
-            let prompt_area = Rect {
+            ),
+            agent,
+            status_activity,
+            transcript_progress,
+            theme,
+        );
+    }
+    let modal_area = Rect {
+        x: area.x,
+        y: area.y + tail_h + status_h,
+        width: area.width,
+        height: modal_h,
+    };
+    if status_line_height > 0 {
+        render_config_status_line(
+            buf,
+            Rect {
                 x: area.x,
-                y: area.y + tail_h + todos_h + btw_h + status_h,
+                y: modal_area.y + modal_h,
                 width: area.width,
-                height: prompt_h,
-            };
-            if overlay_h > 0 {
-                let overlay_area = Rect {
-                    height: area.height.saturating_sub(status_line_height),
-                    ..area
-                };
-                super::overlay::render(
-                    frame.buffer_mut(),
-                    overlay_area,
-                    prompt_area,
-                    &mut agent.prompt,
-                    layout_cfg,
-                    compact,
-                    &theme,
-                );
-            } else if info_h > 0 {
-                let info_area = inset_left(
-                    Rect {
-                        x: area.x,
-                        y: prompt_area.y + prompt_h,
-                        width: area.width,
-                        height: info_h,
-                    },
-                    row_inset,
-                );
-                if let Some(hint) = &pending_hint {
-                    render_exit_hint(frame.buffer_mut(), info_area, &theme, hint);
-                } else {
-                    render_prompt_info(
-                        frame.buffer_mut(),
-                        info_area,
-                        agent,
-                        queued,
-                        transcript_hint,
-                        &theme,
-                    );
-                }
-            }
-            if status_line_height > 0 {
-                render_config_status_line(
-                    frame.buffer_mut(),
-                    Rect {
-                        x: area.x,
-                        y: prompt_area.y + prompt_h + overlay_h + info_h,
-                        width: area.width,
-                        height: status_line_height,
-                    },
-                    agent,
-                    &status_line_frame,
-                    &theme,
-                );
-            }
-            let result =
-                agent
-                    .prompt
-                    .draw(frame.buffer_mut(), prompt_area, None, &style, None, None);
-            (
-                result.cursor_pos,
-                result
-                    .post_flush_escapes
-                    .map(xai_grok_pager::terminal::overlay::PostFlush::from),
-            )
+                height: status_line_height,
+            },
+            agent,
+            status_line_frame,
+            theme,
+        );
+    }
+    if modal_area.height > 0 {
+        super::overlay::render_modal(buf, modal_area, modal, agent, theme, term_h)
+    } else {
+        None
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_live_prompt_area(
+    buf: &mut Buffer,
+    area: Rect,
+    agent: &mut xai_grok_pager::app::agent_view::AgentView,
+    style: &PromptStyle,
+    status_activity: &Option<xai_grok_pager::acp::tracker::TurnActivity>,
+    transcript_progress: Option<(usize, usize)>,
+    status_line_frame: &xai_grok_pager::views::status_line::StatusLineFrame,
+    commit_app: &xai_grok_pager::appearance::AppearanceConfig,
+    layout_cfg: &xai_grok_pager::appearance::LayoutConfig,
+    compact: bool,
+    row_inset: u16,
+    force_todos: bool,
+    show_todos: bool,
+    queued: usize,
+    pending_hint: Option<&str>,
+    transcript_hint: &str,
+    theme: &Theme,
+) -> (
+    Option<(u16, u16)>,
+    Option<xai_grok_pager::terminal::overlay::PostFlush>,
+) {
+    if area.height == 0 || area.width < 4 {
+        return (None, None);
+    }
+    let status_h = if area.height >= 2 { 1 } else { 0 };
+    let status_line_height = status_line_frame
+        .height()
+        .min(area.height.saturating_sub(status_h + 1));
+    let overlay_h = super::overlay::overlay_rows(&agent.prompt, area.width).min(
+        area.height
+            .saturating_sub(status_h + status_line_height + 1),
+    );
+    let info_h = if overlay_h == 0 {
+        1u16.min(
+            area.height
+                .saturating_sub(status_h + status_line_height + 1),
+        )
+    } else {
+        0
+    };
+    let below_h = overlay_h + info_h + status_line_height;
+    let avail = area.height.saturating_sub(status_h + below_h);
+    let prompt_h = agent
+        .prompt
+        .desired_height(area.width, style, false, avail)
+        .min(avail)
+        .max(1u16.min(avail));
+    let rest = avail.saturating_sub(prompt_h);
+    let raw_btw = if minimal_api::minimal_btw_surface_available(agent) {
+        xai_grok_pager::views::btw_overlay::btw_panel_height(agent.btw_state.as_ref(), area.width)
+    } else {
+        0
+    };
+    let btw_desired = minimal_api::minimal_btw_visible_height(raw_btw, area.width, rest);
+    let after_btw = rest.saturating_sub(btw_desired);
+    let todos_cap = if force_todos {
+        after_btw
+    } else {
+        after_btw.min(crate::todo::MAX_TODO_ROWS)
+    };
+    let todo_lines = if show_todos {
+        crate::todo::todo_panel_lines(agent, todos_cap, force_todos)
+    } else {
+        Vec::new()
+    };
+    let todos_h = (todo_lines.len() as u16).min(after_btw);
+    let btw_h = btw_desired;
+    let tail_h = rest.saturating_sub(todos_h + btw_h);
+    let tick = agent.scrollback.animation_tick();
+    if tail_h > 0 {
+        let tail_area = Rect {
+            x: area.x,
+            y: area.y,
+            width: area.width,
+            height: tail_h,
+        };
+        let turn_running = minimal_api::is_turn_or_wake_running(agent);
+        draw_tail(
+            buf,
+            tail_area,
+            &agent.scrollback,
+            turn_running,
+            theme,
+            commit_app,
+            &agent.session.cwd,
+            tick,
+        );
+    }
+    if todos_h > 0 {
+        crate::todo::render_todo_panel(
+            buf,
+            inset_left(
+                Rect {
+                    x: area.x,
+                    y: area.y + tail_h,
+                    width: area.width,
+                    height: todos_h,
+                },
+                row_inset,
+            ),
+            theme,
+            &todo_lines,
+        );
+    }
+    let btw_area = paintable_btw_area(
+        area,
+        Rect {
+            x: area.x,
+            y: area.y.saturating_add(tail_h).saturating_add(todos_h),
+            width: area.width,
+            height: btw_h,
         },
     );
+    if let (Some(btw), Some(btw_area)) = (agent.btw_state.as_ref(), btw_area) {
+        let focused = minimal_api::btw_focused(agent);
+        xai_grok_pager::views::btw_overlay::render_btw_panel(
+            buf,
+            btw,
+            btw_area,
+            tick,
+            focused,
+            None,
+            &mut agent.last_btw_selection_model,
+            None,
+            &[],
+            None,
+        );
+        agent.last_btw_area = btw_area;
+    }
+    if status_h > 0 {
+        let status_area = inset_left(
+            Rect {
+                x: area.x,
+                y: area.y + tail_h + todos_h + btw_h,
+                width: area.width,
+                height: status_h,
+            },
+            row_inset,
+        );
+        render_minimal_status(
+            buf,
+            status_area,
+            agent,
+            status_activity,
+            transcript_progress,
+            theme,
+        );
+    }
+    let prompt_area = Rect {
+        x: area.x,
+        y: area.y + tail_h + todos_h + btw_h + status_h,
+        width: area.width,
+        height: prompt_h,
+    };
+    if overlay_h > 0 {
+        let overlay_area = Rect {
+            height: area.height.saturating_sub(status_line_height),
+            ..area
+        };
+        super::overlay::render(
+            buf,
+            overlay_area,
+            prompt_area,
+            &mut agent.prompt,
+            layout_cfg,
+            compact,
+            theme,
+        );
+    } else if info_h > 0 {
+        let info_area = inset_left(
+            Rect {
+                x: area.x,
+                y: prompt_area.y + prompt_h,
+                width: area.width,
+                height: info_h,
+            },
+            row_inset,
+        );
+        if let Some(hint) = pending_hint {
+            render_exit_hint(buf, info_area, theme, hint);
+        } else {
+            render_prompt_info(buf, info_area, agent, queued, transcript_hint, theme);
+        }
+    }
+    if status_line_height > 0 {
+        render_config_status_line(
+            buf,
+            Rect {
+                x: area.x,
+                y: prompt_area.y + prompt_h + overlay_h + info_h,
+                width: area.width,
+                height: status_line_height,
+            },
+            agent,
+            status_line_frame,
+            theme,
+        );
+    }
+    if prompt_area.height == 0 {
+        return (None, None);
+    }
+    let result = agent.prompt.draw(buf, prompt_area, None, style, None, None);
+    (
+        result.cursor_pos,
+        result
+            .post_flush_escapes
+            .map(xai_grok_pager::terminal::overlay::PostFlush::from),
+    )
 }
 fn live_tail_renderer<'a>(
     entry: &'a xai_grok_pager::scrollback::entry::ScrollbackEntry,
@@ -1216,5 +1287,63 @@ mod tests {
             std::time::Duration::ZERO,
         ));
         assert!(minimal_pending_hint(&expired).is_none());
+    }
+
+    #[test]
+    fn live_prompt_and_plan_modal_never_panic_on_tiny_viewports() {
+        let appearance = xai_grok_pager::appearance::AppearanceConfig::default();
+        let commit_app = super::super::commit::committed_appearance(&appearance);
+        let theme = Theme::current();
+        let status_line_frame = xai_grok_pager::views::status_line::StatusLineFrame::Off;
+        let row_inset = live_left_inset(&appearance);
+        let layout_cfg = &appearance.scrollback.layout;
+
+        for y in 0..=2u16 {
+            for height in 0..=6u16 {
+                for width in 0..=10u16 {
+                    let area = Rect::new(0, y, width, height);
+                    let mut a = agent();
+                    let style = prompt_style(&appearance, a.prompt_input_mode, &theme, false);
+                    let activity = minimal_advance_phase_timer(&mut a);
+                    let mut buf = Buffer::empty(area);
+                    let _ = render_live_prompt_area(
+                        &mut buf,
+                        area,
+                        &mut a,
+                        &style,
+                        &activity,
+                        None,
+                        &status_line_frame,
+                        &commit_app,
+                        layout_cfg,
+                        appearance.prompt.compact,
+                        row_inset,
+                        false,
+                        false,
+                        0,
+                        None,
+                        "/transcript",
+                        &theme,
+                    );
+
+                    let mut modal_agent = agent();
+                    let modal_activity = minimal_advance_phase_timer(&mut modal_agent);
+                    let mut modal_buf = Buffer::empty(area);
+                    let _ = render_live_modal_area(
+                        &mut modal_buf,
+                        area,
+                        &mut modal_agent,
+                        super::super::overlay::Modal::Plan,
+                        &modal_activity,
+                        None,
+                        &status_line_frame,
+                        &commit_app,
+                        row_inset,
+                        height,
+                        &theme,
+                    );
+                }
+            }
+        }
     }
 }

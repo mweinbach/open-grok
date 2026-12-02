@@ -68,9 +68,10 @@ pub(super) fn active(agent: &AgentView) -> Option<ListPanel> {
 }
 
 /// Target viewport height for the active list panel: chrome + the exact body
-/// height, clamped to `[CHROME_ROWS + 1, ceiling]`. Sizing to the exact content
-/// height keeps the footer directly under the last row (no blank band); when the
-/// body exceeds `ceiling` the list scrolls internally.
+/// height, clamped to `ceiling` (at least `CHROME_ROWS + 1` when `ceiling`
+/// allows). Sizing to the exact content height keeps the footer directly under
+/// the last row (no blank band); when the body exceeds `ceiling` the list
+/// scrolls internally.
 pub(super) fn panel_height(agent: &AgentView, kind: ListPanel, width: u16, ceiling: u16) -> u16 {
     let body = match kind {
         ListPanel::Resume => resume_body_rows(agent, width),
@@ -78,7 +79,8 @@ pub(super) fn panel_height(agent: &AgentView, kind: ListPanel, width: u16, ceili
     };
     CHROME_ROWS
         .saturating_add(body)
-        .clamp(CHROME_ROWS + 1, ceiling.max(CHROME_ROWS + 1))
+        .max(CHROME_ROWS + 1)
+        .min(ceiling)
 }
 
 /// Render the active list panel into `area` (the whole live region). Returns the
@@ -103,43 +105,81 @@ pub(super) fn render(
 
 /// Split `area` into (title_row, second_row, divider_row, list_area, footer_row).
 /// `second_row` hosts the subtitle (mcps) or the search bar (resume).
+/// Every returned rect is strictly contained within `area` (zero-height when
+/// `area.height` is too short for that chrome band).
 fn chrome_layout(area: Rect) -> (Rect, Rect, Rect, Rect, Rect) {
-    let row = |dy: u16| Rect {
-        x: area.x,
-        y: area.y + dy,
-        width: area.width,
-        height: 1,
+    let bottom = area.bottom();
+    let row = |dy: u16| {
+        let y = area.y.saturating_add(dy);
+        Rect {
+            x: area.x,
+            y: y.min(bottom),
+            width: area.width,
+            height: u16::from(y < bottom),
+        }
     };
     let title = row(0);
     let second = row(1);
-    let divider = row(2);
-    let footer = Rect {
-        x: area.x,
-        y: area.y + area.height - 1,
-        ..row(0)
+    let divider = if area.height >= 3 {
+        row(2)
+    } else {
+        Rect {
+            x: area.x,
+            y: bottom,
+            width: area.width,
+            height: 0,
+        }
     };
+    let footer = if area.height >= 4 {
+        Rect {
+            x: area.x,
+            y: area.y + area.height - 1,
+            width: area.width,
+            height: 1,
+        }
+    } else {
+        Rect {
+            x: area.x,
+            y: bottom,
+            width: area.width,
+            height: 0,
+        }
+    };
+    let list_h = area.height.saturating_sub(CHROME_ROWS);
     let list = Rect {
         x: area.x,
-        y: area.y + 3,
+        y: area.y.saturating_add(3).min(bottom),
         width: area.width,
-        height: area.height.saturating_sub(CHROME_ROWS),
+        height: list_h,
     };
     (title, second, divider, list, footer)
 }
 
 fn render_title(buf: &mut Buffer, row: Rect, theme: &Theme, title: &str) {
+    if row.height == 0 || row.width == 0 || row.y < buf.area.y || row.y >= buf.area.bottom() {
+        return;
+    }
     buf.set_style(row, Style::default().bg(Color::Reset));
     let style = Style::default()
         .fg(theme.accent_user)
         .bg(Color::Reset)
         .add_modifier(Modifier::BOLD);
-    buf.set_span(row.x + 1, row.y, &Span::styled(title, style), row.width);
+    let max_w = row.width.saturating_sub(1);
+    if max_w > 0 {
+        buf.set_span(row.x + 1, row.y, &Span::styled(title, style), max_w);
+    }
 }
 
 fn render_dim_line(buf: &mut Buffer, row: Rect, theme: &Theme, text: &str) {
+    if row.height == 0 || row.width == 0 || row.y < buf.area.y || row.y >= buf.area.bottom() {
+        return;
+    }
     buf.set_style(row, Style::default().bg(Color::Reset));
     let style = theme.dim().bg(Color::Reset);
-    buf.set_span(row.x + 1, row.y, &Span::styled(text, style), row.width);
+    let max_w = row.width.saturating_sub(1);
+    if max_w > 0 {
+        buf.set_span(row.x + 1, row.y, &Span::styled(text, style), max_w);
+    }
 }
 
 /// `/resume` session picker: Enter picks a session.
@@ -153,6 +193,9 @@ fn render_footer(buf: &mut Buffer, row: Rect, theme: &Theme, text: &str) {
 }
 
 fn render_divider(buf: &mut Buffer, row: Rect, theme: &Theme) {
+    if row.height == 0 || row.width == 0 || row.y < buf.area.y || row.y >= buf.area.bottom() {
+        return;
+    }
     picker::render_divider(buf, row.x, row.y, row.width, theme, None);
 }
 
@@ -250,23 +293,27 @@ fn render_resume(
 
     render_title(buf, title_row, theme, "Resume session");
     // Focus-aware search bar (cursor only when search is focused).
-    minimal_api::render_picker_search_bar(
-        buf,
-        Rect::new(
-            search_row.x + 1,
-            search_row.y,
-            search_row.width.saturating_sub(1),
-            1,
-        ),
-        theme,
-        state,
-        true,
-        None,
-    );
+    if search_row.height > 0 && search_row.width > 1 {
+        minimal_api::render_picker_search_bar(
+            buf,
+            Rect::new(
+                search_row.x + 1,
+                search_row.y,
+                search_row.width.saturating_sub(1),
+                1,
+            ),
+            theme,
+            state,
+            true,
+            None,
+        );
+    }
     render_divider(buf, divider_row, theme);
 
     // Pinned above the list so it stays visible regardless of list scroll.
-    if let Some(hint) = hidden_hint.as_deref() {
+    if let Some(hint) = hidden_hint.as_deref()
+        && list_area.height > 0
+    {
         render_dim_line(
             buf,
             Rect {
@@ -276,7 +323,7 @@ fn render_resume(
             theme,
             hint,
         );
-        list_area.y += 1;
+        list_area.y = list_area.y.saturating_add(1);
         list_area.height = list_area.height.saturating_sub(1);
     }
 
@@ -801,7 +848,58 @@ mod tests {
             mcp_server("bravo", McpServerDisplayStatus::Ready, 2),
         ]);
         assert_eq!(panel_height(&a, ListPanel::Mcps, 80, 40), 7);
-        // Clamps to the screen ceiling when content is taller.
-        assert_eq!(panel_height(&a, ListPanel::Mcps, 80, 5), 5);
+        // Clamps to the screen ceiling when content is taller, including tiny terminals.
+        for ceiling in 0..=6 {
+            let h = panel_height(&a, ListPanel::Mcps, 80, ceiling);
+            assert!(
+                h <= ceiling,
+                "panel_height({ceiling}) = {h} must not exceed ceiling"
+            );
+        }
+    }
+
+    #[test]
+    fn resume_and_mcps_panels_never_panic_on_tiny_viewports() {
+        let mut entries: Vec<_> = (0..5)
+            .map(|i| {
+                let mut e = session_entry(&format!("native-{i}"));
+                e.session_kind = Some("headless".into());
+                e
+            })
+            .collect();
+        let mut foreign = session_entry("claude-session");
+        foreign.source = "claude".into();
+        entries.push(foreign);
+
+        let filter = xai_grok_pager::views::session_picker::SourceFilter::Headless;
+        assert!(
+            minimal_api::hidden_external_hint(Some(&entries), filter).is_some(),
+            "test fixture must exercise the pinned hidden_external_hint path"
+        );
+
+        let theme = Theme::current();
+        for y in 0..=2u16 {
+            for height in 0..=6u16 {
+                for width in 0..=10u16 {
+                    let area = Rect::new(0, y, width, height);
+
+                    let mut resume_agent = with_resume(entries.clone());
+                    if let Some(ActiveModal::SessionPicker { source_filter, .. }) =
+                        &mut resume_agent.active_modal
+                    {
+                        *source_filter = filter;
+                    }
+                    let mut buf = Buffer::empty(area);
+                    let _ = render(&mut buf, area, &mut resume_agent, ListPanel::Resume, &theme);
+
+                    let mut mcps_agent = with_mcps(vec![
+                        mcp_server("alpha", McpServerDisplayStatus::Ready, 2),
+                        mcp_server("bravo", McpServerDisplayStatus::Unavailable, 0),
+                    ]);
+                    let mut buf = Buffer::empty(area);
+                    let _ = render(&mut buf, area, &mut mcps_agent, ListPanel::Mcps, &theme);
+                }
+            }
+        }
     }
 }

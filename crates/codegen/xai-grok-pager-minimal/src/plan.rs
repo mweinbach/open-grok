@@ -152,72 +152,96 @@ pub fn render(
     agent: &mut AgentView,
     theme: &Theme,
 ) -> Option<(u16, u16)> {
+    let foc = focus(agent);
+    let has_plan = minimal_api::plan_approval_view(agent)
+        .map(|p| p.has_plan)
+        .unwrap_or(false);
+    let has_comments = minimal_api::plan_approval_view(agent)
+        .map(|p| !p.comments.is_empty())
+        .unwrap_or(false);
+    render_with_focus(buf, area, agent, theme, foc, has_plan, has_comments)
+}
+
+fn render_with_focus(
+    buf: &mut Buffer,
+    area: Rect,
+    agent: &mut AgentView,
+    theme: &Theme,
+    foc: PlanApprovalFocus,
+    has_plan: bool,
+    has_comments: bool,
+) -> Option<(u16, u16)> {
+    let area = area.intersection(buf.area);
     if area.height == 0 || area.width < 4 {
         return None;
     }
-    let foc = focus(agent);
     let input_h: u16 = if foc == PlanApprovalFocus::Prompt {
         1
     } else {
         0
     };
 
-    // header (1) · controls (1) · input (0/1)
-    let controls_y = (area.y + area.height).saturating_sub(1 + input_h);
+    // Layout rows strictly within `area.y..area.bottom()`:
+    // - When feedback input is active (`input_h == 1`):
+    //   - height 1: input only at `area.y`
+    //   - height 2: controls at `area.y`, input at `area.y + 1`
+    //   - height >= 3: header at `area.y`, controls at `bottom - 2`, input at `bottom - 1`
+    // - Otherwise (`input_h == 0`):
+    //   - height 1: controls at `area.y`
+    //   - height >= 2: header at `area.y`, controls at `bottom - 1`
+    let show_header = area.height >= 2 + input_h;
+    let show_controls = area.height >= 1 + input_h;
 
-    // ── header ──
-    let has_plan = minimal_api::plan_approval_view(agent)
-        .map(|p| p.has_plan)
-        .unwrap_or(false);
-    let header_style = Style::default()
-        .fg(theme.accent_user)
-        .bg(Color::Reset)
-        .add_modifier(Modifier::BOLD);
-    buf.set_style(
-        Rect { height: 1, ..area },
-        Style::default().bg(Color::Reset),
-    );
-    buf.set_span(
-        area.x,
-        area.y,
-        &Span::styled(plan_header(has_plan), header_style),
-        area.width,
-    );
+    if show_header {
+        let header_style = Style::default()
+            .fg(theme.accent_user)
+            .bg(Color::Reset)
+            .add_modifier(Modifier::BOLD);
+        buf.set_style(
+            Rect { height: 1, ..area },
+            Style::default().bg(Color::Reset),
+        );
+        buf.set_span(
+            area.x,
+            area.y,
+            &Span::styled(plan_header(has_plan), header_style),
+            area.width,
+        );
+    }
 
-    // ── controls hint ──
-    let has_content = minimal_api::plan_approval_view(agent)
-        .map(|p| !p.comments.is_empty())
-        .unwrap_or(false)
-        || !agent.prompt.text().trim().is_empty();
-    // Tab reopens the preview (including the empty-plan placeholder).
-    let hint = match foc {
-        PlanApprovalFocus::Prompt if has_content => {
-            "enter request changes \u{00b7} tab plan \u{00b7} esc back"
-        }
-        PlanApprovalFocus::Prompt => "enter approve \u{00b7} tab plan \u{00b7} esc back",
-        PlanApprovalFocus::Commenting => "enter save comment \u{00b7} esc cancel",
-        PlanApprovalFocus::Preview => "a approve \u{00b7} s revise \u{00b7} q keep planning",
-    };
-    let hint_style = theme.dim().bg(Color::Reset);
-    let controls_rect = Rect {
-        x: area.x,
-        y: controls_y,
-        width: area.width,
-        height: 1,
-    };
-    buf.set_style(controls_rect, hint_style);
-    buf.set_span(
-        area.x,
-        controls_y,
-        &Span::styled(hint, hint_style),
-        area.width,
-    );
+    if show_controls {
+        let controls_y = area.y + area.height - 1 - input_h;
+        let has_content = has_comments || !agent.prompt.text().trim().is_empty();
+        // Tab reopens the preview (including the empty-plan placeholder).
+        let hint = match foc {
+            PlanApprovalFocus::Prompt if has_content => {
+                "enter request changes \u{00b7} tab plan \u{00b7} esc back"
+            }
+            PlanApprovalFocus::Prompt => "enter approve \u{00b7} tab plan \u{00b7} esc back",
+            PlanApprovalFocus::Commenting => "enter save comment \u{00b7} esc cancel",
+            PlanApprovalFocus::Preview => "a approve \u{00b7} s revise \u{00b7} q keep planning",
+        };
+        let hint_style = theme.dim().bg(Color::Reset);
+        let controls_rect = Rect {
+            x: area.x,
+            y: controls_y,
+            width: area.width,
+            height: 1,
+        };
+        buf.set_style(controls_rect, hint_style);
+        buf.set_span(
+            area.x,
+            controls_y,
+            &Span::styled(hint, hint_style),
+            area.width,
+        );
+    }
 
     // ── feedback input (revise mode) ──
     if input_h > 0 {
         let row = Rect {
             x: area.x,
-            y: (area.y + area.height).saturating_sub(1),
+            y: area.y + area.height - 1,
             width: area.width,
             height: 1,
         };
@@ -275,5 +299,31 @@ mod tests {
 
         let real = plan_scrollback_body(Some("# Plan\n- do it"));
         assert_eq!(real, "# Plan\n- do it");
+    }
+
+    #[test]
+    fn plan_render_never_panics_on_tiny_viewports_or_nonzero_origin() {
+        let theme = Theme::current();
+        let focuses = [
+            PlanApprovalFocus::Preview,
+            PlanApprovalFocus::Prompt,
+            PlanApprovalFocus::Commenting,
+        ];
+        for foc in focuses {
+            for y in 0..=3u16 {
+                for height in 0..=6u16 {
+                    for width in 0..=10u16 {
+                        let area = Rect::new(0, y, width, height);
+                        let mut buf = Buffer::empty(area);
+                        let mut agent = minimal_api::test_agent_view(
+                            Some("s1"),
+                            std::path::PathBuf::from("/tmp"),
+                        );
+                        let _ =
+                            render_with_focus(&mut buf, area, &mut agent, &theme, foc, true, false);
+                    }
+                }
+            }
+        }
     }
 }

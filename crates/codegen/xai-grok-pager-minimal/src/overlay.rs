@@ -155,7 +155,7 @@ pub fn sync_viewport(app: &mut AppView, terminal: &mut PagerTerminal) {
     }
     let width = terminal.viewport_area().width;
 
-    let target = compute_target(app, term_h, width);
+    let target = compute_target(app, term_h, width).min(term_h);
 
     let cur = terminal.viewport_area();
     if cur.height == target {
@@ -185,6 +185,7 @@ pub fn sync_viewport(app: &mut AppView, terminal: &mut PagerTerminal) {
         // height, but that is harmless: `set_viewport_height` judges grow/shrink
         // against the live area height, and it is resynced on the next frame.)
         terminal.set_viewport_area(Rect {
+            y: cur.y.min(term_h.saturating_sub(target)),
             height: target,
             ..cur
         });
@@ -221,8 +222,8 @@ fn will_commit(app: &AppView) -> bool {
 /// Resolve the target viewport height for the active agent's overlay state.
 fn compute_target(app: &mut AppView, term_h: u16, width: u16) -> u16 {
     let minimal_live_rows = app.appearance.minimal_live_rows;
-    let ceiling = term_h.saturating_sub(1).max(3);
-    let base = minimal_live_rows.clamp(3, ceiling);
+    let ceiling = term_h.saturating_sub(1).max(3).min(term_h);
+    let base = minimal_live_rows.max(3).min(ceiling);
     let status_line_height = minimal_api::status_line_frame(app)
         .height()
         .min(ceiling.saturating_sub(2));

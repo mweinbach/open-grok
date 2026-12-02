@@ -25,6 +25,11 @@ use xai_grok_pager::theme::Theme;
 /// Narrowest viewport the bordered card fits in.
 pub(crate) const MIN_CARD_WIDTH: u16 = 8;
 
+/// Whether the terminal geometry is large enough to commit the welcome card.
+pub(crate) fn can_commit_welcome(viewport_width: u16, screen_height: u16) -> bool {
+    viewport_width >= MIN_CARD_WIDTH && screen_height > 0
+}
+
 /// Commit the welcome card when one is pending (set at session start / `/new`).
 ///
 /// Called at the top of the minimal draw, before `commit_active`, so the card
@@ -33,8 +38,11 @@ pub fn maybe_commit_welcome(app: &mut AppView, terminal: &mut PagerTerminal) {
     if !minimal_api::minimal_welcome_pending(app) {
         return;
     }
-    // Too narrow to draw a bordered card: leave the flag set and retry next frame (e.g. during an initial 0-width probe).
-    if terminal.viewport_area().width < MIN_CARD_WIDTH {
+    // Too narrow or zero-height PTY to draw a bordered card: leave the flag set and retry next frame (e.g. during an initial 0-width/0-height probe).
+    if !can_commit_welcome(
+        terminal.viewport_area().width,
+        terminal.last_known_area().height,
+    ) {
         return;
     }
     // A failed insert keeps the flag set for a retry next frame
@@ -144,4 +152,24 @@ pub(crate) fn print_welcome_card(
     // A trailing gap, matching every committed block, separates the first conversation block from the card
     super::commit::insert_gap(terminal);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn welcome_commit_guard_rejects_zero_height_and_narrow_width() {
+        for width in 0..=12 {
+            assert!(
+                !can_commit_welcome(width, 0),
+                "0-height PTY must never commit welcome card (width={width})"
+            );
+        }
+        for width in 0..MIN_CARD_WIDTH {
+            assert!(!can_commit_welcome(width, 24));
+        }
+        assert!(can_commit_welcome(MIN_CARD_WIDTH, 1));
+        assert!(can_commit_welcome(80, 24));
+    }
 }
