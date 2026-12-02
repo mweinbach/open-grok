@@ -670,12 +670,13 @@ struct StdioReplayState {
     /// Sessions to restore on reconnect, keyed by session id, in first-seen
     /// order (Vec keeps replay order deterministic).
     sessions: Vec<(String, CachedSession)>,
-    /// cwd/mcp from the most recent `session/new` REQUEST whose response has
-    /// not been observed yet. Folded into `sessions` when the response
-    /// carrying the assigned session id arrives. Never replayed while
-    /// unconfirmed (the id is unknown; the client's own request died with the
-    /// old leader and is its to retry).
-    pending_new: Option<CachedSession>,
+    /// Unconfirmed `session/new` requests keyed by their JSON-RPC `id`, in
+    /// send order. Matched strictly by response `id` in
+    /// [`cache_incoming_session_id`] so pipelined `session/load` responses or
+    /// concurrent `session/new` calls cannot consume or overwrite each other.
+    /// Never replayed while unconfirmed (the id is unknown; the client's own
+    /// request died with the old leader and is its to retry).
+    pending_new: Vec<(serde_json::Value, CachedSession)>,
     /// Most recently created/loaded session id — reported in
     /// `x.ai/leader_reconnected` as the primary restored session.
     last_session_id: Option<String>,
@@ -777,9 +778,12 @@ fn cache_outgoing_acp_state(msg: &str, state: &std::sync::Mutex<StdioReplayState
             s.last_session_id = Some(sid);
         }
         "session/new" => {
+            let Some(id) = json.get("id").filter(|id| !id.is_null()).cloned() else {
+                return;
+            };
             let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
             let params = json.get("params");
-            s.pending_new = Some(CachedSession {
+            let cached = CachedSession {
                 load_request_json: None,
                 cwd: params
                     .and_then(|p| p.get("cwd"))
@@ -788,7 +792,17 @@ fn cache_outgoing_acp_state(msg: &str, state: &std::sync::Mutex<StdioReplayState
                 mcp_servers_json: params
                     .and_then(|p| p.get("mcpServers"))
                     .and_then(|m| serde_json::to_string(m).ok()),
-            });
+            };
+            if let Some((_, existing)) = s.pending_new.iter_mut().find(|(req_id, _)| *req_id == id)
+            {
+                *existing = cached;
+            } else {
+                const MAX_PENDING_NEW: usize = 256;
+                if s.pending_new.len() >= MAX_PENDING_NEW {
+                    s.pending_new.remove(0);
+                }
+                s.pending_new.push((id, cached));
+            }
         }
         "session/close" | "x.ai/session/close" | "_x.ai/session/close" => {
             if let Some(sid) = json
@@ -807,13 +821,27 @@ fn cache_incoming_session_id(msg: &str, state: &std::sync::Mutex<StdioReplayStat
     let Ok(json) = serde_json::from_str::<serde_json::Value>(msg) else {
         return;
     };
+    // Only JSON-RPC responses (no `method`, non-null `id`) can complete a
+    // pending request.
+    if json.get("method").is_some() {
+        return;
+    }
+    let Some(id) = json.get("id").filter(|id| !id.is_null()) else {
+        return;
+    };
+    if json.get("error").is_some() {
+        let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
+        s.pending_new.retain(|(req_id, _)| req_id != id);
+        return;
+    }
     if let Some(sid) = json
         .get("result")
         .and_then(|r| r.get("sessionId").or_else(|| r.get("session_id")))
         .and_then(|v| v.as_str())
     {
         let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(pending) = s.pending_new.take() {
+        if let Some(pos) = s.pending_new.iter().position(|(req_id, _)| req_id == id) {
+            let (_, pending) = s.pending_new.remove(pos);
             s.upsert_session(sid, pending);
         }
         s.last_session_id = Some(sid.to_string());
@@ -1020,16 +1048,71 @@ async fn replay_acp_state_after_reconnect(
         .cloned()
         .or_else(|| restored.last().cloned())
 }
-/// Flush observability, then exit. Used by the agent/headless signal handler.
+/// Clear every stored API-key scope from `$OPENGROK_HOME/auth.json` — both
+/// `xai::api_key` and all non-xAI provider / auxiliary API-key scopes.
+fn clear_all_stored_api_keys(grok_home: &std::path::Path) -> Result<()> {
+    use xai_grok_shell::kimi_models::KimiApiEndpoint;
+    use xai_grok_shell::sampling::ModelProvider;
+
+    const ALL_PROVIDERS: &[ModelProvider] = &[
+        ModelProvider::Xai,
+        ModelProvider::Codex,
+        ModelProvider::Kimi,
+        ModelProvider::Fireworks,
+        ModelProvider::DeepSeek,
+        ModelProvider::Meta,
+        ModelProvider::OpenCodeGo,
+        ModelProvider::Wafer,
+        ModelProvider::Zai,
+        ModelProvider::Runinfra,
+        ModelProvider::Gemini,
+        ModelProvider::OpenRouter,
+        ModelProvider::Custom,
+    ];
+    for &provider in ALL_PROVIDERS {
+        match provider {
+            ModelProvider::Xai => xai_grok_shell::auth::clear_api_key(grok_home)?,
+            ModelProvider::Kimi => {
+                xai_grok_shell::auth::clear_kimi_api_key(grok_home, KimiApiEndpoint::Platform)?;
+                xai_grok_shell::auth::clear_kimi_api_key(grok_home, KimiApiEndpoint::Code)?;
+            }
+            ModelProvider::Wafer => xai_grok_shell::auth::clear_wafer_api_key(grok_home)?,
+            ModelProvider::Zai => xai_grok_shell::auth::clear_zai_api_key(grok_home)?,
+            ModelProvider::Runinfra => xai_grok_shell::auth::clear_runinfra_api_key(grok_home)?,
+            ModelProvider::Gemini => xai_grok_shell::auth::clear_gemini_api_key(grok_home)?,
+            ModelProvider::Codex
+            | ModelProvider::Fireworks
+            | ModelProvider::DeepSeek
+            | ModelProvider::Meta
+            | ModelProvider::OpenCodeGo
+            | ModelProvider::OpenRouter
+            | ModelProvider::Custom => {
+                xai_grok_shell::auth::clear_provider_api_key(grok_home, provider)?;
+            }
+        }
+    }
+    xai_grok_shell::auth::clear_perplexity_api_key(grok_home)?;
+    Ok(())
+}
+
+/// Reap all enrolled detached child process trees and flush observability
+/// before a hard `std::process::exit`.
+fn prepare_agent_signal_exit(scope: &xai_tty_utils::ProcessScope) {
+    scope.kill_all();
+    xai_grok_telemetry::sentry::flush_on_shutdown();
+    xai_grok_telemetry::otel_layer::shutdown_otel();
+    xai_grok_telemetry::debug_log::flush();
+    finalize_span_profile();
+}
+
+/// Reap child process trees, flush observability, then exit. Used by the
+/// agent/headless signal handler.
 ///
 /// Does NOT write terminal escape codes — agent mode never enables TUI modes.
 /// The TUI has its own signal handler (`app::signal_handler`) that does the
 /// full crossterm teardown.
 fn shutdown_and_flush_telemetry(exit_code: i32) -> ! {
-    xai_grok_telemetry::sentry::flush_on_shutdown();
-    xai_grok_telemetry::otel_layer::shutdown_otel();
-    xai_grok_telemetry::debug_log::flush();
-    finalize_span_profile();
+    prepare_agent_signal_exit(xai_tty_utils::global_process_scope());
     std::process::exit(exit_code);
 }
 fn finalize_span_profile() {
@@ -2331,6 +2414,11 @@ async fn async_main(args: PagerArgs) -> Result<()> {
                 let config = xai_grok_shell::config::load_agent_config_disk_only()
                     .map_err(|e| anyhow::anyhow!("Failed to create agent config: {e}"))?;
                 xai_grok_shell::auth::run_cli_logout(&config)?;
+                if all {
+                    let grok_home = xai_grok_shell::util::grok_home::grok_home();
+                    clear_all_stored_api_keys(&grok_home)?;
+                    println!("Cleared all stored provider API keys.");
+                }
                 xai_grok_shell::instrumentation::finalize_and_exit(0);
             }
             Command::Wrap(_) | Command::Completions { .. } | Command::Clone(_) => {
@@ -3290,18 +3378,16 @@ mod tests {
             let s = state.lock().unwrap();
             assert_eq!(s.sessions.len(), 1);
             assert_eq!(s.sessions[0].0, "s1");
-            assert!(s.pending_new.is_some());
-            assert_eq!(
-                s.pending_new.as_ref().unwrap().cwd.as_deref(),
-                Some("/home")
-            );
+            assert_eq!(s.pending_new.len(), 1);
+            assert_eq!(s.pending_new[0].0, serde_json::json!(3));
+            assert_eq!(s.pending_new[0].1.cwd.as_deref(), Some("/home"));
         }
         cache_incoming_session_id(
             r#"{"jsonrpc":"2.0","id":3,"result":{"sessionId":"s2"}}"#,
             &state,
         );
         let s = state.lock().unwrap();
-        assert!(s.pending_new.is_none());
+        assert!(s.pending_new.is_empty());
         assert_eq!(s.sessions.len(), 2);
         assert_eq!(s.sessions[1].0, "s2");
         assert_eq!(s.sessions[1].1.cwd.as_deref(), Some("/home"));
@@ -3821,5 +3907,174 @@ mod tests {
             Err("boom".to_string()),
             "Err output must pass through unchanged",
         );
+    }
+
+    #[test]
+    fn stdio_replay_state_matches_jsonrpc_id_across_pipelined_load_and_new() {
+        let state = make_state();
+        let load = r#"{"jsonrpc":"2.0","id":10,"method":"session/load","params":{"sessionId":"S1","cwd":"/proj-a","_meta":{"noReplay":true}}}"#;
+        cache_outgoing_acp_state(load, &state);
+        cache_outgoing_acp_state(
+            r#"{"jsonrpc":"2.0","id":11,"method":"session/new","params":{"cwd":"/proj-b"}}"#,
+            &state,
+        );
+        // Response for `session/load` (id 10) arrives carrying `result.sessionId = "S1"`.
+        // It must NOT pop `pending_new` for id 11 or overwrite `S1`'s cached load request.
+        cache_incoming_session_id(
+            r#"{"jsonrpc":"2.0","id":10,"result":{"sessionId":"S1"}}"#,
+            &state,
+        );
+        {
+            let s = state.lock().unwrap();
+            assert_eq!(s.pending_new.len(), 1, "id 11 must still be pending");
+            assert_eq!(s.sessions.len(), 1);
+            assert_eq!(s.sessions[0].0, "S1");
+            assert_eq!(s.sessions[0].1.cwd.as_deref(), Some("/proj-a"));
+            assert_eq!(s.sessions[0].1.load_request_json.as_deref(), Some(load));
+        }
+        // Now response for `session/new` (id 11) arrives.
+        cache_incoming_session_id(
+            r#"{"jsonrpc":"2.0","id":11,"result":{"sessionId":"S2"}}"#,
+            &state,
+        );
+        let s = state.lock().unwrap();
+        assert!(s.pending_new.is_empty());
+        assert_eq!(s.sessions.len(), 2);
+        assert_eq!(s.sessions[1].0, "S2");
+        assert_eq!(s.sessions[1].1.cwd.as_deref(), Some("/proj-b"));
+    }
+
+    #[test]
+    fn stdio_replay_state_handles_concurrent_out_of_order_session_new_and_errors() {
+        let state = make_state();
+        cache_outgoing_acp_state(
+            r#"{"jsonrpc":"2.0","id":20,"method":"session/new","params":{"cwd":"/first"}}"#,
+            &state,
+        );
+        cache_outgoing_acp_state(
+            r#"{"jsonrpc":"2.0","id":21,"method":"session/new","params":{"cwd":"/second"}}"#,
+            &state,
+        );
+        cache_outgoing_acp_state(
+            r#"{"jsonrpc":"2.0","id":22,"method":"session/new","params":{"cwd":"/failed"}}"#,
+            &state,
+        );
+        // id 22 errors out; id 21 succeeds before id 20.
+        cache_incoming_session_id(
+            r#"{"jsonrpc":"2.0","id":22,"error":{"code":-32000,"message":"boom"}}"#,
+            &state,
+        );
+        cache_incoming_session_id(
+            r#"{"jsonrpc":"2.0","id":21,"result":{"sessionId":"S-second"}}"#,
+            &state,
+        );
+        cache_incoming_session_id(
+            r#"{"jsonrpc":"2.0","id":20,"result":{"sessionId":"S-first"}}"#,
+            &state,
+        );
+        let s = state.lock().unwrap();
+        assert!(s.pending_new.is_empty());
+        assert_eq!(s.sessions.len(), 2);
+        assert_eq!(s.sessions[0].0, "S-second");
+        assert_eq!(s.sessions[0].1.cwd.as_deref(), Some("/second"));
+        assert_eq!(s.sessions[1].0, "S-first");
+        assert_eq!(s.sessions[1].1.cwd.as_deref(), Some("/first"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prepare_agent_signal_exit_kills_enrolled_process_scope_children() {
+        let scope = xai_tty_utils::ProcessScope::new();
+        let mut cmd = std::process::Command::new("/bin/sleep");
+        cmd.arg("30")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        xai_tty_utils::detach_std_command(&mut cmd);
+        let mut child = cmd.spawn().expect("spawn sleep");
+        let _group = scope.enroll_std(&child).expect("enroll sleep");
+
+        prepare_agent_signal_exit(&scope);
+        assert!(scope.is_closed(), "scope must be closed after signal exit");
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let exited = loop {
+            if child.try_wait().expect("try_wait").is_some() {
+                break true;
+            }
+            if std::time::Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                break false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        assert!(exited, "enrolled child must be killed by signal exit");
+    }
+
+    #[test]
+    fn clear_all_stored_api_keys_removes_xai_and_all_provider_scopes() {
+        use xai_grok_shell::auth::{
+            read_api_key, read_gemini_api_key, read_kimi_api_key, read_perplexity_api_key,
+            read_provider_api_key, read_runinfra_api_key, read_wafer_api_key, read_zai_api_key,
+            store_api_key, store_gemini_api_key, store_kimi_api_key, store_perplexity_api_key,
+            store_provider_api_key, store_runinfra_api_key, store_wafer_api_key, store_zai_api_key,
+        };
+        use xai_grok_shell::kimi_models::KimiApiEndpoint;
+        use xai_grok_shell::sampling::ModelProvider;
+
+        let unique = format!(
+            "opengrok-logout-all-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let home = std::env::temp_dir().join(unique);
+        std::fs::create_dir_all(&home).expect("create temp home");
+
+        store_api_key(&home, "xai-key").unwrap();
+        store_kimi_api_key(&home, KimiApiEndpoint::Platform, "kimi-plat").unwrap();
+        store_kimi_api_key(&home, KimiApiEndpoint::Code, "kimi-code").unwrap();
+        store_perplexity_api_key(&home, "pplx-key").unwrap();
+        store_wafer_api_key(&home, "wafer-key").unwrap();
+        store_zai_api_key(&home, "zai-key").unwrap();
+        store_runinfra_api_key(&home, "runinfra-key").unwrap();
+        store_gemini_api_key(&home, "gemini-key").unwrap();
+        for provider in [
+            ModelProvider::Fireworks,
+            ModelProvider::DeepSeek,
+            ModelProvider::Meta,
+            ModelProvider::OpenCodeGo,
+            ModelProvider::OpenRouter,
+        ] {
+            store_provider_api_key(&home, provider, "prov-key").unwrap();
+        }
+
+        clear_all_stored_api_keys(&home).expect("clear_all_stored_api_keys");
+
+        assert_eq!(read_api_key(&home), None);
+        assert_eq!(read_kimi_api_key(&home, KimiApiEndpoint::Platform), None);
+        assert_eq!(read_kimi_api_key(&home, KimiApiEndpoint::Code), None);
+        assert_eq!(read_perplexity_api_key(&home), None);
+        assert_eq!(read_wafer_api_key(&home), None);
+        assert_eq!(read_zai_api_key(&home), None);
+        assert_eq!(read_runinfra_api_key(&home), None);
+        assert_eq!(read_gemini_api_key(&home), None);
+        for provider in [
+            ModelProvider::Fireworks,
+            ModelProvider::DeepSeek,
+            ModelProvider::Meta,
+            ModelProvider::OpenCodeGo,
+            ModelProvider::OpenRouter,
+        ] {
+            assert_eq!(read_provider_api_key(&home, provider), None);
+        }
+        assert!(
+            !home.join("auth.json").exists(),
+            "auth.json should be removed once all scopes are cleared"
+        );
+        let _ = std::fs::remove_dir_all(&home);
     }
 }
