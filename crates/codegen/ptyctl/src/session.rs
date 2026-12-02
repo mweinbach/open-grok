@@ -57,9 +57,25 @@ pub struct PtySession {
     generation_tx: Weak<watch::Sender<u64>>,
     /// Last [`RAW_TAIL_CAP`] bytes of raw PTY output for wait-timeout diagnostics.
     raw_tail: Arc<std::sync::Mutex<VecDeque<u8>>>,
-    _shutdown_tx: Option<mpsc::Sender<()>>,
+    /// Broadcast shutdown flag observed by the child waiter and writer tasks.
+    shutdown_tx: watch::Sender<bool>,
+    /// Signaled `true` once the child waiter has terminated and reaped the child.
+    stopped_rx: watch::Receiver<bool>,
+    /// Thread-safe handle to kill the child process on explicit stop or drop.
+    killer: std::sync::Mutex<Box<dyn portable_pty::ChildKiller + Send + Sync>>,
     /// Broadcast channel for real-time PTY output streaming (WebSocket).
     output_tx: broadcast::Sender<Vec<u8>>,
+}
+
+impl Drop for PtySession {
+    fn drop(&mut self) {
+        let _ = self.shutdown_tx.send(true);
+        if self.alive.load(Ordering::SeqCst)
+            && let Ok(mut killer) = self.killer.lock()
+        {
+            let _ = killer.kill();
+        }
+    }
 }
 
 impl PtySession {
@@ -72,6 +88,7 @@ impl PtySession {
         let pty = PtyHandle::spawn(&config.pty).context("failed to spawn PTY")?;
         let (master, mut child, mut reader, mut writer) = pty.into_parts();
         let pid = child.pid();
+        let killer = child.clone_killer();
 
         // Channel for terminal-generated PtyWrite responses.
         let (pty_response_tx, mut pty_response_rx) = mpsc::unbounded_channel::<Vec<u8>>();
@@ -93,8 +110,10 @@ impl PtySession {
         let raw_tail: Arc<std::sync::Mutex<VecDeque<u8>>> =
             Arc::new(std::sync::Mutex::new(VecDeque::with_capacity(RAW_TAIL_CAP)));
 
-        // Shutdown signal.
-        let (shutdown_tx, _shutdown_rx) = mpsc::channel::<()>(1);
+        // Shutdown signal shared by the writer and child-waiter tasks.
+        let (shutdown_tx, mut shutdown_rx_writer) = watch::channel::<bool>(false);
+        let mut shutdown_rx_waiter = shutdown_tx.subscribe();
+        let (stopped_tx, stopped_rx) = watch::channel::<bool>(false);
 
         // Create the terminal.
         let listener = SessionListener::new(pty_response_tx);
@@ -132,6 +151,11 @@ impl PtySession {
         tokio::spawn(async move {
             loop {
                 tokio::select! {
+                    changed = shutdown_rx_writer.changed() => {
+                        if changed.is_err() || *shutdown_rx_writer.borrow() {
+                            break;
+                        }
+                    }
                     Some(bytes) = pty_write_rx.recv() => {
                         if let Err(e) = std::io::Write::write_all(&mut writer, &bytes) {
                             log::debug!("PTY write error: {e}");
@@ -176,17 +200,33 @@ impl PtySession {
         let alive_waiter = alive.clone();
         let exit_code_waiter = exit_code.clone();
         tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_millis(100));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
-                tokio::time::sleep(Duration::from_millis(100)).await;
-                if !alive_waiter.load(Ordering::SeqCst) {
-                    break;
-                }
-                if !child.is_alive() {
-                    if let Ok(code) = child.wait() {
-                        *exit_code_waiter.lock().unwrap() = Some(code);
+                tokio::select! {
+                    changed = shutdown_rx_waiter.changed() => {
+                        if changed.is_err() || *shutdown_rx_waiter.borrow() {
+                            let _ = child.kill();
+                            if let Ok(Ok(code)) = tokio::task::spawn_blocking(move || child.wait()).await {
+                                *exit_code_waiter.lock().unwrap() = Some(code);
+                            }
+                            alive_waiter.store(false, Ordering::SeqCst);
+                            let _ = stopped_tx.send(true);
+                            break;
+                        }
                     }
-                    alive_waiter.store(false, Ordering::SeqCst);
-                    break;
+                    _ = interval.tick() => {
+                        // Always reap the child via `child.wait()` even if the reader
+                        // thread already observed EOF and flipped `alive` to false.
+                        if !child.is_alive() {
+                            if let Ok(code) = child.wait() {
+                                *exit_code_waiter.lock().unwrap() = Some(code);
+                            }
+                            alive_waiter.store(false, Ordering::SeqCst);
+                            let _ = stopped_tx.send(true);
+                            break;
+                        }
+                    }
                 }
             }
         });
@@ -201,7 +241,9 @@ impl PtySession {
             generation_rx,
             generation_tx: generation_tx_weak,
             raw_tail,
-            _shutdown_tx: Some(shutdown_tx),
+            shutdown_tx,
+            stopped_rx,
+            killer: std::sync::Mutex::new(killer),
             output_tx,
         })
     }
@@ -316,11 +358,17 @@ impl PtySession {
         self.wait_handle().wait_for(condition, timeout).await
     }
 
-    /// Stop the session.
+    /// Stop the session, killing and reaping the child process.
     pub async fn stop(&mut self) -> Result<()> {
-        if let Some(tx) = self._shutdown_tx.take() {
-            let _ = tx.send(()).await;
+        let _ = self.shutdown_tx.send(true);
+        if let Ok(mut killer) = self.killer.lock() {
+            let _ = killer.kill();
         }
+        let _ = tokio::time::timeout(
+            Duration::from_secs(5),
+            self.stopped_rx.wait_for(|&stopped| stopped),
+        )
+        .await;
         Ok(())
     }
 }
@@ -602,5 +650,39 @@ pub(crate) mod tests {
         );
 
         shutdown(&session, "exit<CR>").await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn stop_terminates_and_reaps_running_child() {
+        let mut session = start_session(vec!["/bin/sleep".into(), "30".into()]).await;
+        assert!(session.is_alive());
+
+        session.stop().await.unwrap();
+
+        assert!(
+            !session.is_alive(),
+            "session must report alive=false after stop()"
+        );
+        assert!(
+            session.status_basic().2.is_some(),
+            "child exit code must be collected after stop() reaps the child"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn spawn_rejects_empty_command_without_panicking() {
+        let res = PtySession::start(SessionConfig {
+            pty: PtyConfig {
+                command: vec![],
+                cols: 80,
+                rows: 24,
+                cwd: None,
+                env: HashMap::new(),
+            },
+            timeout: None,
+            linger: false,
+        })
+        .await;
+        assert!(res.is_err(), "empty command must fail cleanly");
     }
 }

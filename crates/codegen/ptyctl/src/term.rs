@@ -395,7 +395,7 @@ fn resolve_range(range: &Option<Range<usize>>, max: usize) -> (usize, usize) {
     match range {
         Some(r) => {
             let start = r.start.saturating_sub(1).min(max);
-            let end = r.end.min(max);
+            let end = r.end.min(max).max(start);
             (start, end)
         }
         None => (0, max),

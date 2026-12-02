@@ -82,11 +82,23 @@ impl PtyChild {
     pub fn kill(&mut self) -> Result<()> {
         self.child.kill().context("failed to kill child process")
     }
+
+    /// Clone a thread-safe killer handle for shutdown/drop cleanup.
+    pub fn clone_killer(&self) -> Box<dyn portable_pty::ChildKiller + Send + Sync> {
+        self.child.clone_killer()
+    }
 }
 
 impl PtyHandle {
     /// Spawn a new process in a PTY.
     pub fn spawn(config: &PtyConfig) -> Result<Self> {
+        let Some(program) = config.command.first().filter(|cmd| !cmd.is_empty()) else {
+            anyhow::bail!("PTY command must not be empty");
+        };
+        if config.cols == 0 || config.rows == 0 {
+            anyhow::bail!("PTY dimensions must be non-zero");
+        }
+
         let pty_system = native_pty_system();
 
         let pty_size = PtySize {
@@ -98,7 +110,7 @@ impl PtyHandle {
 
         let pair = pty_system.openpty(pty_size).context("failed to open PTY")?;
 
-        let mut cmd = CommandBuilder::new(&config.command[0]);
+        let mut cmd = CommandBuilder::new(program);
         if config.command.len() > 1 {
             cmd.args(&config.command[1..]);
         }

@@ -4,19 +4,144 @@ use std::sync::Arc;
 
 use axum::Router;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{Query, State};
-use axum::http::StatusCode;
+use axum::extract::{Query, Request, State};
+use axum::http::{StatusCode, header};
+use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Json, Response};
 use axum::routing::{get, post};
 use futures_util::{SinkExt, StreamExt};
 use tokio::sync::Mutex;
-use tower_http::cors::CorsLayer;
 
 use crate::session::{PtySession, WaitCondition, WaitOutcome};
 use crate::term::ScreenOpts;
 
 /// Shared application state.
-type AppState = Arc<Mutex<PtySession>>;
+#[derive(Clone)]
+struct AppState {
+    session: Arc<Mutex<PtySession>>,
+    auth_token: Option<Arc<String>>,
+}
+
+/// Returns true iff `host_port` refers strictly to localhost (`localhost`, `127.0.0.1`, or `[::1]`)
+/// with an optional valid numeric `:port`.
+fn is_localhost_authority(host_port: &str) -> bool {
+    let host_port = host_port.trim();
+    if host_port.is_empty() || host_port.contains(['/', '\\', '@', '?', '#', ' ']) {
+        return false;
+    }
+    let (host, port) = if let Some(rest) = host_port.strip_prefix('[') {
+        let Some((ipv6, after)) = rest.split_once(']') else {
+            return false;
+        };
+        let port = match after {
+            "" => None,
+            s if s.starts_with(':') => Some(&s[1..]),
+            _ => return false,
+        };
+        (ipv6, port)
+    } else if let Some((h, p)) = host_port.rsplit_once(':') {
+        (h, Some(p))
+    } else {
+        (host_port, None)
+    };
+
+    if let Some(p) = port
+        && p.parse::<u16>().is_err()
+    {
+        return false;
+    }
+
+    host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "::1"
+}
+
+/// Returns true iff `origin` is strictly an `http://` or `https://` localhost origin
+/// with no path/query/userinfo.
+fn is_localhost_origin(origin: &str) -> bool {
+    let rest = origin
+        .strip_prefix("http://")
+        .or_else(|| origin.strip_prefix("https://"));
+    let Some(authority) = rest else {
+        return false;
+    };
+    is_localhost_authority(authority)
+}
+
+/// Reject cross-origin browser CSRF, DNS-rebinding `Host` headers, and
+/// unauthenticated control/WebSocket calls (when an auth token is configured).
+async fn enforce_localhost_and_auth(
+    State(state): State<AppState>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let headers = req.headers();
+
+    if let Some(host_val) = headers.get(header::HOST) {
+        let Ok(host_str) = host_val.to_str() else {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(serde_json::json!({"error": "invalid Host header"})),
+            )
+                .into_response();
+        };
+        if !is_localhost_authority(host_str) {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(serde_json::json!({"error": "non-localhost Host rejected"})),
+            )
+                .into_response();
+        }
+    }
+
+    if let Some(origin_val) = headers.get(header::ORIGIN) {
+        let Ok(origin_str) = origin_val.to_str() else {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(serde_json::json!({"error": "invalid Origin header"})),
+            )
+                .into_response();
+        };
+        if !is_localhost_origin(origin_str) {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(serde_json::json!({"error": "cross-origin request rejected"})),
+            )
+                .into_response();
+        }
+    }
+
+    if let Some(fetch_site_val) = headers.get("sec-fetch-site") {
+        let allowed = fetch_site_val
+            .to_str()
+            .is_ok_and(|s| s.eq_ignore_ascii_case("same-origin") || s.eq_ignore_ascii_case("none"));
+        if !allowed {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(serde_json::json!({"error": "cross-site fetch rejected"})),
+            )
+                .into_response();
+        }
+    }
+
+    if let Some(expected_token) = state.auth_token.as_deref() {
+        let path = req.uri().path();
+        if path.starts_with("/control/") || path == "/ws" {
+            let authorized = headers
+                .get(header::AUTHORIZATION)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.strip_prefix("Bearer "))
+                .is_some_and(|tok| tok == expected_token.as_str());
+            if !authorized {
+                return (
+                    StatusCode::UNAUTHORIZED,
+                    Json(serde_json::json!({"error": "missing or invalid bearer token"})),
+                )
+                    .into_response();
+            }
+        }
+    }
+
+    next.run(req).await
+}
 
 /// Query parameters for screen endpoint.
 #[derive(Debug, serde::Deserialize, Default)]
@@ -88,9 +213,17 @@ enum WsClientMessage {
     Resize { cols: u16, rows: u16 },
 }
 
-/// Build the axum router.
+/// Build the axum router with strict localhost Origin/Host protection (no permissive CORS).
 pub fn build_router(session: PtySession) -> Router {
-    let state: AppState = Arc::new(Mutex::new(session));
+    build_router_with_token(session, None)
+}
+
+/// Build the axum router with optional bearer-token enforcement on `/control/*` and `/ws`.
+pub fn build_router_with_token(session: PtySession, auth_token: Option<String>) -> Router {
+    let state = AppState {
+        session: Arc::new(Mutex::new(session)),
+        auth_token: auth_token.map(Arc::new),
+    };
 
     Router::new()
         .route("/query/screen", get(handle_screen))
@@ -103,7 +236,10 @@ pub fn build_router(session: PtySession) -> Router {
         .route("/control/resize", post(handle_resize))
         .route("/control/stop", post(handle_stop))
         .route("/ws", get(handle_ws_upgrade))
-        .layer(CorsLayer::very_permissive())
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            enforce_localhost_and_auth,
+        ))
         .with_state(state)
 }
 
@@ -123,7 +259,7 @@ fn parse_range(s: &str) -> Option<std::ops::Range<usize>> {
         Some(start..end)
     } else {
         let n = s.parse::<usize>().ok()?;
-        Some(n..n + 1)
+        Some(n..n.saturating_add(1))
     }
 }
 
@@ -140,7 +276,7 @@ async fn handle_screen(
     State(state): State<AppState>,
     Query(params): Query<ScreenParams>,
 ) -> Response {
-    let session = state.lock().await;
+    let session = state.session.lock().await;
     let opts = build_screen_opts(&params);
 
     let format = params.format.as_deref().unwrap_or("text");
@@ -161,7 +297,7 @@ async fn handle_screen(
 }
 
 async fn handle_cursor(State(state): State<AppState>) -> Json<serde_json::Value> {
-    let session = state.lock().await;
+    let session = state.session.lock().await;
     let cursor = session.cursor().await;
     Json(serde_json::json!({
         "row": cursor.row,
@@ -170,7 +306,7 @@ async fn handle_cursor(State(state): State<AppState>) -> Json<serde_json::Value>
 }
 
 async fn handle_status(State(state): State<AppState>) -> Json<serde_json::Value> {
-    let session = state.lock().await;
+    let session = state.session.lock().await;
     let status = session.status().await;
     Json(serde_json::json!({
         "alive": status.alive,
@@ -186,7 +322,7 @@ async fn handle_send(
     State(state): State<AppState>,
     Json(req): Json<SendRequest>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
-    let session = state.lock().await;
+    let session = state.session.lock().await;
     match session.send_keys(&req.keys).await {
         Ok(()) => Ok(Json(serde_json::json!({"ok": true}))),
         Err(e) => Err((
@@ -200,7 +336,13 @@ async fn handle_resize(
     State(state): State<AppState>,
     Json(req): Json<ResizeRequest>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
-    let session = state.lock().await;
+    if req.cols == 0 || req.rows == 0 {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"error": "cols and rows must be non-zero"})),
+        ));
+    }
+    let session = state.session.lock().await;
     match session.resize(req.cols, req.rows).await {
         Ok(()) => Ok(Json(serde_json::json!({"ok": true}))),
         Err(e) => Err((
@@ -245,7 +387,7 @@ async fn handle_wait(
         .min(WAIT_MAX_TIMEOUT_MS);
 
     // Clone the wait handles and drop the session guard, or send/screen would block for the whole wait.
-    let handle = state.lock().await.wait_handle();
+    let handle = state.session.lock().await.wait_handle();
     match handle
         .wait_for(condition, std::time::Duration::from_millis(timeout_ms))
         .await
@@ -260,7 +402,7 @@ async fn handle_wait(
 }
 
 async fn handle_stop(State(state): State<AppState>) -> Json<serde_json::Value> {
-    let mut session = state.lock().await;
+    let mut session = state.session.lock().await;
     let _ = session.stop().await;
     Json(serde_json::json!({"ok": true}))
 }
@@ -271,7 +413,7 @@ async fn handle_scrollback(
     State(state): State<AppState>,
     Query(params): Query<ScrollbackParams>,
 ) -> Json<serde_json::Value> {
-    let session = state.lock().await;
+    let session = state.session.lock().await;
     let count = params.lines.unwrap_or(100);
     let lines = session.scrollback(count).await;
     Json(serde_json::json!({
@@ -308,7 +450,7 @@ async fn handle_ws_connection(socket: WebSocket, state: AppState) {
     let (mut ws_tx, mut ws_rx) = socket.split();
 
     // Subscribe to the PTY output broadcast channel.
-    let session = state.lock().await;
+    let session = state.session.lock().await;
     let mut output_rx = session.subscribe();
     drop(session);
 
@@ -332,7 +474,7 @@ async fn handle_ws_connection(socket: WebSocket, state: AppState) {
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => {
                     // PTY output channel closed — process likely exited.
-                    let session = state_output.lock().await;
+                    let session = state_output.session.lock().await;
                     let status = session.status().await;
                     let msg = serde_json::json!({
                         "type": "closed",
@@ -352,13 +494,13 @@ async fn handle_ws_connection(socket: WebSocket, state: AppState) {
             match msg {
                 Message::Binary(bytes) => {
                     // Raw binary input -> PTY.
-                    let session = state_input.lock().await;
+                    let session = state_input.session.lock().await;
                     let _ = session.send_bytes(&bytes).await;
                 }
                 Message::Text(text) => {
                     // JSON-structured command.
                     if let Ok(cmd) = serde_json::from_str::<WsClientMessage>(&text) {
-                        let session = state_input.lock().await;
+                        let session = state_input.session.lock().await;
                         match cmd {
                             WsClientMessage::Input { data } => {
                                 let _ = session.send_bytes(data.as_bytes()).await;
@@ -367,7 +509,9 @@ async fn handle_ws_connection(socket: WebSocket, state: AppState) {
                                 let _ = session.send_keys(&notation).await;
                             }
                             WsClientMessage::Resize { cols, rows } => {
-                                let _ = session.resize(cols, rows).await;
+                                if cols > 0 && rows > 0 {
+                                    let _ = session.resize(cols, rows).await;
+                                }
                             }
                         }
                     }
@@ -491,5 +635,87 @@ mod tests {
             assert!(Instant::now() < deadline, "shell did not exit: {resp}");
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn rejects_cross_origin_csrf_and_handles_max_range_and_stop() {
+        let session = start_session(vec!["/bin/sleep".into(), "30".into()]).await;
+        let router = super::build_router(session);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        // Cross-origin POST /control/send must be rejected with 403 and no permissive CORS header.
+        let body = r#"{"keys":"echo pwned<CR>"}"#;
+        let evil_post = format!(
+            "POST /control/send HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: https://evil.example\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let resp = http(port, &evil_post).await;
+        assert!(resp.starts_with("HTTP/1.1 403"), "{resp}");
+        assert!(
+            !resp
+                .to_ascii_lowercase()
+                .contains("access-control-allow-origin"),
+            "must not emit permissive CORS header: {resp}"
+        );
+
+        // Suffix-spoofed Origin must also be rejected.
+        let spoof_origin = format!(
+            "GET /ws HTTP/1.1\r\nHost: localhost:{port}\r\nOrigin: http://localhost.evil.example\r\nConnection: close\r\n\r\n"
+        );
+        let resp = http(port, &spoof_origin).await;
+        assert!(resp.starts_with("HTTP/1.1 403"), "{resp}");
+
+        // Non-localhost Host (DNS rebinding) must be rejected.
+        let rebind_req =
+            "GET /query/status HTTP/1.1\r\nHost: evil.example:8080\r\nConnection: close\r\n\r\n";
+        let resp = http(port, rebind_req).await;
+        assert!(resp.starts_with("HTTP/1.1 403"), "{resp}");
+
+        // Valid localhost Origin is permitted.
+        let local_origin = format!(
+            "GET /query/status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+        );
+        let resp = http(port, &local_origin).await;
+        assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
+
+        // usize::MAX rows/cols must not overflow-panic.
+        let max_range = format!("/query/screen?rows={}&cols={}", usize::MAX, usize::MAX);
+        let resp = http(port, &get(&max_range)).await;
+        assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
+
+        // POST /control/stop must actually terminate the child process.
+        let resp = http(port, &post_json("/control/stop", "{}")).await;
+        assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
+        let status = http(port, &get("/query/status")).await;
+        assert!(
+            status.contains(r#""alive":false"#),
+            "stop endpoint must terminate child: {status}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn token_protected_router_requires_bearer_on_control_and_ws() {
+        let session = start_session(vec!["/bin/sleep".into(), "30".into()]).await;
+        let router = super::build_router_with_token(session, Some("secret-tok".into()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        let resp = http(port, &post_json("/control/send", r#"{"keys":"hi"}"#)).await;
+        assert!(resp.starts_with("HTTP/1.1 401"), "{resp}");
+
+        let ws_unauth = "GET /ws HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+        let resp = http(port, ws_unauth).await;
+        assert!(resp.starts_with("HTTP/1.1 401"), "{resp}");
+
+        let stop_auth = "POST /control/stop HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer secret-tok\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+        let resp = http(port, stop_auth).await;
+        assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
     }
 }
