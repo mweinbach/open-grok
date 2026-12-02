@@ -11,6 +11,7 @@ pub mod codex_model;
 pub mod conversation;
 pub mod doom_loop;
 pub mod error;
+pub mod gemini_interactions;
 pub mod google_ai_studio;
 pub mod messages;
 pub mod provider_error;

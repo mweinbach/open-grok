@@ -695,6 +695,11 @@ const CUSTOM_MODEL_BACKEND_CHOICES: &[EnumChoice] = &[
         display: "Google AI Studio",
         description: "Gemini-compatible /v1beta/models/:streamGenerateContent.",
     },
+    EnumChoice {
+        canonical: "gemini_interactions",
+        display: "Gemini Interactions",
+        description: "Gemini native /v1beta/interactions (steps + multimodal tools).",
+    },
 ];
 
 /// Web-search-source choices for providers whose default is xAI search.
@@ -1675,7 +1680,7 @@ pub fn default_settings() -> Vec<SettingMeta> {
             category: SettingCategory::Models,
             owner: SettingOwner::Pager,
             label: "API backend",
-            description: "Wire protocol: chat_completions, responses, messages, or google_ai_studio.",
+            description: "Wire protocol: chat_completions, responses, messages, google_ai_studio, or gemini_interactions.",
             keywords: &[
                 "custom",
                 "model",

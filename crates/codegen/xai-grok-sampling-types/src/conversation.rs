@@ -3172,7 +3172,9 @@ pub fn scope_reasoning_payloads_for_route(
 ) {
     let signature_route = matches!(
         backend,
-        crate::ApiBackend::ChatCompletions | crate::ApiBackend::GoogleAiStudio
+        crate::ApiBackend::ChatCompletions
+            | crate::ApiBackend::GoogleAiStudio
+            | crate::ApiBackend::GeminiInteractions
     );
     for item in items {
         match item {
@@ -6209,9 +6211,21 @@ pub fn build_google_ai_studio_request(
                     .get(&t.tool_call_id)
                     .cloned()
                     .unwrap_or_else(|| t.tool_call_id.clone());
-                let response = match serde_json::from_str::<serde_json::Value>(&t.content) {
+                let text_output = if !t.ordered_content.is_empty() {
+                    t.ordered_content
+                        .iter()
+                        .filter_map(|part| match part {
+                            CustomToolOutputContent::Text { text } => Some(text.as_ref()),
+                            CustomToolOutputContent::Image { .. } => None,
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                } else {
+                    t.content.as_ref().to_owned()
+                };
+                let response = match serde_json::from_str::<serde_json::Value>(&text_output) {
                     Ok(val @ serde_json::Value::Object(_)) => val,
-                    _ => serde_json::json!({ "output": t.content.as_ref() }),
+                    _ => serde_json::json!({ "output": text_output }),
                 };
                 pending_user_parts.push(Part {
                     function_response: Some(crate::google_ai_studio::FunctionResponse {
@@ -6221,23 +6235,38 @@ pub fn build_google_ai_studio_request(
                     }),
                     ..Default::default()
                 });
-                for img in &t.images {
-                    if let ContentPart::Image { url } = img {
-                        if let Some(rest) = url.strip_prefix("data:") {
-                            if let Some((header, data)) = rest.split_once(',') {
-                                let mime_type = header
-                                    .strip_suffix(";base64")
-                                    .unwrap_or("image/png")
-                                    .to_string();
-                                pending_user_parts.push(Part {
-                                    inline_data: Some(Blob {
-                                        mime_type,
-                                        data: data.to_string(),
-                                    }),
-                                    ..Default::default()
-                                });
-                            }
-                        }
+                let image_urls = if !t.ordered_content.is_empty() {
+                    t.ordered_content
+                        .iter()
+                        .filter_map(|part| match part {
+                            CustomToolOutputContent::Image { url, .. } => Some(url.as_ref()),
+                            CustomToolOutputContent::Text { .. } => None,
+                        })
+                        .collect::<Vec<_>>()
+                } else {
+                    t.images
+                        .iter()
+                        .filter_map(|img| match img {
+                            ContentPart::Image { url } => Some(url.as_ref()),
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>()
+                };
+                for url in image_urls {
+                    if let Some(rest) = url.strip_prefix("data:")
+                        && let Some((header, data)) = rest.split_once(',')
+                    {
+                        let mime_type = header
+                            .strip_suffix(";base64")
+                            .unwrap_or("image/png")
+                            .to_string();
+                        pending_user_parts.push(Part {
+                            inline_data: Some(Blob {
+                                mime_type,
+                                data: data.to_string(),
+                            }),
+                            ..Default::default()
+                        });
                     }
                 }
             }
@@ -6257,6 +6286,24 @@ pub fn build_google_ai_studio_request(
                     }),
                     ..Default::default()
                 });
+                for part in &output.content {
+                    if let CustomToolOutputContent::Image { url, .. } = part
+                        && let Some(rest) = url.strip_prefix("data:")
+                        && let Some((header, data)) = rest.split_once(',')
+                    {
+                        let mime_type = header
+                            .strip_suffix(";base64")
+                            .unwrap_or("image/png")
+                            .to_string();
+                        pending_user_parts.push(Part {
+                            inline_data: Some(Blob {
+                                mime_type,
+                                data: data.to_string(),
+                            }),
+                            ..Default::default()
+                        });
+                    }
+                }
             }
             ConversationItem::BackendToolCall(b) => {
                 flush_user_parts(&mut pending_user_parts, &mut contents);
@@ -6628,6 +6675,720 @@ impl From<crate::google_ai_studio::GenerateContentResponse> for ConversationResp
 }
 
 // ============================================================================
+// Gemini Interactions API Conversion
+// ============================================================================
+
+fn image_url_to_interaction_content(url: &str) -> crate::gemini_interactions::InteractionContent {
+    use crate::gemini_interactions::InteractionContent;
+    if let Some(rest) = url.strip_prefix("data:") {
+        if let Some((header, data)) = rest.split_once(',') {
+            let mime = header.strip_suffix(";base64").unwrap_or(header).trim();
+            let mime_type = if mime.is_empty() { "image/png" } else { mime };
+            InteractionContent::image_data(mime_type, data)
+        } else {
+            InteractionContent::text(format!("[invalid image: {url}]"))
+        }
+    } else if url.starts_with("https://") || url.starts_with("http://") {
+        InteractionContent::image_uri(url, None)
+    } else {
+        InteractionContent::text(format!("[image: {url}]"))
+    }
+}
+
+fn file_url_to_interaction_content(
+    filename: Option<&str>,
+    url: &str,
+) -> crate::gemini_interactions::InteractionContent {
+    use crate::gemini_interactions::InteractionContent;
+    if let Some(rest) = url.strip_prefix("data:") {
+        if let Some((header, data)) = rest.split_once(',') {
+            let mime = header.strip_suffix(";base64").unwrap_or(header).trim();
+            let mime_type = if mime.is_empty() {
+                "application/pdf"
+            } else {
+                mime
+            };
+            InteractionContent::document_data(mime_type, data)
+        } else {
+            InteractionContent::text(format!(
+                "[invalid file: {}]",
+                filename.unwrap_or(url)
+            ))
+        }
+    } else if url.starts_with("https://") || url.starts_with("http://") {
+        InteractionContent::document_uri(url, None)
+    } else {
+        InteractionContent::text(format!("[file: {}]", filename.unwrap_or(url)))
+    }
+}
+
+fn gemini_interactions_thinking_level(
+    model: Option<&str>,
+    effort: crate::ReasoningEffort,
+) -> Option<crate::gemini_interactions::ThinkingLevel> {
+    use crate::gemini_interactions::ThinkingLevel;
+    let lower = model.unwrap_or("").to_ascii_lowercase();
+    let rejects_minimal = lower.contains("gemini-4")
+        || lower.contains("3.1-pro")
+        || lower.contains("3.7-flash");
+    let supports_xhigh = lower.contains("hydrogen") || lower.contains("neon");
+    match effort {
+        crate::ReasoningEffort::None => None,
+        crate::ReasoningEffort::Minimal => Some(if rejects_minimal {
+            ThinkingLevel::Low
+        } else {
+            ThinkingLevel::Minimal
+        }),
+        crate::ReasoningEffort::Low => Some(ThinkingLevel::Low),
+        crate::ReasoningEffort::Medium => Some(ThinkingLevel::Medium),
+        crate::ReasoningEffort::High => Some(ThinkingLevel::High),
+        crate::ReasoningEffort::Xhigh
+        | crate::ReasoningEffort::Max
+        | crate::ReasoningEffort::Ultra => Some(if supports_xhigh {
+            ThinkingLevel::Xhigh
+        } else {
+            ThinkingLevel::High
+        }),
+    }
+}
+
+/// Convert a [`ConversationRequest`] into a stateless Gemini Interactions API
+/// [`CreateInteractionRequest`].
+///
+/// Images and documents are serialized using Interactions' native `image` and
+/// `document` content blocks (never Chat Completions `image_url`), in both
+/// `user_input` and `function_result` steps.
+pub fn build_gemini_interactions_request(
+    req: &ConversationRequest,
+) -> crate::gemini_interactions::CreateInteractionRequest {
+    use crate::gemini_interactions::{
+        AllowedTools, CreateInteractionRequest, FunctionResultValue, GenerationConfig,
+        InteractionContent, InteractionInput, InteractionTool, InteractionToolChoice,
+        ResponseFormat, Step, ThinkingSummaries, ToolChoiceConfig, ToolChoiceMode,
+    };
+    use std::collections::HashMap;
+
+    let mut system_parts: Vec<String> = Vec::new();
+    let mut steps: Vec<Step> = Vec::new();
+    let mut tool_call_names: HashMap<String, String> = HashMap::new();
+    let mut last_thought_signature: Option<String> = None;
+
+    for item in &req.items {
+        match item {
+            ConversationItem::System(s) => {
+                if !s.content.is_empty() {
+                    system_parts.push(s.content.as_ref().to_owned());
+                }
+            }
+            ConversationItem::User(u) => {
+                last_thought_signature = None;
+                let mut content: Vec<InteractionContent> = u
+                    .content
+                    .iter()
+                    .map(|part| match part {
+                        ContentPart::Text { text } => InteractionContent::text(text.as_ref()),
+                        ContentPart::Image { url } => {
+                            image_url_to_interaction_content(url.as_ref())
+                        }
+                        ContentPart::File { filename, url } => {
+                            file_url_to_interaction_content(filename.as_deref(), url.as_ref())
+                        }
+                    })
+                    .collect();
+                if content.is_empty() {
+                    content.push(InteractionContent::text(""));
+                }
+                steps.push(Step::UserInput { content });
+            }
+            ConversationItem::Reasoning(r) => {
+                let signature = r
+                    .encrypted_content
+                    .as_deref()
+                    .filter(|value| !value.is_empty())
+                    .map(str::to_owned);
+                // Stateless Interactions replay requires a valid signature on
+                // every `thought` step. Drop unsigned reasoning items (e.g. from
+                // cross-provider history) so Gemini does not reject the turn.
+                if let Some(sig) = signature {
+                    let summary_text = reasoning_item_text(r);
+                    let summary = (!summary_text.is_empty())
+                        .then(|| vec![InteractionContent::text(summary_text)]);
+                    last_thought_signature = Some(sig.clone());
+                    steps.push(Step::Thought {
+                        signature: Some(sig),
+                        summary,
+                    });
+                }
+            }
+            ConversationItem::Assistant(a) => {
+                if !a.content.is_empty() {
+                    steps.push(Step::ModelOutput {
+                        content: vec![InteractionContent::text(a.content.as_ref())],
+                    });
+                }
+                for tc in &a.tool_calls {
+                    tool_call_names.insert(tc.id.to_string(), tc.name.clone());
+                    if let Some(sig) = tc
+                        .thought_signature
+                        .as_deref()
+                        .filter(|value| !value.is_empty())
+                        && last_thought_signature.as_deref() != Some(sig)
+                    {
+                        steps.push(Step::Thought {
+                            signature: Some(sig.to_owned()),
+                            summary: None,
+                        });
+                        last_thought_signature = Some(sig.to_owned());
+                    }
+                    let arguments = match serde_json::from_str::<serde_json::Value>(&tc.arguments) {
+                        Ok(val @ serde_json::Value::Object(_)) => val,
+                        _ => serde_json::json!({}),
+                    };
+                    steps.push(Step::FunctionCall {
+                        id: tc.id.to_string(),
+                        name: tc.name.clone(),
+                        arguments,
+                    });
+                }
+                last_thought_signature = None;
+            }
+            ConversationItem::ToolResult(t) => {
+                last_thought_signature = None;
+                let name = tool_call_names
+                    .get(&t.tool_call_id)
+                    .cloned()
+                    .unwrap_or_else(|| t.tool_call_id.clone());
+                let mut parts: Vec<InteractionContent> = if !t.ordered_content.is_empty() {
+                    t.ordered_content
+                        .iter()
+                        .map(|part| match part {
+                            CustomToolOutputContent::Text { text } => {
+                                InteractionContent::text(text.as_ref())
+                            }
+                            CustomToolOutputContent::Image { url, .. } => {
+                                image_url_to_interaction_content(url.as_ref())
+                            }
+                        })
+                        .collect()
+                } else {
+                    let mut out = Vec::new();
+                    if !t.content.is_empty() || t.images.is_empty() {
+                        out.push(InteractionContent::text(t.content.as_ref()));
+                    }
+                    for img in &t.images {
+                        match img {
+                            ContentPart::Image { url } => {
+                                out.push(image_url_to_interaction_content(url.as_ref()));
+                            }
+                            ContentPart::File { filename, url } => {
+                                out.push(file_url_to_interaction_content(
+                                    filename.as_deref(),
+                                    url.as_ref(),
+                                ));
+                            }
+                            ContentPart::Text { text } => {
+                                out.push(InteractionContent::text(text.as_ref()));
+                            }
+                        }
+                    }
+                    out
+                };
+                if parts.is_empty() {
+                    parts.push(InteractionContent::text(""));
+                }
+                steps.push(Step::FunctionResult {
+                    call_id: t.tool_call_id.clone(),
+                    name: Some(name),
+                    result: FunctionResultValue::Parts(parts),
+                    is_error: None,
+                });
+            }
+            ConversationItem::CustomToolOutput(output) => {
+                last_thought_signature = None;
+                let name = output.name.clone().unwrap_or_else(|| {
+                    tool_call_names
+                        .get(&output.call_id)
+                        .cloned()
+                        .unwrap_or_else(|| output.call_id.clone())
+                });
+                let mut parts: Vec<InteractionContent> = output
+                    .content
+                    .iter()
+                    .map(|part| match part {
+                        CustomToolOutputContent::Text { text } => {
+                            InteractionContent::text(text.as_ref())
+                        }
+                        CustomToolOutputContent::Image { url, .. } => {
+                            image_url_to_interaction_content(url.as_ref())
+                        }
+                    })
+                    .collect();
+                if parts.is_empty() {
+                    parts.push(InteractionContent::text(""));
+                }
+                steps.push(Step::FunctionResult {
+                    call_id: output.call_id.clone(),
+                    name: Some(name),
+                    result: FunctionResultValue::Parts(parts),
+                    is_error: None,
+                });
+            }
+            ConversationItem::BackendToolCall(b) => {
+                last_thought_signature = None;
+                steps.push(Step::ModelOutput {
+                    content: vec![InteractionContent::text(b.text_summary())],
+                });
+            }
+        }
+    }
+
+    if matches!(steps.last(), Some(Step::ModelOutput { .. } | Step::Thought { .. })) {
+        steps.push(Step::UserInput {
+            content: vec![InteractionContent::text("Continue.")],
+        });
+    }
+
+    let system_instruction = (!system_parts.is_empty()).then(|| system_parts.join("\n\n"));
+
+    let mut tools: Vec<InteractionTool> = Vec::new();
+    let has_google_search = req.hosted_tools.iter().any(|tool| {
+        matches!(
+            tool,
+            HostedTool::GoogleSearch { .. } | HostedTool::WebSearch { .. }
+        )
+    });
+    let has_url_context = req
+        .hosted_tools
+        .iter()
+        .any(|tool| matches!(tool, HostedTool::UrlContext));
+    if has_google_search {
+        tools.push(InteractionTool::GoogleSearch { search_types: None });
+    }
+    if has_url_context {
+        tools.push(InteractionTool::UrlContext {});
+    }
+    for t in &req.tools {
+        tools.push(InteractionTool::Function {
+            name: t.name.clone(),
+            description: t.description.clone(),
+            parameters: Some(t.parameters.clone()),
+            defer_loading: None,
+            short_description: None,
+        });
+    }
+    let tools = (!tools.is_empty()).then_some(tools);
+
+    let tool_choice = req.tool_choice.as_ref().map(|tc| match tc {
+        ConversationToolChoice::Auto | ConversationToolChoice::Custom(_) => {
+            InteractionToolChoice::Mode(ToolChoiceMode::Auto)
+        }
+        ConversationToolChoice::Required => InteractionToolChoice::Mode(ToolChoiceMode::Any),
+        ConversationToolChoice::None => InteractionToolChoice::Mode(ToolChoiceMode::None),
+        ConversationToolChoice::Function(name) => {
+            InteractionToolChoice::Config(ToolChoiceConfig {
+                allowed_tools: Some(AllowedTools {
+                    mode: Some(ToolChoiceMode::Any),
+                    tools: vec![name.clone()],
+                }),
+            })
+        }
+    });
+
+    let thinking_level = req
+        .reasoning_effort
+        .and_then(|effort| gemini_interactions_thinking_level(req.model.as_deref(), effort));
+    let thinking_summaries = thinking_level.map(|_| ThinkingSummaries::Auto);
+
+    let omit_sampling = gemini_native_omits_sampling(req.model.as_deref());
+    let temperature = if omit_sampling { None } else { req.temperature };
+    let top_p = if omit_sampling { None } else { req.top_p };
+
+    let generation_config = if temperature.is_some()
+        || top_p.is_some()
+        || req.max_output_tokens.is_some()
+        || tool_choice.is_some()
+        || thinking_level.is_some()
+    {
+        Some(GenerationConfig {
+            temperature,
+            top_p,
+            seed: None,
+            stop_sequences: None,
+            tool_choice,
+            thinking_level,
+            thinking_summaries,
+            max_output_tokens: req.max_output_tokens,
+        })
+    } else {
+        None
+    };
+
+    let response_format = req.json_schema.as_ref().map(|schema| ResponseFormat::Text {
+        mime_type: Some("application/json".to_owned()),
+        schema: Some(schema.clone()),
+    });
+
+    let service_tier = req.service_tier.as_deref().and_then(|tier| {
+        let lower = tier.trim().to_ascii_lowercase();
+        matches!(lower.as_str(), "flex" | "priority" | "standard").then_some(lower)
+    });
+
+    CreateInteractionRequest {
+        model: req.model.clone().unwrap_or_default(),
+        system_instruction,
+        input: InteractionInput::Steps(steps),
+        tools,
+        generation_config,
+        response_format,
+        previous_interaction_id: None,
+        service_tier,
+        store: Some(false),
+        stream: None,
+        background: None,
+    }
+}
+
+impl From<crate::gemini_interactions::Interaction> for ConversationItem {
+    fn from(resp: crate::gemini_interactions::Interaction) -> Self {
+        use crate::gemini_interactions::Step;
+        let mut content = String::new();
+        let mut tool_calls = Vec::new();
+        for step in resp.steps {
+            match step {
+                Step::ModelOutput { content: parts } => {
+                    for part in parts {
+                        if let Some(text) = part.as_text() {
+                            if !content.is_empty() && !text.is_empty() {
+                                content.push('\n');
+                            }
+                            content.push_str(text);
+                        }
+                    }
+                }
+                Step::FunctionCall {
+                    id,
+                    name,
+                    arguments,
+                } => {
+                    let call_id = if id.is_empty() {
+                        format!("call_{}_{}", tool_calls.len(), name)
+                    } else {
+                        id
+                    };
+                    tool_calls.push(ToolCall {
+                        id: Arc::<str>::from(call_id),
+                        name,
+                        arguments: Arc::<str>::from(arguments.to_string()),
+                        thought_signature: None,
+                    });
+                }
+                _ => {}
+            }
+        }
+        ConversationItem::Assistant(AssistantItem {
+            content: Arc::<str>::from(content),
+            tool_calls,
+            model_id: resp.model,
+            model_fingerprint: None,
+            reasoning_effort: None,
+        })
+    }
+}
+
+impl From<crate::gemini_interactions::Interaction> for ConversationResponse {
+    fn from(resp: crate::gemini_interactions::Interaction) -> Self {
+        use crate::gemini_interactions::{InteractionStatus, Step};
+
+        let model = resp.model.clone();
+        let usage = resp.usage.as_ref().map(|u| TokenUsage {
+            prompt_tokens: u.total_input_tokens.unwrap_or(0),
+            completion_tokens: u.total_output_tokens.unwrap_or(0),
+            total_tokens: u.total_tokens.unwrap_or(0),
+            reasoning_tokens: u.total_thought_tokens.unwrap_or(0),
+            cached_prompt_tokens: u.total_cached_tokens.unwrap_or(0),
+            cache_creation_prompt_tokens: 0,
+        });
+
+        let mut content = String::new();
+        let mut tool_calls = Vec::new();
+        let mut items = Vec::new();
+
+        for step in resp.steps {
+            match step {
+                Step::Thought { signature, summary } => {
+                    let summary_parts: Vec<rs::SummaryPart> = summary
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter_map(|c| {
+                            c.as_text().map(|t| {
+                                rs::SummaryPart::SummaryText(rs::SummaryTextContent {
+                                    text: t.to_owned(),
+                                })
+                            })
+                        })
+                        .collect();
+                    let sig = signature.filter(|s| !s.is_empty());
+                    if !summary_parts.is_empty() || sig.is_some() {
+                        items.push(ConversationItem::Reasoning(rs::ReasoningItem {
+                            id: String::new(),
+                            summary: summary_parts,
+                            content: None,
+                            encrypted_content: sig,
+                            status: None,
+                        }));
+                    }
+                }
+                Step::ModelOutput { content: parts } => {
+                    for part in parts {
+                        if let Some(text) = part.as_text() {
+                            if !content.is_empty() && !text.is_empty() {
+                                content.push('\n');
+                            }
+                            content.push_str(text);
+                        }
+                    }
+                }
+                Step::FunctionCall {
+                    id,
+                    name,
+                    arguments,
+                } => {
+                    let call_id = if id.is_empty() {
+                        format!("call_{}_{}", tool_calls.len(), name)
+                    } else {
+                        id
+                    };
+                    tool_calls.push(ToolCall {
+                        id: Arc::<str>::from(call_id),
+                        name,
+                        arguments: Arc::<str>::from(arguments.to_string()),
+                        thought_signature: None,
+                    });
+                }
+                _ => {}
+            }
+        }
+
+        let stop_reason = match resp.status {
+            Some(InteractionStatus::Incomplete) => StopReason::Length,
+            Some(InteractionStatus::RequiresAction) => StopReason::ToolCalls,
+            _ if !tool_calls.is_empty() => StopReason::ToolCalls,
+            _ => StopReason::Stop,
+        };
+
+        items.push(ConversationItem::Assistant(AssistantItem {
+            content: Arc::<str>::from(content),
+            tool_calls,
+            model_id: model,
+            model_fingerprint: None,
+            reasoning_effort: None,
+        }));
+
+        ConversationResponse {
+            items,
+            usage,
+            stop_reason: Some(stop_reason),
+            cost_usd_ticks: None,
+            message_chunks_emitted: 0,
+            doom_loop_signals: Vec::new(),
+            stop_message: None,
+            message_id: resp.id,
+            raw_stop_reason: resp.status.map(|s| format!("{s:?}")),
+            stop_sequence: None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod gemini_interactions_tests {
+    use super::*;
+    use crate::gemini_interactions::{
+        FunctionResultValue, Interaction, InteractionContent, InteractionInput, InteractionStatus,
+        InteractionTool, InteractionUsage, ResponseFormat, Step, ThinkingLevel, ThinkingSummaries,
+    };
+
+    #[test]
+    fn multimodal_user_and_tool_images_use_native_image_parts_never_image_url() {
+        let mut user = ConversationItem::user("Inspect this screenshot");
+        user.add_image("data:image/png;base64,iVBORw0KGgo=");
+        let assistant = ConversationItem::assistant_tool_calls(vec![ToolCall {
+            id: Arc::from("call_read_1"),
+            name: "read".to_owned(),
+            arguments: Arc::from(r#"{"path":"diagram.png"}"#),
+            thought_signature: None,
+        }]);
+        let tool_result = ConversationItem::tool_result_with_images(
+            "call_read_1",
+            "Read image file: diagram.png",
+            vec![ContentPart::Image {
+                url: Arc::from("data:image/jpeg;base64,/9j/4AAQ"),
+            }],
+        );
+        let ordered_tool_result = ConversationItem::tool_result_with_ordered_content(
+            "call_read_2",
+            vec![
+                CustomToolOutputContent::text("Captured page"),
+                CustomToolOutputContent::image(
+                    "data:image/webp;base64,UklGRg==",
+                    CustomToolOutputImageDetail::Auto,
+                ),
+            ],
+        );
+
+        let req = ConversationRequest {
+            model: Some("gemini-4-hydrogen".to_owned()),
+            items: vec![
+                ConversationItem::system("Be concise."),
+                user,
+                assistant,
+                tool_result,
+                ordered_tool_result,
+            ],
+            tools: vec![ToolSpec {
+                name: "read".to_owned(),
+                description: Some("Read a file".to_owned()),
+                parameters: serde_json::json!({"type": "object"}),
+            }],
+            hosted_tools: vec![
+                HostedTool::GoogleSearch { options: None },
+                HostedTool::UrlContext,
+            ],
+            temperature: Some(0.7),
+            top_p: Some(0.95),
+            reasoning_effort: Some(crate::ReasoningEffort::Minimal),
+            json_schema: Some(serde_json::json!({"type": "object"})),
+            ..Default::default()
+        };
+
+        let wire = build_gemini_interactions_request(&req);
+        let json = serde_json::to_value(&wire).expect("serializes");
+        let serialized = json.to_string();
+        assert!(
+            !serialized.contains("\"image_url\""),
+            "Interactions API must never emit Chat Completions image_url parts: {serialized}"
+        );
+        assert_eq!(wire.store, Some(false));
+        assert_eq!(wire.system_instruction.as_deref(), Some("Be concise."));
+
+        let InteractionInput::Steps(steps) = &wire.input else {
+            panic!("expected StepList input");
+        };
+        assert_eq!(
+            steps[0],
+            Step::UserInput {
+                content: vec![
+                    InteractionContent::text("Inspect this screenshot"),
+                    InteractionContent::image_data("image/png", "iVBORw0KGgo="),
+                ],
+            }
+        );
+        assert_eq!(
+            steps[2],
+            Step::FunctionResult {
+                call_id: "call_read_1".to_owned(),
+                name: Some("read".to_owned()),
+                result: FunctionResultValue::Parts(vec![
+                    InteractionContent::text("Read image file: diagram.png"),
+                    InteractionContent::image_data("image/jpeg", "/9j/4AAQ"),
+                ]),
+                is_error: None,
+            }
+        );
+        assert_eq!(
+            steps[3],
+            Step::FunctionResult {
+                call_id: "call_read_2".to_owned(),
+                name: Some("call_read_2".to_owned()),
+                result: FunctionResultValue::Parts(vec![
+                    InteractionContent::text("Captured page"),
+                    InteractionContent::image_data("image/webp", "UklGRg=="),
+                ]),
+                is_error: None,
+            }
+        );
+
+        let gen_cfg = wire.generation_config.as_ref().expect("generation_config");
+        assert!(gen_cfg.temperature.is_none(), "Gemini 4 omits temperature");
+        assert!(gen_cfg.top_p.is_none(), "Gemini 4 omits top_p");
+        assert_eq!(
+            gen_cfg.thinking_level,
+            Some(ThinkingLevel::Low),
+            "Gemini 4 clamps minimal to low"
+        );
+        assert_eq!(gen_cfg.thinking_summaries, Some(ThinkingSummaries::Auto));
+        assert_eq!(
+            wire.response_format,
+            Some(ResponseFormat::Text {
+                mime_type: Some("application/json".to_owned()),
+                schema: Some(serde_json::json!({"type": "object"})),
+            })
+        );
+        let tools = wire.tools.as_ref().expect("tools");
+        assert!(matches!(tools[0], InteractionTool::GoogleSearch { .. }));
+        assert!(matches!(tools[1], InteractionTool::UrlContext {}));
+        assert!(matches!(tools[2], InteractionTool::Function { .. }));
+    }
+
+    #[test]
+    fn interaction_response_maps_thought_calls_and_usage() {
+        let resp = Interaction {
+            id: Some("v1_int_1".to_owned()),
+            model: Some("gemini-4-hydrogen".to_owned()),
+            status: Some(InteractionStatus::RequiresAction),
+            steps: vec![
+                Step::Thought {
+                    signature: Some("sig_xyz".to_owned()),
+                    summary: Some(vec![InteractionContent::text("checking file")]),
+                },
+                Step::ModelOutput {
+                    content: vec![InteractionContent::text("Let me read that.")],
+                },
+                Step::FunctionCall {
+                    id: "call_1".to_owned(),
+                    name: "read".to_owned(),
+                    arguments: serde_json::json!({"path": "a.png"}),
+                },
+            ],
+            usage: Some(InteractionUsage {
+                total_input_tokens: Some(100),
+                total_cached_tokens: Some(40),
+                total_output_tokens: Some(25),
+                total_thought_tokens: Some(15),
+                total_tokens: Some(140),
+                ..Default::default()
+            }),
+            errors: Vec::new(),
+        };
+
+        let conv = ConversationResponse::from(resp);
+        assert_eq!(conv.stop_reason, Some(StopReason::ToolCalls));
+        assert_eq!(conv.message_id.as_deref(), Some("v1_int_1"));
+        let usage = conv.usage.expect("usage");
+        assert_eq!(usage.prompt_tokens, 100);
+        assert_eq!(usage.completion_tokens, 25);
+        assert_eq!(usage.reasoning_tokens, 15);
+        assert_eq!(usage.cached_prompt_tokens, 40);
+        assert_eq!(usage.total_tokens, 140);
+        assert_eq!(conv.items.len(), 2);
+        match &conv.items[0] {
+            ConversationItem::Reasoning(r) => {
+                assert_eq!(r.encrypted_content.as_deref(), Some("sig_xyz"));
+            }
+            other => panic!("expected Reasoning item, got {other:?}"),
+        }
+        match &conv.items[1] {
+            ConversationItem::Assistant(a) => {
+                assert_eq!(a.content.as_ref(), "Let me read that.");
+                assert_eq!(a.tool_calls.len(), 1);
+                assert_eq!(a.tool_calls[0].id.as_ref(), "call_1");
+                assert_eq!(a.tool_calls[0].name, "read");
+            }
+            other => panic!("expected Assistant item, got {other:?}"),
+        }
+    }
+}
+
+// ============================================================================
 // Tests
 // ============================================================================
 
@@ -6966,7 +7727,11 @@ mod google_ai_studio_tests {
     #[test]
     fn signature_routes_keep_only_their_own_provider_signatures() {
         use crate::{ApiBackend, ModelProvider};
-        for backend in [ApiBackend::ChatCompletions, ApiBackend::GoogleAiStudio] {
+        for backend in [
+            ApiBackend::ChatCompletions,
+            ApiBackend::GoogleAiStudio,
+            ApiBackend::GeminiInteractions,
+        ] {
             let mut items = vec![
                 reasoning_with_payload(&encode_thought_signature(ModelProvider::Gemini, "own")),
                 reasoning_with_payload(&encode_thought_signature(
@@ -7372,6 +8137,7 @@ mod tests {
             crate::ApiBackend::Responses,
             crate::ApiBackend::Messages,
             crate::ApiBackend::GoogleAiStudio,
+            crate::ApiBackend::GeminiInteractions,
         ] {
             let on_wire = match backend {
                 crate::ApiBackend::Responses => {
@@ -7398,6 +8164,13 @@ mod tests {
                     let mapped = build_google_ai_studio_request(&request());
                     serde_json::to_value(&mapped)
                         .expect("google ai studio request serializes")
+                        .get("prompt_cache_key")
+                        .is_some()
+                }
+                crate::ApiBackend::GeminiInteractions => {
+                    let mapped = build_gemini_interactions_request(&request());
+                    serde_json::to_value(&mapped)
+                        .expect("gemini interactions request serializes")
                         .get("prompt_cache_key")
                         .is_some()
                 }

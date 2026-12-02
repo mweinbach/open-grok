@@ -55,12 +55,13 @@ fn model(key: &str) -> DiscoveredModel {
 }
 
 /// The credential header the shell answers for a wire format: Messages uses
-/// `x-api-key`, both OpenAI formats use a bearer token.
+/// `x-api-key`, Gemini formats use `x-goog-api-key`, and OpenAI formats use a
+/// bearer token.
 fn scheme_for(format: &str) -> &'static str {
-    if format == "messages" {
-        "x_api_key"
-    } else {
-        "bearer"
+    match format {
+        "messages" => "x_api_key",
+        "google_ai_studio" | "gemini_interactions" => "x_goog_api_key",
+        _ => "bearer",
     }
 }
 
@@ -295,6 +296,8 @@ fn each_wire_format_records_its_own_backend_and_header() {
         (0usize, "chat_completions", "bearer"),
         (1, "responses", "bearer"),
         (2, "messages", "x_api_key"),
+        (3, "google_ai_studio", "x_goog_api_key"),
+        (4, "gemini_interactions", "x_goog_api_key"),
     ];
     for (index, backend, header) in cases {
         let mut app = test_app_with_agent();

@@ -1503,6 +1503,9 @@ pub enum ApiBackend {
     /// Use Google's AI Studio API (models/{model}:generateContent and :streamGenerateContent)
     #[serde(alias = "ai_studio", alias = "gemini", alias = "google")]
     GoogleAiStudio,
+    /// Use Google's Gemini Interactions API (/v1/interactions or /v1beta/interactions)
+    #[serde(alias = "interactions", alias = "interactions_api")]
+    GeminiInteractions,
 }
 
 /// First-party provider contract selected by a model catalog entry.
@@ -1607,6 +1610,8 @@ pub struct ProviderBackends {
     pub messages: bool,
     #[serde(default)]
     pub google_ai_studio: bool,
+    #[serde(default)]
+    pub gemini_interactions: bool,
 }
 
 impl ProviderBackends {
@@ -1616,6 +1621,7 @@ impl ProviderBackends {
             ApiBackend::Responses => self.responses.is_some(),
             ApiBackend::Messages => self.messages,
             ApiBackend::GoogleAiStudio => self.google_ai_studio,
+            ApiBackend::GeminiInteractions => self.gemini_interactions,
         }
     }
 }
@@ -1753,6 +1759,7 @@ impl ProviderProfile {
             responses: Some(ResponsesDialect::Xai),
             messages: true,
             google_ai_studio: false,
+            gemini_interactions: false,
         },
         code_mode_transport: CodeModeTransport::FunctionEnvelope,
         hosted_tool_dialect: Some(HostedToolDialect::Xai),
@@ -1773,6 +1780,7 @@ impl ProviderProfile {
             responses: Some(ResponsesDialect::Codex),
             messages: false,
             google_ai_studio: false,
+            gemini_interactions: false,
         },
         code_mode_transport: CodeModeTransport::NativeCustomGrammar,
         hosted_tool_dialect: Some(HostedToolDialect::OpenAi),
@@ -1796,6 +1804,7 @@ impl ProviderProfile {
             responses: None,
             messages: false,
             google_ai_studio: false,
+            gemini_interactions: false,
         },
         code_mode_transport: CodeModeTransport::Unsupported,
         hosted_tool_dialect: None,
@@ -1820,6 +1829,7 @@ impl ProviderProfile {
             responses: None,
             messages: false,
             google_ai_studio: false,
+            gemini_interactions: false,
         },
         code_mode_transport: CodeModeTransport::Unsupported,
         hosted_tool_dialect: None,
@@ -1844,6 +1854,7 @@ impl ProviderProfile {
             responses: Some(ResponsesDialect::DeepSeek),
             messages: false,
             google_ai_studio: false,
+            gemini_interactions: false,
         },
         code_mode_transport: CodeModeTransport::FunctionEnvelope,
         hosted_tool_dialect: Some(HostedToolDialect::DeepSeek),
@@ -1867,6 +1878,7 @@ impl ProviderProfile {
             responses: Some(ResponsesDialect::Meta),
             messages: false,
             google_ai_studio: false,
+            gemini_interactions: false,
         },
         code_mode_transport: CodeModeTransport::FunctionEnvelope,
         hosted_tool_dialect: Some(HostedToolDialect::OpenAi),
@@ -1889,6 +1901,7 @@ impl ProviderProfile {
             responses: None,
             messages: true,
             google_ai_studio: false,
+            gemini_interactions: false,
         },
         code_mode_transport: CodeModeTransport::Unsupported,
         hosted_tool_dialect: None,
@@ -1912,6 +1925,7 @@ impl ProviderProfile {
             responses: None,
             messages: false,
             google_ai_studio: false,
+            gemini_interactions: false,
         },
         code_mode_transport: CodeModeTransport::Unsupported,
         hosted_tool_dialect: None,
@@ -1936,6 +1950,7 @@ impl ProviderProfile {
             responses: None,
             messages: false,
             google_ai_studio: false,
+            gemini_interactions: false,
         },
         code_mode_transport: CodeModeTransport::Unsupported,
         hosted_tool_dialect: None,
@@ -1961,6 +1976,7 @@ impl ProviderProfile {
             responses: None,
             messages: false,
             google_ai_studio: false,
+            gemini_interactions: false,
         },
         code_mode_transport: CodeModeTransport::Unsupported,
         hosted_tool_dialect: None,
@@ -1986,6 +2002,7 @@ impl ProviderProfile {
             responses: None,
             messages: false,
             google_ai_studio: true,
+            gemini_interactions: true,
         },
         code_mode_transport: CodeModeTransport::Unsupported,
         hosted_tool_dialect: Some(HostedToolDialect::Google),
@@ -2011,6 +2028,7 @@ impl ProviderProfile {
             responses: Some(ResponsesDialect::OpenAi),
             messages: false,
             google_ai_studio: false,
+            gemini_interactions: false,
         },
         code_mode_transport: CodeModeTransport::Unsupported,
         hosted_tool_dialect: Some(HostedToolDialect::OpenRouter),
@@ -2038,6 +2056,7 @@ impl ProviderProfile {
             responses: Some(ResponsesDialect::OpenAi),
             messages: true,
             google_ai_studio: true,
+            gemini_interactions: true,
         },
         code_mode_transport: CodeModeTransport::Unsupported,
         hosted_tool_dialect: None,
@@ -2273,7 +2292,10 @@ impl ApiBackend {
     /// tool calls. The Messages API does not (a schema there blocks tool use),
     /// so structured output there goes through the StructuredOutput tool.
     pub fn supports_native_schema(&self) -> bool {
-        matches!(self, Self::ChatCompletions | Self::Responses)
+        matches!(
+            self,
+            Self::ChatCompletions | Self::Responses | Self::GeminiInteractions
+        )
     }
 
     pub fn requires_reasoning_strip(&self) -> bool {
@@ -2294,9 +2316,10 @@ impl ApiBackend {
     /// The xAI inference proxy rejects bodies over 50 MiB (nginx `proxy-body-size`); Messages API hosts reject bodies over 30 MB.
     pub const fn default_max_request_bytes(&self) -> NonZeroU64 {
         match self {
-            Self::ChatCompletions | Self::Responses | Self::GoogleAiStudio => {
-                NonZeroU64::new(50 * 1024 * 1024).unwrap()
-            }
+            Self::ChatCompletions
+            | Self::Responses
+            | Self::GoogleAiStudio
+            | Self::GeminiInteractions => NonZeroU64::new(50 * 1024 * 1024).unwrap(),
             Self::Messages => NonZeroU64::new(30_000_000).unwrap(),
         }
     }
@@ -2356,8 +2379,9 @@ pub fn should_inject_stream_tool_calls(
 }
 
 /// Catalog `supports_backend_search` is not enough: Gemini grounding is a
-/// generateContent `googleSearch` tool. OpenAI-compat Chat Completions rejects
-/// `{ "type": "google_search" }` and has no documented tools-array equivalent.
+/// native `googleSearch` (Google AI Studio) or `google_search` (Interactions)
+/// tool. OpenAI-compat Chat Completions rejects `{ "type": "google_search" }`
+/// and has no documented tools-array equivalent.
 pub fn effective_supports_backend_search(
     catalog: bool,
     provider: ModelProvider,
@@ -2365,7 +2389,10 @@ pub fn effective_supports_backend_search(
 ) -> bool {
     catalog
         && match provider {
-            ModelProvider::Gemini => matches!(backend, ApiBackend::GoogleAiStudio),
+            ModelProvider::Gemini => matches!(
+                backend,
+                ApiBackend::GoogleAiStudio | ApiBackend::GeminiInteractions
+            ),
             _ => true,
         }
 }
@@ -2552,6 +2579,7 @@ mod tests {
                     responses: Some(ResponsesDialect::Xai),
                     messages: true,
                     google_ai_studio: false,
+                    gemini_interactions: false,
                 },
                 code_mode_transport: CodeModeTransport::FunctionEnvelope,
                 hosted_tools: Some(HostedToolDialect::Xai),
@@ -2569,6 +2597,7 @@ mod tests {
                     responses: Some(ResponsesDialect::Codex),
                     messages: false,
                     google_ai_studio: false,
+                    gemini_interactions: false,
                 },
                 code_mode_transport: CodeModeTransport::NativeCustomGrammar,
                 hosted_tools: Some(HostedToolDialect::OpenAi),
@@ -2586,6 +2615,7 @@ mod tests {
                     responses: None,
                     messages: false,
                     google_ai_studio: false,
+                    gemini_interactions: false,
                 },
                 code_mode_transport: CodeModeTransport::Unsupported,
                 hosted_tools: None,
@@ -2603,6 +2633,7 @@ mod tests {
                     responses: None,
                     messages: false,
                     google_ai_studio: false,
+                    gemini_interactions: false,
                 },
                 code_mode_transport: CodeModeTransport::Unsupported,
                 hosted_tools: None,
@@ -2620,6 +2651,7 @@ mod tests {
                     responses: Some(ResponsesDialect::DeepSeek),
                     messages: false,
                     google_ai_studio: false,
+                    gemini_interactions: false,
                 },
                 code_mode_transport: CodeModeTransport::FunctionEnvelope,
                 hosted_tools: Some(HostedToolDialect::DeepSeek),
@@ -2637,6 +2669,7 @@ mod tests {
                     responses: Some(ResponsesDialect::Meta),
                     messages: false,
                     google_ai_studio: false,
+                    gemini_interactions: false,
                 },
                 code_mode_transport: CodeModeTransport::FunctionEnvelope,
                 hosted_tools: Some(HostedToolDialect::OpenAi),
@@ -2654,6 +2687,7 @@ mod tests {
                     responses: None,
                     messages: true,
                     google_ai_studio: false,
+                    gemini_interactions: false,
                 },
                 code_mode_transport: CodeModeTransport::Unsupported,
                 hosted_tools: None,
@@ -2671,6 +2705,7 @@ mod tests {
                     responses: None,
                     messages: false,
                     google_ai_studio: false,
+                    gemini_interactions: false,
                 },
                 code_mode_transport: CodeModeTransport::Unsupported,
                 hosted_tools: None,
@@ -2688,6 +2723,7 @@ mod tests {
                     responses: None,
                     messages: false,
                     google_ai_studio: false,
+                    gemini_interactions: false,
                 },
                 code_mode_transport: CodeModeTransport::Unsupported,
                 hosted_tools: None,
@@ -2705,6 +2741,7 @@ mod tests {
                     responses: None,
                     messages: false,
                     google_ai_studio: false,
+                    gemini_interactions: false,
                 },
                 code_mode_transport: CodeModeTransport::Unsupported,
                 hosted_tools: None,
@@ -2722,6 +2759,7 @@ mod tests {
                     responses: None,
                     messages: false,
                     google_ai_studio: true,
+                    gemini_interactions: true,
                 },
                 code_mode_transport: CodeModeTransport::Unsupported,
                 hosted_tools: Some(HostedToolDialect::Google),
@@ -2739,6 +2777,7 @@ mod tests {
                     responses: Some(ResponsesDialect::OpenAi),
                     messages: false,
                     google_ai_studio: false,
+                    gemini_interactions: false,
                 },
                 code_mode_transport: CodeModeTransport::Unsupported,
                 hosted_tools: Some(HostedToolDialect::OpenRouter),
@@ -2759,6 +2798,7 @@ mod tests {
                     responses: Some(ResponsesDialect::OpenAi),
                     messages: true,
                     google_ai_studio: true,
+                    gemini_interactions: true,
                 },
                 code_mode_transport: CodeModeTransport::Unsupported,
                 hosted_tools: None,
@@ -2818,6 +2858,7 @@ mod tests {
                 ApiBackend::Responses,
                 ApiBackend::Messages,
                 ApiBackend::GoogleAiStudio,
+                ApiBackend::GeminiInteractions,
             ] {
                 assert_eq!(
                     profile.supports_backend(&backend),
@@ -2854,6 +2895,7 @@ mod tests {
                 ApiBackend::Responses,
                 ApiBackend::Messages,
                 ApiBackend::GoogleAiStudio,
+                ApiBackend::GeminiInteractions,
             ] {
                 let supported = provider == ModelProvider::Xai && backend == ApiBackend::Responses;
                 assert_eq!(
@@ -2892,6 +2934,16 @@ mod tests {
             false,
             ModelProvider::Gemini,
             ApiBackend::GoogleAiStudio,
+        ));
+        assert!(effective_supports_backend_search(
+            true,
+            ModelProvider::Gemini,
+            ApiBackend::GeminiInteractions,
+        ));
+        assert!(!effective_supports_backend_search(
+            false,
+            ModelProvider::Gemini,
+            ApiBackend::GeminiInteractions,
         ));
         assert!(effective_supports_backend_search(
             true,

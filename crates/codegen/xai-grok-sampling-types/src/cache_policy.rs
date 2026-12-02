@@ -297,6 +297,7 @@ mod tests {
             ApiBackend::Responses,
             ApiBackend::Messages,
             ApiBackend::GoogleAiStudio,
+            ApiBackend::GeminiInteractions,
         ] {
             assert!(!CachePolicy::NONE.forwards_key(backend));
             assert!(!CachePolicy::KIMI.forwards_key(backend));
@@ -327,6 +328,7 @@ mod tests {
             assert!(policy.forwards_key(ApiBackend::Responses));
             assert!(!policy.forwards_key(ApiBackend::Messages));
             assert!(!policy.forwards_key(ApiBackend::GoogleAiStudio));
+            assert!(!policy.forwards_key(ApiBackend::GeminiInteractions));
         }
     }
 

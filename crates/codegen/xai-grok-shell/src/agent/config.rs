@@ -5024,10 +5024,25 @@ impl ConfigModelOverride {
         if let Some(ref v) = self.api_backend {
             entry.info.api_backend = *v;
         }
+        if self.base_url.is_none()
+            && entry.info.provider == ModelProvider::Gemini
+            && self.api_backend == Some(ApiBackend::ChatCompletions)
+            && entry.info.base_url.trim_end_matches('/')
+                == crate::gemini_models::GEMINI_INTERACTIONS_API_BASE_URL
+        {
+            entry.info.base_url = crate::gemini_models::GEMINI_API_BASE_URL.to_owned();
+        }
         if let Some(v) = self.auth_scheme {
             entry.info.auth_scheme = v;
-        } else if entry.info.api_backend == ApiBackend::GoogleAiStudio {
+        } else if matches!(
+            entry.info.api_backend,
+            ApiBackend::GoogleAiStudio | ApiBackend::GeminiInteractions
+        ) {
             entry.info.auth_scheme = AuthScheme::XGoogApiKey;
+        } else if entry.info.provider == ModelProvider::Gemini
+            && self.api_backend == Some(ApiBackend::ChatCompletions)
+        {
+            entry.info.auth_scheme = AuthScheme::Bearer;
         }
         if self.base_url.is_none()
             && entry.info.provider.profile().session_auth.is_api_key_only()
@@ -9266,6 +9281,17 @@ reasoning_effort = "low"
             None,
         );
         assert!(studio.supports_backend_search);
+
+        model.info.api_backend = ApiBackend::GeminiInteractions;
+        let interactions = sampling_config_for_model(
+            &model,
+            resolve_credentials(&model, None),
+            None,
+            None,
+            None,
+            None,
+        );
+        assert!(interactions.supports_backend_search);
     }
     #[test]
     fn has_own_credentials_guards_session_vs_external_key() {

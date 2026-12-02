@@ -359,7 +359,9 @@ fn live_protocol_base_url(wire: &OpenCodeGoWireModel, backend: ApiBackend) -> Op
             .contains_key("chat-completions")
             .then_some("chat-completions")
             .or(Some("responses"))?,
-        ApiBackend::Responses | ApiBackend::GoogleAiStudio => return None,
+        ApiBackend::Responses | ApiBackend::GoogleAiStudio | ApiBackend::GeminiInteractions => {
+            return None;
+        }
     };
     let url = api.get(key)?.base_url.as_deref()?.trim();
     let parsed = Url::parse(url).ok()?;

@@ -10,9 +10,9 @@ use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use serde_json::Value;
 use std::sync::{Arc, OnceLock};
 use xai_grok_sampling_types::{
-    ApiBackend, ChatCompletionRequest, ChatReasoningConfig, ChatThinkingMode, ModelProvider,
-    ProviderProfile, ReasoningEffort, ReasoningSummary, RequestMetadataPolicy, ResponsesDialect,
-    SamplingError,
+    ApiBackend, ChatCompletionRequest, ChatContentBlock, ChatReasoningConfig, ChatRequestMessage,
+    ChatThinkingMode, MessageContent, ModelProvider, ProviderProfile, ReasoningEffort,
+    ReasoningSummary, RequestMetadataPolicy, ResponsesDialect, Role, SamplingError,
 };
 
 use crate::config::{CodexApprovalPolicy, CodexPermissions, SamplerConfig};
@@ -798,6 +798,7 @@ impl ProviderAdapter for GeminiProvider {
         for message in &mut request.messages {
             message.model_id = None;
         }
+        hoist_tool_images_to_user_messages(&mut request.messages);
         request.reasoning_effort = request
             .reasoning_effort
             .and_then(|effort| normalize_gemini_reasoning_effort(request.model.as_deref(), effort));
@@ -866,6 +867,7 @@ impl ProviderAdapter for CustomProvider {
             message.reasoning = None;
             message.extra_content = None;
         }
+        hoist_tool_images_to_user_messages(&mut request.messages);
     }
 
     /// Anthropic-compatible servers require `anthropic-version`; it is a wire
@@ -893,10 +895,110 @@ fn normalize_openrouter_reasoning_effort(effort: ReasoningEffort) -> ReasoningEf
     }
 }
 
+/// OpenAI Chat Completions and Gemini's OpenAI-compatible endpoint only allow
+/// text content inside `role: "tool"` messages; sending `{"type": "image_url"}`
+/// inside a tool result returns `400 Invalid content part type: image_url`.
+///
+/// Hoist any `image_url` blocks out of each contiguous run of `role: "tool"`
+/// messages into a follow-up `role: "user"` message (merging into an immediately
+/// following user turn when present), and flatten each `role: "tool"` message to
+/// plain text so consecutive tool replies remain contiguous after `tool_calls`.
+fn hoist_tool_images_to_user_messages(messages: &mut Vec<ChatRequestMessage>) {
+    let needs_rewrite = messages
+        .iter()
+        .any(|m| m.role == Role::Tool && matches!(&m.content, MessageContent::Blocks(_)));
+    if !needs_rewrite {
+        return;
+    }
+
+    let original = std::mem::take(messages);
+    let mut out = Vec::with_capacity(original.len());
+    let mut pending_images: Vec<ChatContentBlock> = Vec::new();
+
+    for mut msg in original {
+        if msg.role == Role::Tool {
+            if let MessageContent::Blocks(blocks) = msg.content {
+                let mut text_parts: Vec<String> = Vec::new();
+                let mut extracted_any_image = false;
+                for block in blocks {
+                    match block {
+                        ChatContentBlock::Text { text } => {
+                            if !text.is_empty() {
+                                text_parts.push(text);
+                            }
+                        }
+                        img @ ChatContentBlock::ImageUrl { .. } => {
+                            extracted_any_image = true;
+                            pending_images.push(img);
+                        }
+                        ChatContentBlock::File { file } => {
+                            text_parts.push(format!(
+                                "[file: {}]",
+                                file.filename
+                                    .as_deref()
+                                    .or(file.file_url.as_deref())
+                                    .unwrap_or("attachment")
+                            ));
+                        }
+                    }
+                }
+                let text = if !text_parts.is_empty() {
+                    text_parts.join("\n")
+                } else if extracted_any_image {
+                    "[Image returned by tool; see following user message]".to_owned()
+                } else {
+                    String::new()
+                };
+                msg.content = MessageContent::Text(text);
+            }
+            out.push(msg);
+            continue;
+        }
+
+        if !pending_images.is_empty() {
+            if msg.role == Role::User {
+                let existing = msg.content.blocks();
+                let mut merged = Vec::with_capacity(1 + pending_images.len() + existing.len());
+                merged.push(ChatContentBlock::Text {
+                    text: "[Image returned by tool above]".to_owned(),
+                });
+                merged.append(&mut pending_images);
+                merged.extend(existing);
+                msg.content = MessageContent::Blocks(merged);
+                out.push(msg);
+                continue;
+            }
+            let mut followup_blocks = Vec::with_capacity(1 + pending_images.len());
+            followup_blocks.push(ChatContentBlock::Text {
+                text: "[Image returned by tool above]".to_owned(),
+            });
+            followup_blocks.append(&mut pending_images);
+            let mut followup = ChatRequestMessage::user("");
+            followup.content = MessageContent::Blocks(followup_blocks);
+            out.push(followup);
+        }
+
+        out.push(msg);
+    }
+
+    if !pending_images.is_empty() {
+        let mut followup_blocks = Vec::with_capacity(1 + pending_images.len());
+        followup_blocks.push(ChatContentBlock::Text {
+            text: "[Image returned by tool above]".to_owned(),
+        });
+        followup_blocks.append(&mut pending_images);
+        let mut followup = ChatRequestMessage::user("");
+        followup.content = MessageContent::Blocks(followup_blocks);
+        out.push(followup);
+    }
+
+    *messages = out;
+}
+
 fn gemini_rejects_minimal(model: Option<&str>) -> bool {
     model.is_some_and(|id| {
         let lower = id.to_ascii_lowercase();
-        lower.contains("3.1-pro") || lower.contains("3.7-flash")
+        lower.contains("gemini-4") || lower.contains("3.1-pro") || lower.contains("3.7-flash")
     })
 }
 
@@ -3232,6 +3334,56 @@ mod tests {
             normalize_gemini_reasoning_effort(Some("gemini-3.6-flash"), ReasoningEffort::Minimal),
             Some(ReasoningEffort::Minimal)
         );
+    }
+
+    #[test]
+    fn gemini_chat_hoists_tool_image_url_parts_into_followup_user_message() {
+        use xai_grok_sampling_types::types::{ChatContentBlock, ChatRequestMessage, ImageUrl};
+
+        let mut tool_with_image = ChatRequestMessage::tool("call_1", "");
+        tool_with_image.content = MessageContent::Blocks(vec![
+            ChatContentBlock::Text {
+                text: "Read image file: diagram.png".to_owned(),
+            },
+            ChatContentBlock::ImageUrl {
+                image_url: ImageUrl {
+                    url: "data:image/png;base64,iVBOR".to_owned(),
+                },
+            },
+        ]);
+        let tool_text_only = ChatRequestMessage::tool("call_2", "ok");
+
+        let mut request = ChatCompletionRequest::new(
+            "gemini-4-hydrogen",
+            vec![
+                ChatRequestMessage::user("Read both"),
+                ChatRequestMessage::assistant("", "gemini-4-hydrogen", None),
+                tool_with_image,
+                tool_text_only,
+            ],
+        );
+
+        provider_adapter(ModelProvider::Gemini).sanitize_chat_request(&mut request);
+
+        assert_eq!(request.messages.len(), 5);
+        assert_eq!(request.messages[2].role, Role::Tool);
+        assert_eq!(
+            request.messages[2].content,
+            MessageContent::Text("Read image file: diagram.png".to_owned())
+        );
+        assert_eq!(request.messages[3].role, Role::Tool);
+        assert_eq!(
+            request.messages[3].content,
+            MessageContent::Text("ok".to_owned())
+        );
+        assert_eq!(request.messages[4].role, Role::User);
+        let MessageContent::Blocks(blocks) = &request.messages[4].content else {
+            panic!("expected multimodal follow-up user message");
+        };
+        assert!(matches!(
+            &blocks[1],
+            ChatContentBlock::ImageUrl { image_url } if image_url.url == "data:image/png;base64,iVBOR"
+        ));
     }
 
     #[test]

@@ -776,6 +776,7 @@ pub fn canonical_custom_model_backend(value: &str) -> &'static str {
         "responses" => "responses",
         "messages" => "messages",
         "google_ai_studio" => "google_ai_studio",
+        "gemini_interactions" | "interactions" | "interactions_api" => "gemini_interactions",
         _ => "chat_completions",
     }
 }
@@ -1366,6 +1367,7 @@ mod tests {
             "responses",
             "messages",
             "google_ai_studio",
+            "gemini_interactions",
         ] {
             assert_eq!(canonical_custom_model_backend(backend), backend);
         }

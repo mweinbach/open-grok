@@ -36,7 +36,8 @@ use crate::retry::{
 };
 use crate::stream::responses::stream_responses_tracked;
 use crate::stream::{
-    stream_chat_completions_for_provider, stream_google_ai_studio_for_provider, stream_messages,
+    stream_chat_completions_for_provider, stream_gemini_interactions_for_provider,
+    stream_google_ai_studio_for_provider, stream_messages,
 };
 use crate::types::RequestId;
 
@@ -666,6 +667,35 @@ async fn run_one_attempt(
             };
             let (teed, captured) = tee_errors(raw);
             let l2 = stream_google_ai_studio_for_provider(
+                teed,
+                metadata,
+                request_id.clone(),
+                idle_timeout,
+                Some(client.provider()),
+            );
+            drive_l2(
+                l2,
+                request_id,
+                event_tx,
+                cancel_token,
+                captured,
+                None,
+                FailedResponseCapture::default(),
+                output_observed,
+                length_policy,
+            )
+            .await
+        }
+        ApiBackend::GeminiInteractions => {
+            let (raw, metadata) = match client
+                .conversation_stream_gemini_interactions(request)
+                .await
+            {
+                Ok(pair) => pair,
+                Err(e) => return AttemptOutcome::InitFailed { error: e },
+            };
+            let (teed, captured) = tee_errors(raw);
+            let l2 = stream_gemini_interactions_for_provider(
                 teed,
                 metadata,
                 request_id.clone(),

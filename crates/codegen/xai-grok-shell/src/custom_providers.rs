@@ -51,14 +51,17 @@ pub enum CustomWireFormat {
     Messages,
     /// Google AI Studio (`{base}/models/{model}:generateContent`).
     GoogleAiStudio,
+    /// Google Gemini Interactions (`{base}/interactions`).
+    GeminiInteractions,
 }
 
 impl CustomWireFormat {
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 5] = [
         Self::ChatCompletions,
         Self::Responses,
         Self::Messages,
         Self::GoogleAiStudio,
+        Self::GeminiInteractions,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -67,6 +70,7 @@ impl CustomWireFormat {
             Self::Responses => "responses",
             Self::Messages => "messages",
             Self::GoogleAiStudio => "google_ai_studio",
+            Self::GeminiInteractions => "gemini_interactions",
         }
     }
 
@@ -77,6 +81,7 @@ impl CustomWireFormat {
             Self::Responses => "OpenAI Responses",
             Self::Messages => "Anthropic Messages",
             Self::GoogleAiStudio => "Google AI Studio",
+            Self::GeminiInteractions => "Google Gemini Interactions",
         }
     }
 
@@ -90,6 +95,9 @@ impl CustomWireFormat {
             "responses" | "openai_responses" | "response" => Some(Self::Responses),
             "messages" | "anthropic" | "anthropic_messages" | "claude" => Some(Self::Messages),
             "google_ai_studio" | "ai_studio" | "gemini" | "google" => Some(Self::GoogleAiStudio),
+            "gemini_interactions" | "gemini-interactions" | "interactions" | "interactions_api" => {
+                Some(Self::GeminiInteractions)
+            }
             _ => None,
         }
     }
@@ -100,18 +108,19 @@ impl CustomWireFormat {
             Self::Responses => ApiBackend::Responses,
             Self::Messages => ApiBackend::Messages,
             Self::GoogleAiStudio => ApiBackend::GoogleAiStudio,
+            Self::GeminiInteractions => ApiBackend::GeminiInteractions,
         }
     }
 
     /// Credential header shape for this protocol: native Anthropic Messages
-    /// servers want `x-api-key`, Google AI Studio wants `x-goog-api-key`, and
-    /// every OpenAI-compatible server wants a bearer token. Stored on the model
-    /// entry so it stays visible and editable.
+    /// servers want `x-api-key`, Google AI Studio and Gemini Interactions want
+    /// `x-goog-api-key`, and every OpenAI-compatible server wants a bearer
+    /// token. Stored on the model entry so it stays visible and editable.
     pub const fn auth_scheme(self) -> &'static str {
         match self {
             Self::ChatCompletions | Self::Responses => "bearer",
             Self::Messages => "x_api_key",
-            Self::GoogleAiStudio => "x_goog_api_key",
+            Self::GoogleAiStudio | Self::GeminiInteractions => "x_goog_api_key",
         }
     }
 
@@ -122,13 +131,14 @@ impl CustomWireFormat {
             Self::Responses => "responses",
             Self::Messages => "messages",
             Self::GoogleAiStudio => "models",
+            Self::GeminiInteractions => "interactions",
         }
     }
 
     /// API mount path added when the user enters a bare host.
     pub const fn default_mount_path(self) -> &'static str {
         match self {
-            Self::GoogleAiStudio => "/v1beta",
+            Self::GoogleAiStudio | Self::GeminiInteractions => "/v1beta",
             Self::ChatCompletions | Self::Responses | Self::Messages => "/v1",
         }
     }
@@ -159,11 +169,12 @@ fn explicit_scheme(raw: &str) -> Option<&str> {
 
 /// Inference paths that must not be part of a base URL: Open Grok appends them
 /// per request, so a pasted full endpoint would double them.
-const OPERATION_PATHS: [&str; 5] = [
+const OPERATION_PATHS: [&str; 6] = [
     "/chat/completions",
     "/completions",
     "/responses",
     "/messages",
+    "/interactions",
     "/models",
 ];
 
@@ -356,7 +367,7 @@ pub async fn discover_models(
 fn models_list_url(base_url: &str, format: CustomWireFormat) -> String {
     let trimmed = base_url.trim_end_matches('/');
     let base = match format {
-        CustomWireFormat::GoogleAiStudio => trimmed
+        CustomWireFormat::GoogleAiStudio | CustomWireFormat::GeminiInteractions => trimmed
             .strip_suffix("/openai")
             .unwrap_or(trimmed)
             .trim_end_matches('/'),
@@ -373,7 +384,7 @@ fn models_page_url(
     let mut url = Url::parse(models_url)
         .with_context(|| format!("invalid model discovery URL `{models_url}`"))?;
     match format {
-        CustomWireFormat::GoogleAiStudio => {
+        CustomWireFormat::GoogleAiStudio | CustomWireFormat::GeminiInteractions => {
             url.query_pairs_mut().append_pair("pageSize", "1000");
             if let Some(token) = cursor {
                 url.query_pairs_mut().append_pair("pageToken", token);
@@ -394,7 +405,7 @@ fn models_page_url(
 /// reported more.
 fn next_page_cursor(value: &serde_json::Value, format: CustomWireFormat) -> Option<String> {
     let field = match format {
-        CustomWireFormat::GoogleAiStudio => "nextPageToken",
+        CustomWireFormat::GoogleAiStudio | CustomWireFormat::GeminiInteractions => "nextPageToken",
         CustomWireFormat::Messages
             if value.get("has_more").and_then(serde_json::Value::as_bool) == Some(true) =>
         {
@@ -438,7 +449,9 @@ async fn list_models(
                 CustomWireFormat::Messages => request
                     .header("x-api-key", api_key)
                     .header("anthropic-version", ANTHROPIC_VERSION),
-                CustomWireFormat::GoogleAiStudio => request.header("x-goog-api-key", api_key),
+                CustomWireFormat::GoogleAiStudio | CustomWireFormat::GeminiInteractions => {
+                    request.header("x-goog-api-key", api_key)
+                }
                 CustomWireFormat::ChatCompletions | CustomWireFormat::Responses => {
                     request.bearer_auth(api_key)
                 }
@@ -530,7 +543,10 @@ fn parse_model_entries(
             .map(str::trim)
             .find(|id| !id.is_empty());
         let Some(id) = id else { continue };
-        let id = if format == CustomWireFormat::GoogleAiStudio {
+        let id = if matches!(
+            format,
+            CustomWireFormat::GoogleAiStudio | CustomWireFormat::GeminiInteractions
+        ) {
             // Google lists resource names (`models/gemini-...`); requests take
             // the bare id. Skip models that cannot generate content (embedding
             // and AQA models) when the listing says so.
@@ -800,11 +816,23 @@ mod tests {
             CustomWireFormat::from_canonical("gemini"),
             Some(CustomWireFormat::GoogleAiStudio)
         );
+        assert_eq!(
+            CustomWireFormat::from_canonical("gemini_interactions"),
+            Some(CustomWireFormat::GeminiInteractions)
+        );
+        assert_eq!(
+            CustomWireFormat::from_canonical("interactions"),
+            Some(CustomWireFormat::GeminiInteractions)
+        );
         assert_eq!(CustomWireFormat::from_canonical("grpc"), None);
         assert_eq!(CustomWireFormat::Messages.auth_scheme(), "x_api_key");
         assert_eq!(CustomWireFormat::Responses.auth_scheme(), "bearer");
         assert_eq!(
             CustomWireFormat::GoogleAiStudio.auth_scheme(),
+            "x_goog_api_key"
+        );
+        assert_eq!(
+            CustomWireFormat::GeminiInteractions.auth_scheme(),
             "x_goog_api_key"
         );
         assert_eq!(
@@ -814,6 +842,10 @@ mod tests {
         assert_eq!(
             CustomWireFormat::GoogleAiStudio.api_backend(),
             xai_grok_sampling_types::ApiBackend::GoogleAiStudio
+        );
+        assert_eq!(
+            CustomWireFormat::GeminiInteractions.api_backend(),
+            xai_grok_sampling_types::ApiBackend::GeminiInteractions
         );
     }
 

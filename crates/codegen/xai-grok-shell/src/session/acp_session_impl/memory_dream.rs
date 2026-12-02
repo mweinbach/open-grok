@@ -1009,6 +1009,19 @@ impl SessionActor {
                     xai_grok_sampler::stream_google_ai_studio(raw, meta, request_id, idle_timeout);
                 xai_grok_sampler::collect_response(events).await
             }
+            crate::sampling::ApiBackend::GeminiInteractions => {
+                let (raw, meta) = sampling_client
+                    .conversation_stream_gemini_interactions(request)
+                    .await
+                    .map_err(|e| format!("rewrite stream failed: {e}"))?;
+                let events = xai_grok_sampler::stream_gemini_interactions(
+                    raw,
+                    meta,
+                    request_id,
+                    idle_timeout,
+                );
+                xai_grok_sampler::collect_response(events).await
+            }
         };
 
         match result {

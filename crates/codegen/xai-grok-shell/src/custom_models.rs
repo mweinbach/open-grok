@@ -275,7 +275,15 @@ impl CustomModelRecord {
         if is_user_endpoint {
             match self.api_backend.as_deref() {
                 Some("messages") => return Some(xai_grok_sampler::AuthScheme::XApiKey),
-                Some("google_ai_studio" | "ai_studio" | "gemini" | "google") => {
+                Some(
+                    "google_ai_studio"
+                    | "ai_studio"
+                    | "gemini"
+                    | "google"
+                    | "gemini_interactions"
+                    | "interactions"
+                    | "interactions_api",
+                ) => {
                     return Some(xai_grok_sampler::AuthScheme::XGoogApiKey);
                 }
                 _ => {}
@@ -428,8 +436,11 @@ fn parse_api_backend(raw: &str) -> Result<ApiBackend> {
         "responses" => Ok(ApiBackend::Responses),
         "messages" => Ok(ApiBackend::Messages),
         "google_ai_studio" | "ai_studio" | "gemini" | "google" => Ok(ApiBackend::GoogleAiStudio),
+        "gemini_interactions" | "interactions" | "interactions_api" => {
+            Ok(ApiBackend::GeminiInteractions)
+        }
         other => bail!(
-            "invalid api_backend `{other}`; expected chat_completions, responses, messages, or google_ai_studio"
+            "invalid api_backend `{other}`; expected chat_completions, responses, messages, google_ai_studio, or gemini_interactions"
         ),
     }
 }
@@ -440,6 +451,7 @@ fn api_backend_as_str(backend: ApiBackend) -> &'static str {
         ApiBackend::Responses => "responses",
         ApiBackend::Messages => "messages",
         ApiBackend::GoogleAiStudio => "google_ai_studio",
+        ApiBackend::GeminiInteractions => "gemini_interactions",
     }
 }
 
@@ -806,6 +818,29 @@ mod tests {
         );
         let public = override_to_public("gemini-custom", &record.to_override());
         assert_eq!(public.api_backend.as_deref(), Some("google_ai_studio"));
+        assert_eq!(public.auth_scheme.as_deref(), Some("x_goog_api_key"));
+    }
+
+    #[test]
+    fn gemini_interactions_api_backend_and_auth_scheme_in_custom_models() {
+        let (record, _) = normalize_custom_model(CustomModelRecord {
+            provider: Some("custom".into()),
+            api_backend: Some("gemini_interactions".into()),
+            base_url: Some("https://generativelanguage.googleapis.com/v1beta".into()),
+            api_key: Some("AIzaSyTestKey".into()),
+            ..record("gemini-interactions-custom", "gemini-4-hydrogen")
+        })
+        .unwrap();
+        assert_eq!(
+            record.to_override().api_backend,
+            Some(ApiBackend::GeminiInteractions)
+        );
+        assert_eq!(
+            record.to_override().auth_scheme,
+            Some(xai_grok_sampler::AuthScheme::XGoogApiKey)
+        );
+        let public = override_to_public("gemini-interactions-custom", &record.to_override());
+        assert_eq!(public.api_backend.as_deref(), Some("gemini_interactions"));
         assert_eq!(public.auth_scheme.as_deref(), Some("x_goog_api_key"));
     }
 }

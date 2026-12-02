@@ -11,12 +11,16 @@ use std::collections::HashSet;
 use std::num::NonZeroU64;
 use std::time::Duration;
 use url::Url;
+use xai_grok_sampler::AuthScheme;
 use xai_grok_sampling_types::{
     ApiBackend, ModelProvider, ReasoningEffort, ReasoningEffortOption, ToolMode,
 };
 
 /// Official Gemini OpenAI-compatible base URL.
 pub const GEMINI_API_BASE_URL: &str = "https://generativelanguage.googleapis.com/v1beta/openai";
+/// Official Gemini native REST / Interactions API base URL.
+pub const GEMINI_INTERACTIONS_API_BASE_URL: &str =
+    "https://generativelanguage.googleapis.com/v1beta";
 pub const GEMINI_API_BASE_URL_ENV: &str = "OPENGROK_GEMINI_API_BASE_URL";
 /// Official Gemini API / AI Studio environment variable.
 pub const GEMINI_API_KEY_ENV: &str = "GEMINI_API_KEY";
@@ -254,13 +258,27 @@ fn log_catalog_refreshed(entries: &IndexMap<String, ModelEntry>, live: bool) {
     );
 }
 
+fn uses_native_gemini_endpoint(base_url: &str) -> bool {
+    let trimmed = base_url.trim_end_matches('/');
+    trimmed == GEMINI_API_BASE_URL
+        || trimmed == GEMINI_INTERACTIONS_API_BASE_URL
+        || trimmed == "https://generativelanguage.googleapis.com/v1"
+        || trimmed == "https://generativelanguage.googleapis.com"
+}
+
 fn model_entry(id: &str, base_url: &str, wire: Option<&GeminiWireModel>) -> ModelEntry {
     let key = catalog_key(id);
     let mut info = ModelInfo::fallback(&key);
     let curated = CURATED_GEMINI_MODELS.iter().find(|model| model.id == id);
+    let trimmed_base = base_url.trim_end_matches('/');
+    let use_interactions = uses_native_gemini_endpoint(trimmed_base);
     info.id = Some(key);
     info.model = id.to_owned();
-    info.base_url = base_url.trim_end_matches('/').to_owned();
+    info.base_url = if use_interactions && trimmed_base == GEMINI_API_BASE_URL {
+        GEMINI_INTERACTIONS_API_BASE_URL.to_owned()
+    } else {
+        trimmed_base.to_owned()
+    };
     info.name = Some(
         wire.and_then(|m| m.display_name.as_deref())
             .filter(|name| !name.trim().is_empty())
@@ -271,7 +289,13 @@ fn model_entry(id: &str, base_url: &str, wire: Option<&GeminiWireModel>) -> Mode
     info.description = wire
         .and_then(|m| m.description.clone())
         .or_else(|| curated.map(|m| m.description.to_owned()));
-    info.api_backend = ApiBackend::ChatCompletions;
+    if use_interactions {
+        info.api_backend = ApiBackend::GeminiInteractions;
+        info.auth_scheme = AuthScheme::XGoogApiKey;
+    } else {
+        info.api_backend = ApiBackend::ChatCompletions;
+        info.auth_scheme = AuthScheme::Bearer;
+    }
     info.provider = ModelProvider::Gemini;
     info.tool_mode = Some(ToolMode::Direct);
     let context = wire.and_then(GeminiWireModel::context_window);
@@ -391,7 +415,7 @@ impl GeminiModelsClient {
 
     async fn query_with_key(&self, api_key: &str) -> anyhow::Result<GeminiModelsCatalog> {
         let base = self.base_url.trim_end_matches('/');
-        let native = base == GEMINI_API_BASE_URL;
+        let native = uses_native_gemini_endpoint(base);
         let url = if native {
             GEMINI_NATIVE_MODELS_URL.to_owned()
         } else {
@@ -624,7 +648,9 @@ mod tests {
                 .get(&catalog_key(curated.id))
                 .expect("curated Gemini entry");
             assert_eq!(entry.info.provider, ModelProvider::Gemini);
-            assert_eq!(entry.info.api_backend, ApiBackend::ChatCompletions);
+            assert_eq!(entry.info.api_backend, ApiBackend::GeminiInteractions);
+            assert_eq!(entry.info.auth_scheme, AuthScheme::XGoogApiKey);
+            assert_eq!(entry.info.base_url, GEMINI_INTERACTIONS_API_BASE_URL);
             assert_eq!(entry.info.tool_mode, Some(ToolMode::Direct));
             assert_eq!(entry.info.model, curated.id);
             assert_eq!(entry.info.name.as_deref(), Some(curated.name));
@@ -795,8 +821,9 @@ mod tests {
         assert_eq!(model.model, "gemini-4-test-preview");
         assert_eq!(model.name.as_deref(), Some("Gemini test preview"));
         assert_eq!(model.provider, ModelProvider::Gemini);
-        assert_eq!(model.api_backend, ApiBackend::ChatCompletions);
-        assert_eq!(model.base_url, GEMINI_API_BASE_URL);
+        assert_eq!(model.api_backend, ApiBackend::GeminiInteractions);
+        assert_eq!(model.auth_scheme, AuthScheme::XGoogApiKey);
+        assert_eq!(model.base_url, GEMINI_INTERACTIONS_API_BASE_URL);
         assert_eq!(model.context_window.get(), 2_000_000);
         assert_eq!(model.max_completion_tokens, Some(40_000));
         assert!(model.supports_reasoning_effort);
@@ -823,6 +850,14 @@ mod tests {
         let catalog = client.query_with_key("test-key").await.unwrap();
         assert_eq!(catalog.entries.len(), 2);
         assert_eq!(catalog.entries["gemini:gemini-4-test"].info.base_url, base);
+        assert_eq!(
+            catalog.entries["gemini:gemini-4-test"].info.api_backend,
+            ApiBackend::ChatCompletions
+        );
+        assert_eq!(
+            catalog.entries["gemini:gemini-4-test"].info.auth_scheme,
+            AuthScheme::Bearer
+        );
         assert_eq!(
             catalog.entries["gemini:gemini-3.6-flash"]
                 .info

@@ -977,6 +977,128 @@ pub(crate) async fn generate_session_compact(
                 itl_max_ms: timing.itl_max_ms(),
             }
         }
+        ApiBackend::GeminiInteractions => {
+            use xai_grok_sampling_types::ApiErrorCode;
+            use xai_grok_sampling_types::gemini_interactions::{
+                InteractionSseEvent, InteractionStatus, PartialInteraction, Step, StepDeltaData,
+            };
+            let request = ConversationRequest {
+                model: Some(sampling_config.model.to_owned()),
+                items: chat_history.to_vec(),
+                tools,
+                tool_choice: Some(conversation_tool_choice),
+                temperature: Some(1.0),
+                reasoning_effort: sampling_config.reasoning_effort,
+                x_grok_conv_id: Some(session_id.to_string()),
+                x_grok_req_id: Some(format!("xai-compact-{}", uuid::Uuid::new_v4())),
+                x_grok_session_id: Some(session_id.to_string()),
+                x_grok_agent_id: Some(xai_grok_telemetry::id::agent_id()),
+                ..Default::default()
+            };
+            let stream_result = await_unless_cancelled(
+                cancel,
+                client.conversation_stream_gemini_interactions(request),
+            )
+            .await?;
+            let mut stream = match stream_result {
+                Ok((s, _metadata)) => s,
+                Err(e) => return Err(classify_sampling_error(e)),
+            };
+            let mut timing = StreamTiming::new();
+            let mut truncated = false;
+            let mut stop_reason: Option<String> = None;
+            let mut content = String::new();
+            let mut last_progress_at = std::time::Instant::now();
+            loop {
+                let idle_remaining = idle_timeout.saturating_sub(last_progress_at.elapsed());
+                let chunk_result = match next_stream_step(&mut stream, idle_remaining, cancel)
+                    .await?
+                {
+                    StreamStep::Item(item) => item,
+                    StreamStep::Ended => break,
+                    StreamStep::IdleTimeout => {
+                        return Err(CompactFailure::Transient(
+                            acp::Error::internal_error().data(format!(
+                                "{COMPACT_FAILED_PREFIX}stream idle timeout after {idle_timeout:?} ({} chars received)",
+                                content.chars().count()
+                            )),
+                        ));
+                    }
+                };
+                if wall_clock_budget_secs > 0 && timing.elapsed_secs() >= wall_clock_budget_secs {
+                    return Err(CompactFailure::Transient(
+                        acp::Error::internal_error().data(format!(
+                            "{COMPACT_FAILED_PREFIX}exceeded wall-clock budget {wall_clock_budget_secs}s (runaway generation)"
+                        )),
+                    ));
+                }
+                match chunk_result {
+                    Ok(event) => {
+                        last_progress_at = std::time::Instant::now();
+                        match event {
+                            InteractionSseEvent::StepStart {
+                                step: Step::ModelOutput { content: parts },
+                                ..
+                            } => {
+                                for part in parts {
+                                    if let Some(text) = part.as_text()
+                                        && !text.is_empty()
+                                    {
+                                        timing.record_delta();
+                                        content.push_str(text);
+                                    }
+                                }
+                            }
+                            InteractionSseEvent::StepDelta {
+                                delta: StepDeltaData::Text { text },
+                                ..
+                            } => {
+                                if !text.is_empty() {
+                                    timing.record_delta();
+                                    content.push_str(&text);
+                                }
+                            }
+                            InteractionSseEvent::InteractionStatusUpdate { status, .. }
+                            | InteractionSseEvent::InteractionCompleted {
+                                interaction:
+                                    PartialInteraction {
+                                        status: Some(status),
+                                        ..
+                                    },
+                                ..
+                            } => {
+                                truncated = status == InteractionStatus::Incomplete;
+                                stop_reason = Some(format!("{status:?}"));
+                            }
+                            InteractionSseEvent::Error { error, .. } => {
+                                let code_str = error.as_ref().and_then(|e| e.code.clone());
+                                let message = error
+                                    .and_then(|e| e.message)
+                                    .unwrap_or_else(|| "Gemini Interactions stream error".to_owned());
+                                return Err(classify_sampling_error(SamplingError::StreamError {
+                                    error_type: code_str
+                                        .clone()
+                                        .unwrap_or_else(|| "interaction_error".to_owned()),
+                                    message,
+                                    code: code_str.as_deref().map(ApiErrorCode::parse),
+                                }));
+                            }
+                            _ => {}
+                        }
+                    }
+                    Err(e) => return Err(classify_sampling_error(e)),
+                }
+            }
+            CompactOutput {
+                content,
+                stop_reason,
+                truncated,
+                ttft_ms: timing.ttft_ms(),
+                stream_ms: timing.stream_ms(),
+                delta_count: timing.count,
+                itl_max_ms: timing.itl_max_ms(),
+            }
+        }
     };
     if output.content.is_empty() {
         Err(CompactFailure::Transient(

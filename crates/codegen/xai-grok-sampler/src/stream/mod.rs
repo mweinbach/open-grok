@@ -11,12 +11,14 @@
 pub mod chat_completions;
 pub mod collect;
 pub mod display_citations;
+pub mod gemini_interactions;
 pub mod google_ai_studio;
 pub mod messages;
 pub mod responses;
 
 pub use chat_completions::{stream_chat_completions, stream_chat_completions_for_provider};
 pub use collect::collect_response;
+pub use gemini_interactions::{stream_gemini_interactions, stream_gemini_interactions_for_provider};
 pub use google_ai_studio::{stream_google_ai_studio, stream_google_ai_studio_for_provider};
 pub use messages::stream_messages;
 pub use responses::{stream_responses, stream_responses_with_client_custom_tools};

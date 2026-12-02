@@ -48,6 +48,10 @@ pub enum SamplingConsumer {
     GoogleAiStudioStream,
     /// `generateContent`: Google AI Studio non-streaming API.
     GoogleAiStudio,
+    /// `POST /interactions` (`stream: true`): Gemini Interactions streaming API.
+    GeminiInteractionsStream,
+    /// `POST /interactions`: Gemini Interactions non-streaming API.
+    GeminiInteractions,
 }
 
 impl SamplingConsumer {
@@ -66,6 +70,8 @@ impl SamplingConsumer {
             Self::StandaloneWebSearch => "standalone_web_search",
             Self::GoogleAiStudioStream => "google_ai_studio_stream",
             Self::GoogleAiStudio => "google_ai_studio",
+            Self::GeminiInteractionsStream => "gemini_interactions_stream",
+            Self::GeminiInteractions => "gemini_interactions",
         }
     }
 }

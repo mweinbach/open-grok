@@ -2002,6 +2002,21 @@ impl SamplingClient {
         format!("{base}/cachedContents")
     }
 
+    fn gemini_interactions_endpoint(&self) -> String {
+        let base = self.base_url.trim_end_matches('/');
+        let base = base
+            .strip_suffix("/openai")
+            .unwrap_or(base)
+            .trim_end_matches('/');
+        if base.ends_with("/interactions") {
+            base.to_owned()
+        } else if base.ends_with("/v1") || base.ends_with("/v1beta") {
+            format!("{base}/interactions")
+        } else {
+            format!("{base}/v1beta/interactions")
+        }
+    }
+
     /// Create an explicit Gemini `cachedContents` resource (2.5 / 3 only).
     pub async fn create_google_cached_content(
         &self,
@@ -3834,6 +3849,170 @@ impl SamplingClient {
         Ok((events, model_metadata))
     }
 
+    pub async fn create_gemini_interactions_stream(
+        &self,
+        request: ConversationRequest,
+    ) -> Result<(
+        BoxStream<
+            'static,
+            Result<xai_grok_sampling_types::gemini_interactions::InteractionSseEvent>,
+        >,
+        Option<ResponseModelMetadata>,
+    )> {
+        let model = request
+            .model
+            .clone()
+            .unwrap_or_else(|| self.defaults.model.clone());
+        let url = self.gemini_interactions_endpoint();
+        let mut wire_req =
+            xai_grok_sampling_types::conversation::build_gemini_interactions_request(&request);
+        if wire_req.model.is_empty() {
+            wire_req.model = model.clone();
+        }
+        wire_req.stream = Some(true);
+
+        let SentRequest {
+            builder,
+            sent_bearer,
+        } = self.post(&url);
+
+        let mut http_request = builder
+            .header(ACCEPT, HeaderValue::from_static("text/event-stream"));
+        if !self.default_headers.contains_key("api-revision") {
+            http_request = http_request.header(
+                "api-revision",
+                HeaderValue::from_static(
+                    xai_grok_sampling_types::gemini_interactions::GEMINI_INTERACTIONS_API_REVISION,
+                ),
+            );
+        }
+        let http_request = http_request.json(&wire_req);
+
+        let built_request = http_request.build().map_err(|e| {
+            tracing::error!("Failed to build HTTP request: {}", e);
+            SamplingError::Http(e)
+        })?;
+
+        tracing::debug!(
+            url = %built_request.url(),
+            method = %built_request.method(),
+            "Sending Gemini Interactions stream request"
+        );
+        Self::log_request_headers(&built_request, "gemini_interactions");
+
+        let response = self.http.execute(built_request).await.map_err(|e| {
+            tracing::debug!("HTTP request failed: {}", e);
+            record_stream_request_failure(&e);
+            e
+        })?;
+
+        let status = response.status();
+        if !status.is_success() {
+            if status == reqwest::StatusCode::UNAUTHORIZED {
+                self.record_401_attribution(
+                    crate::attribution::SamplingConsumer::GeminiInteractionsStream,
+                    sent_bearer.as_deref(),
+                );
+                let body = response.bytes().await.unwrap_or_default();
+                let server_message = user_facing_api_error_message(status, body.as_ref());
+                return Err(auth_rejected(
+                    format!("Unauthorized (401) from {url}: {server_message}"),
+                    sent_bearer.as_deref(),
+                ));
+            }
+            let model_metadata = extract_model_metadata(response.headers());
+            let retry_after_secs = extract_retry_after(response.headers());
+            let should_retry = extract_should_retry(response.headers());
+            let bytes = response.bytes().await?;
+            let message = user_facing_api_error_message(status, bytes.as_ref());
+            tracing::error!(
+                status = %status,
+                error_message = %message,
+                body_preview = %Self::body_preview(bytes.as_ref()),
+                model_id = %model,
+                "Gemini Interactions API error"
+            );
+            return Err(SamplingError::Api {
+                status,
+                message,
+                model_metadata,
+                retry_after_secs,
+                should_retry,
+                error_code: parse_error_code(bytes.as_ref()),
+            });
+        }
+
+        let model_metadata = extract_model_metadata(response.headers());
+
+        let byte_stream = strip_utf8_bom(response.bytes_stream());
+        let event_stream = byte_stream.eventsource();
+
+        let events = event_stream
+            .scan(false, |had_transport_error, event_res| {
+                if *had_transport_error {
+                    return std::future::ready(None);
+                }
+                let item = match event_res {
+                    Ok(event) => {
+                        let data = event.data.trim();
+                        if data == "[DONE]" {
+                            return std::future::ready(None);
+                        }
+                        if data.is_empty() {
+                            return std::future::ready(Some(Ok(
+                                xai_grok_sampling_types::gemini_interactions::InteractionSseEvent::Unknown,
+                            )));
+                        }
+
+                        tracing::info!(
+                            target: crate::sampling_log::TARGET,
+                            event = "sse_chunk",
+                            backend = "gemini_interactions",
+                            data = %data,
+                        );
+
+                        match serde_json::from_str::<
+                            xai_grok_sampling_types::gemini_interactions::InteractionSseEvent,
+                        >(data)
+                        {
+                            Ok(
+                                xai_grok_sampling_types::gemini_interactions::InteractionSseEvent::Unknown,
+                            ) => {
+                                if let Some(stream_error) = try_parse_stream_error(data) {
+                                    Some(Err(stream_error))
+                                } else {
+                                    Some(Ok(
+                                        xai_grok_sampling_types::gemini_interactions::InteractionSseEvent::Unknown,
+                                    ))
+                                }
+                            }
+                            Ok(parsed) => Some(Ok(parsed)),
+                            Err(e) => {
+                                if let Some(stream_error) = try_parse_stream_error(data) {
+                                    Some(Err(stream_error))
+                                } else {
+                                    tracing::error!(
+                                        error = %e,
+                                        raw_data = %data,
+                                        "Failed to deserialize InteractionSseEvent from stream"
+                                    );
+                                    Some(Err(SamplingError::Serialization(e)))
+                                }
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        *had_transport_error = true;
+                        Some(Err(SamplingError::EventStreamError(e.to_string())))
+                    }
+                };
+                std::future::ready(item)
+            })
+            .boxed();
+
+        Ok((events, model_metadata))
+    }
+
     // =========================================================================
     // Unified Conversation API
     // =========================================================================
@@ -4224,6 +4403,26 @@ impl SamplingClient {
         self.create_google_ai_studio_stream(request).await
     }
 
+    /// Send a conversation request using the Gemini Interactions API (streaming).
+    pub async fn conversation_stream_gemini_interactions(
+        &self,
+        mut request: ConversationRequest,
+    ) -> Result<(
+        BoxStream<
+            'static,
+            Result<xai_grok_sampling_types::gemini_interactions::InteractionSseEvent>,
+        >,
+        Option<ResponseModelMetadata>,
+    )> {
+        self.apply_conversation_defaults(&mut request)?;
+        self.project_function_backend_conversation(&mut request)?;
+        request.hosted_tools = xai_grok_sampling_types::hosted_tools_for_provider(
+            &request.hosted_tools,
+            self.defaults.provider,
+        );
+        self.create_gemini_interactions_stream(request).await
+    }
+
     /// Send a conversation request using the Anthropic Messages API (non-streaming).
     ///
     /// Converts the `ConversationRequest` to Messages API format internally.
@@ -4318,6 +4517,17 @@ impl SamplingClient {
             ApiBackend::GoogleAiStudio => {
                 let (raw, meta) = self.conversation_stream_google_ai_studio(request).await?;
                 let events = crate::stream::stream_google_ai_studio_for_provider(
+                    raw,
+                    meta,
+                    request_id,
+                    idle_timeout,
+                    Some(self.defaults.provider),
+                );
+                crate::stream::collect_response(events).await
+            }
+            ApiBackend::GeminiInteractions => {
+                let (raw, meta) = self.conversation_stream_gemini_interactions(request).await?;
+                let events = crate::stream::stream_gemini_interactions_for_provider(
                     raw,
                     meta,
                     request_id,
@@ -7684,6 +7894,44 @@ mod tests {
             client.google_cached_contents_endpoint(),
             "https://generativelanguage.googleapis.com/v1beta/cachedContents"
         );
+        assert_eq!(
+            client.gemini_interactions_endpoint(),
+            "https://generativelanguage.googleapis.com/v1beta/interactions"
+        );
+    }
+
+    #[test]
+    fn gemini_interactions_endpoint_handles_v1_v1beta_openai_and_root_bases() {
+        for (base, expected) in [
+            (
+                "https://generativelanguage.googleapis.com/v1beta/openai",
+                "https://generativelanguage.googleapis.com/v1beta/interactions",
+            ),
+            (
+                "https://generativelanguage.googleapis.com/v1beta",
+                "https://generativelanguage.googleapis.com/v1beta/interactions",
+            ),
+            (
+                "https://generativelanguage.googleapis.com/v1",
+                "https://generativelanguage.googleapis.com/v1/interactions",
+            ),
+            (
+                "https://generativelanguage.googleapis.com",
+                "https://generativelanguage.googleapis.com/v1beta/interactions",
+            ),
+            (
+                "https://generativelanguage.googleapis.com/v1/interactions",
+                "https://generativelanguage.googleapis.com/v1/interactions",
+            ),
+        ] {
+            let mut cfg = minimal_config();
+            cfg.provider = ModelProvider::Gemini;
+            cfg.api_backend = ApiBackend::GeminiInteractions;
+            cfg.auth_scheme = AuthScheme::XGoogApiKey;
+            cfg.base_url = base.to_string();
+            let client = SamplingClient::new(cfg).unwrap();
+            assert_eq!(client.gemini_interactions_endpoint(), expected, "base={base}");
+        }
     }
 
     #[test]
