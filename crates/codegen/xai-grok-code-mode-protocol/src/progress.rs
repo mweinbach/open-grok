@@ -137,7 +137,27 @@ impl Drop for NestedToolProgressSink {
     }
 }
 
+enum TryRecvState {
+    Item(NestedToolProgress),
+    Empty,
+    Closed,
+}
+
 impl NestedToolProgressReceiver {
+    fn try_recv_or_closed(&self) -> TryRecvState {
+        let Ok(mut queue) = self.shared.queue.lock() else {
+            return TryRecvState::Closed;
+        };
+        if let Some(progress) = queue.pop_front() {
+            return TryRecvState::Item(progress);
+        }
+        if self.shared.closed.load(Ordering::Acquire) {
+            TryRecvState::Closed
+        } else {
+            TryRecvState::Empty
+        }
+    }
+
     /// Next queued chunk in FIFO order, waiting for new pushes. Returns
     /// `None` once the channel is closed and fully drained.
     pub async fn recv(&self) -> Option<NestedToolProgress> {
@@ -145,11 +165,10 @@ impl NestedToolProgressReceiver {
             let notified = self.shared.notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            if let Some(progress) = self.try_recv() {
-                return Some(progress);
-            }
-            if self.shared.closed.load(Ordering::Acquire) {
-                return None;
+            match self.try_recv_or_closed() {
+                TryRecvState::Item(progress) => return Some(progress),
+                TryRecvState::Closed => return None,
+                TryRecvState::Empty => {}
             }
             notified.await;
         }
@@ -344,5 +363,28 @@ mod tests {
         sink.close();
 
         assert_eq!(waiter.await.unwrap(), None);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn concurrent_push_then_close_never_drops_trailing_chunk() {
+        for iteration in 0..2_000 {
+            let (sink, receiver) = nested_tool_progress_channel();
+            let expected = NestedToolProgress::text(format!("trailing-{iteration}"));
+            let expected_for_producer = expected.clone();
+            let producer = tokio::spawn(async move {
+                sink.push(expected_for_producer);
+                sink.close();
+            });
+            let mut received = Vec::new();
+            while let Some(chunk) = receiver.recv().await {
+                received.push(chunk);
+            }
+            producer.await.unwrap();
+            assert_eq!(
+                received,
+                vec![expected],
+                "trailing chunk dropped on iteration {iteration}"
+            );
+        }
     }
 }
