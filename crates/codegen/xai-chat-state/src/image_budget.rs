@@ -189,13 +189,15 @@ pub(crate) fn inline_image_count(conversation: &[ConversationItem]) -> usize {
             ConversationItem::User(user) => user
                 .content
                 .iter()
-                .filter(|part| matches!(part, ContentPart::Image { .. }))
+                .filter(|part| matches!(part, ContentPart::Image { .. } | ContentPart::File { .. }))
                 .count(),
             ConversationItem::ToolResult(result) => {
                 result
                     .images
                     .iter()
-                    .filter(|part| matches!(part, ContentPart::Image { .. }))
+                    .filter(|part| {
+                        matches!(part, ContentPart::Image { .. } | ContentPart::File { .. })
+                    })
                     .count()
                     + result
                         .ordered_content
@@ -358,34 +360,67 @@ pub(crate) fn compact_images_to_byte_budget(
         match item {
             ConversationItem::User(user) => {
                 for (part_index, part) in user.content.iter().enumerate() {
-                    if let ContentPart::Image { url } = part {
-                        let blank = ContentPart::Image {
-                            url: std::sync::Arc::<str>::from(""),
-                        };
-                        images.push(InlineImageCandidate {
-                            location: InlineImageLocation::User {
-                                item_idx: item_index,
-                                part_idx: part_index,
-                            },
-                            image_bytes: image_value_bytes(&blank, url),
-                            placeholder_bytes: content_placeholder_bytes,
-                        });
+                    match part {
+                        ContentPart::Image { url } => {
+                            let blank = ContentPart::Image {
+                                url: std::sync::Arc::<str>::from(""),
+                            };
+                            images.push(InlineImageCandidate {
+                                location: InlineImageLocation::User {
+                                    item_idx: item_index,
+                                    part_idx: part_index,
+                                },
+                                image_bytes: image_value_bytes(&blank, url),
+                                placeholder_bytes: content_placeholder_bytes,
+                            });
+                        }
+                        ContentPart::File { filename, url } => {
+                            let blank = ContentPart::File {
+                                filename: filename.clone(),
+                                url: std::sync::Arc::<str>::from(""),
+                            };
+                            images.push(InlineImageCandidate {
+                                location: InlineImageLocation::User {
+                                    item_idx: item_index,
+                                    part_idx: part_index,
+                                },
+                                image_bytes: image_value_bytes(&blank, url),
+                                placeholder_bytes: content_placeholder_bytes,
+                            });
+                        }
+                        ContentPart::Text { .. } => {}
                     }
                 }
             }
             ConversationItem::ToolResult(result) => {
                 for part in &result.images {
-                    if let ContentPart::Image { url } = part {
-                        let blank = ContentPart::Image {
-                            url: std::sync::Arc::<str>::from(""),
-                        };
-                        images.push(InlineImageCandidate {
-                            location: InlineImageLocation::ToolResultImage {
-                                item_idx: item_index,
-                            },
-                            image_bytes: image_value_bytes(&blank, url),
-                            placeholder_bytes: content_placeholder_bytes,
-                        });
+                    match part {
+                        ContentPart::Image { url } => {
+                            let blank = ContentPart::Image {
+                                url: std::sync::Arc::<str>::from(""),
+                            };
+                            images.push(InlineImageCandidate {
+                                location: InlineImageLocation::ToolResultImage {
+                                    item_idx: item_index,
+                                },
+                                image_bytes: image_value_bytes(&blank, url),
+                                placeholder_bytes: content_placeholder_bytes,
+                            });
+                        }
+                        ContentPart::File { filename, url } => {
+                            let blank = ContentPart::File {
+                                filename: filename.clone(),
+                                url: std::sync::Arc::<str>::from(""),
+                            };
+                            images.push(InlineImageCandidate {
+                                location: InlineImageLocation::ToolResultImage {
+                                    item_idx: item_index,
+                                },
+                                image_bytes: image_value_bytes(&blank, url),
+                                placeholder_bytes: content_placeholder_bytes,
+                            });
+                        }
+                        ContentPart::Text { .. } => {}
                     }
                 }
                 for (part_index, part) in result.ordered_content.iter().enumerate() {
@@ -450,10 +485,9 @@ pub(crate) fn compact_images_to_byte_budget(
             InlineImageLocation::ToolResultImage { item_idx } => {
                 image_bytes = conversation_body_bytes(&conversation[item_idx..=item_idx]);
                 if let ConversationItem::ToolResult(result) = &mut conversation[item_idx]
-                    && let Some(image_index) = result
-                        .images
-                        .iter()
-                        .position(|part| matches!(part, ContentPart::Image { .. }))
+                    && let Some(image_index) = result.images.iter().position(|part| {
+                        matches!(part, ContentPart::Image { .. } | ContentPart::File { .. })
+                    })
                 {
                     result.images.remove(image_index);
                     if !result.content.contains(TOOL_IMAGE_COMPACT_NOTE) {
@@ -822,6 +856,42 @@ mod tests {
         assert_eq!(
             serde_json::to_value(below_trigger.items).unwrap(),
             serde_json::to_value(history).unwrap()
+        );
+    }
+
+    #[test]
+    fn evicts_oldest_multimodal_file_parts_when_over_budget() {
+        let old_video = ContentPart::File {
+            filename: Some(std::sync::Arc::from("old.mp4")),
+            url: std::sync::Arc::from(format!("data:video/mp4;base64,{}", "A".repeat(2_000))),
+        };
+        let new_pdf = ContentPart::File {
+            filename: Some(std::sync::Arc::from("new.pdf")),
+            url: std::sync::Arc::from(format!(
+                "data:application/pdf;base64,{}",
+                "B".repeat(2_000)
+            )),
+        };
+        let history = vec![
+            ConversationItem::user_with_parts(vec![old_video]),
+            ConversationItem::user_with_parts(vec![new_pdf]),
+        ];
+        assert_eq!(inline_image_count(&history), 2);
+        let one_file_size = conversation_body_bytes(&history[1..]);
+        let budgeted =
+            apply_image_budget_with_limits(history, one_file_size + 500, one_file_size + 500);
+        assert_eq!(budgeted.outcome.evicted, 1);
+        assert!(matches!(
+            &budgeted.items[0],
+            ConversationItem::User(user) if matches!(user.content.first(), Some(ContentPart::Text { .. }))
+        ));
+        assert!(matches!(
+            &budgeted.items[1],
+            ConversationItem::User(user) if matches!(user.content.first(), Some(ContentPart::File { filename, .. }) if filename.as_deref() == Some("new.pdf"))
+        ));
+        assert_eq!(
+            budgeted.outcome.body_bytes_after,
+            serde_json::to_vec(&budgeted.items).unwrap().len()
         );
     }
 }

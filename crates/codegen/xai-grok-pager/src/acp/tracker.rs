@@ -2069,6 +2069,11 @@ fn tool_call_to_block(tc: &acp::ToolCall, session_cwd: Option<&Path>) -> RenderB
                             pages: pdf.total_pages,
                         });
                     }
+                    ReadFileOutput::MediaContent(media) => {
+                        block.media_kind = Some(ReadMediaKind::Media {
+                            mime_type: media.mime_type,
+                        });
+                    }
                 },
                 _ if !success => {
                     let text = content_text(tc);

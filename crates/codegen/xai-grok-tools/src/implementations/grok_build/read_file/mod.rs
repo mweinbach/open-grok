@@ -7,11 +7,12 @@
 //!
 //! Reminders are NOT implemented here (Phase 5).
 use crate::implementations::read_file::{
-    handle_pdf, is_pdf_file, raw_text_to_file_content, run_document_extraction,
+    MAX_MEDIA_READ_BYTES, detect_media_mime, handle_pdf, is_pdf_file, raw_text_to_file_content,
+    run_document_extraction,
 };
 use crate::types::compat::INSTRUCTION_FILENAMES;
 use crate::types::context::TruncationConfig;
-use crate::types::output::{FileContent, ReadFileOutput};
+use crate::types::output::{FileContent, MediaContent, ReadFileOutput};
 use crate::types::requirements::{Expr, ToolRequirement};
 use crate::types::resources::Params;
 #[allow(unused_imports)]
@@ -126,8 +127,8 @@ Usage:
 - The ${{ params.read.target_file }} parameter can be a relative path in the workspace or an absolute path
 - By default, it reads up to {max_lines_read} lines starting from the beginning of the file${%- if whole_read.skill_markdown and whole_read.instruction_files %} (SKILL.md and AGENTS.md/CLAUDE.md files are always returned whole; ${{ params.read.offset }} and ${{ params.read.limit }} are ignored for them)${%- elif whole_read.skill_markdown %} (SKILL.md files are always returned whole; ${{ params.read.offset }} and ${{ params.read.limit }} are ignored for them)${%- elif whole_read.instruction_files %} (AGENTS.md/CLAUDE.md files are always returned whole; ${{ params.read.offset }} and ${{ params.read.limit }} are ignored for them)${%- endif %}
 - Line numbers (1-based) appear as anchors in the format LINE_NUMBER→LINE_CONTENT on the first returned line and on every 10th line of the file; the lines in between show content only. Count from the nearest anchor when referring to a specific line
-- This tool can read PDF files (.pdf), PowerPoint files (.pptx), Jupyter notebooks (.ipynb files), and image files (e.g. PNG, JPG, etc).
-- When reading an image file the contents are presented visually as this tool uses multimodal LLMs."#;
+- This tool can read PDF files (.pdf), PowerPoint files (.pptx), Office/OpenDocument files (.docx, .xlsx, .odt, .ods, .odp, etc.), audio files (.mp3, .wav, .m4a, .flac, .ogg, etc.), video files (.mp4, .mov, .webm, etc.), Jupyter notebooks (.ipynb files), and image files (e.g. PNG, JPG, etc).
+- When reading an image or media file the contents are presented directly to multimodal models that support that media type."#;
 /// Schema-only advertised default (runtime still treats omit as line 1 via unwrap_or).
 fn schema_default_offset() -> Option<i64> {
     Some(1)
@@ -583,6 +584,32 @@ pub(crate) async fn run_read_file_with_snapshot(
     }
     if extension == "pptx" {
         let output = handle_pptx(file_bytes, &path).await?;
+        observed.note_typed_output(&output);
+        return Ok(output);
+    }
+    if let Some(mime_type) = detect_media_mime(&file_bytes, &extension) {
+        let file_size = file_bytes.len();
+        if file_size > MAX_MEDIA_READ_BYTES {
+            let output = ReadFileOutput::FileTooLarge(format!(
+                "Media file {} ({mime_type}) is {:.1} MB, exceeding the {:.0} MB inline read limit.",
+                path.display(),
+                file_size as f64 / 1_048_576.0,
+                MAX_MEDIA_READ_BYTES as f64 / 1_048_576.0,
+            ));
+            observed.note_typed_output(&output);
+            return Ok(output);
+        }
+        use base64::Engine as _;
+        let data = base64::engine::general_purpose::STANDARD.encode(&file_bytes);
+        let filename = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned());
+        let output = ReadFileOutput::MediaContent(MediaContent {
+            data,
+            mime_type,
+            filename,
+            file_size,
+        });
         observed.note_typed_output(&output);
         return Ok(output);
     }
@@ -2625,6 +2652,36 @@ pub fn verify(req: &HttpRequest) -> Result<Claims, Error> {
                 );
             }
             other => panic!("Expected FileReadError for binary content, got {:?}", other),
+        }
+    }
+    #[tokio::test]
+    async fn read_file_returns_media_content_for_video_audio_and_office_docs() {
+        for (name, bytes, expected_mime) in [
+            ("clip.mp4", b"\x00\x00\x00\x18ftypmp42".as_slice(), "video/mp4"),
+            ("clip.mov", b"fake-mov".as_slice(), "video/mov"),
+            ("memo.mp3", b"ID3\x03\x00\x00".as_slice(), "audio/mpeg"),
+            ("memo.wav", b"RIFF\x24\x00\x00\x00WAVE".as_slice(), "audio/wav"),
+            (
+                "report.docx",
+                b"PK\x03\x04fake docx".as_slice(),
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            ),
+            (
+                "budget.xlsx",
+                b"PK\x03\x04fake xlsx".as_slice(),
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            ),
+        ] {
+            let result = run_read_file_on(name, bytes).await;
+            match result {
+                ReadFileOutput::MediaContent(media) => {
+                    assert_eq!(media.mime_type, expected_mime, "file={name}");
+                    assert_eq!(media.filename.as_deref(), Some(name));
+                    assert_eq!(media.file_size, bytes.len());
+                    assert!(!media.data.is_empty());
+                }
+                other => panic!("Expected MediaContent for {name}, got {:?}", other),
+            }
         }
     }
     #[tokio::test]

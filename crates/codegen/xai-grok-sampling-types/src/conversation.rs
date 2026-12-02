@@ -2968,6 +2968,17 @@ impl ConversationItem {
         }
     }
 
+    /// Add a multimodal file attachment (PDF, Office document, audio, video,
+    /// etc.) to a user message. No-op for other message types.
+    pub fn add_file(&mut self, filename: Option<String>, url: impl Into<String>) {
+        if let Self::User(user) = self {
+            user.content.push(ContentPart::File {
+                filename: filename.map(Arc::<str>::from),
+                url: Arc::<str>::from(url.into()),
+            });
+        }
+    }
+
     /// Extract text content from this item
     pub fn text_content(&self) -> String {
         match self {
@@ -6086,7 +6097,7 @@ pub fn build_google_ai_studio_request(
     req: &ConversationRequest,
 ) -> crate::google_ai_studio::GenerateContentRequest {
     use crate::google_ai_studio::{
-        Blob, Content, FunctionCallingConfig, FunctionCallingMode, FunctionDeclaration,
+        Content, FunctionCallingConfig, FunctionCallingMode, FunctionDeclaration,
         GenerateContentRequest, GenerationConfig, GoogleSearch, Part, ThinkingConfig, Tool,
         ToolConfig, UrlContext,
     };
@@ -6104,20 +6115,16 @@ pub fn build_google_ai_studio_request(
                 ContentPart::Image { url } => {
                     if let Some(rest) = url.strip_prefix("data:") {
                         if let Some((header, data)) = rest.split_once(',') {
-                            let mime_type = header
-                                .strip_suffix(";base64")
-                                .unwrap_or("image/png")
-                                .to_string();
-                            Part {
-                                inline_data: Some(Blob {
-                                    mime_type,
-                                    data: data.to_string(),
-                                }),
-                                ..Default::default()
-                            }
+                            let mime_type = parse_data_uri_mime(header)
+                                .unwrap_or_else(|| "image/png".to_owned());
+                            Part::inline_data(mime_type, data)
                         } else {
                             Part::text(format!("[invalid image: {url}]"))
                         }
+                    } else if is_remote_media_uri(url.as_ref()) {
+                        let mime = infer_media_mime_from_path_or_url(None, url.as_ref())
+                            .map(str::to_owned);
+                        Part::file_data(url.as_ref(), mime)
                     } else {
                         Part::text(format!("[image: {url}]"))
                     }
@@ -6125,23 +6132,30 @@ pub fn build_google_ai_studio_request(
                 ContentPart::File { filename, url } => {
                     if let Some(rest) = url.strip_prefix("data:") {
                         if let Some((header, data)) = rest.split_once(',') {
-                            let mime_type = header
-                                .strip_suffix(";base64")
-                                .unwrap_or("application/pdf")
-                                .to_string();
-                            Part {
-                                inline_data: Some(Blob {
-                                    mime_type,
-                                    data: data.to_string(),
-                                }),
-                                ..Default::default()
-                            }
+                            let mime_type = parse_data_uri_mime(header)
+                                .or_else(|| {
+                                    infer_media_mime_from_path_or_url(
+                                        filename.as_deref(),
+                                        url.as_ref(),
+                                    )
+                                    .map(str::to_owned)
+                                })
+                                .unwrap_or_else(|| "application/pdf".to_owned());
+                            Part::inline_data(mime_type, data)
                         } else {
                             Part::text(format!(
                                 "[invalid file: {}]",
                                 filename.as_deref().unwrap_or(url.as_ref())
                             ))
                         }
+                    } else if is_remote_media_uri(url.as_ref()) {
+                        let mime = if is_youtube_url(url.as_ref()) {
+                            None
+                        } else {
+                            infer_media_mime_from_path_or_url(filename.as_deref(), url.as_ref())
+                                .map(str::to_owned)
+                        };
+                        Part::file_data(url.as_ref(), mime)
                     } else {
                         Part::text(format!(
                             "[file: {}]",
@@ -6235,38 +6249,68 @@ pub fn build_google_ai_studio_request(
                     }),
                     ..Default::default()
                 });
-                let image_urls = if !t.ordered_content.is_empty() {
-                    t.ordered_content
-                        .iter()
-                        .filter_map(|part| match part {
-                            CustomToolOutputContent::Image { url, .. } => Some(url.as_ref()),
-                            CustomToolOutputContent::Text { .. } => None,
-                        })
-                        .collect::<Vec<_>>()
+                if !t.ordered_content.is_empty() {
+                    for part in &t.ordered_content {
+                        if let CustomToolOutputContent::Image { url, .. } = part {
+                            if let Some(rest) = url.strip_prefix("data:")
+                                && let Some((header, data)) = rest.split_once(',')
+                            {
+                                let mime_type = parse_data_uri_mime(header)
+                                    .unwrap_or_else(|| "image/png".to_owned());
+                                pending_user_parts.push(Part::inline_data(mime_type, data));
+                            } else if is_remote_media_uri(url.as_ref()) {
+                                let mime = infer_media_mime_from_path_or_url(None, url.as_ref())
+                                    .map(str::to_owned);
+                                pending_user_parts.push(Part::file_data(url.as_ref(), mime));
+                            }
+                        }
+                    }
                 } else {
-                    t.images
-                        .iter()
-                        .filter_map(|img| match img {
-                            ContentPart::Image { url } => Some(url.as_ref()),
-                            _ => None,
-                        })
-                        .collect::<Vec<_>>()
-                };
-                for url in image_urls {
-                    if let Some(rest) = url.strip_prefix("data:")
-                        && let Some((header, data)) = rest.split_once(',')
-                    {
-                        let mime_type = header
-                            .strip_suffix(";base64")
-                            .unwrap_or("image/png")
-                            .to_string();
-                        pending_user_parts.push(Part {
-                            inline_data: Some(Blob {
-                                mime_type,
-                                data: data.to_string(),
-                            }),
-                            ..Default::default()
-                        });
+                    for media in &t.images {
+                        match media {
+                            ContentPart::Image { url } => {
+                                if let Some(rest) = url.strip_prefix("data:")
+                                    && let Some((header, data)) = rest.split_once(',')
+                                {
+                                    let mime_type = parse_data_uri_mime(header)
+                                        .unwrap_or_else(|| "image/png".to_owned());
+                                    pending_user_parts.push(Part::inline_data(mime_type, data));
+                                } else if is_remote_media_uri(url.as_ref()) {
+                                    let mime =
+                                        infer_media_mime_from_path_or_url(None, url.as_ref())
+                                            .map(str::to_owned);
+                                    pending_user_parts.push(Part::file_data(url.as_ref(), mime));
+                                }
+                            }
+                            ContentPart::File { filename, url } => {
+                                if let Some(rest) = url.strip_prefix("data:")
+                                    && let Some((header, data)) = rest.split_once(',')
+                                {
+                                    let mime_type = parse_data_uri_mime(header)
+                                        .or_else(|| {
+                                            infer_media_mime_from_path_or_url(
+                                                filename.as_deref(),
+                                                url.as_ref(),
+                                            )
+                                            .map(str::to_owned)
+                                        })
+                                        .unwrap_or_else(|| "application/pdf".to_owned());
+                                    pending_user_parts.push(Part::inline_data(mime_type, data));
+                                } else if is_remote_media_uri(url.as_ref()) {
+                                    let mime = if is_youtube_url(url.as_ref()) {
+                                        None
+                                    } else {
+                                        infer_media_mime_from_path_or_url(
+                                            filename.as_deref(),
+                                            url.as_ref(),
+                                        )
+                                        .map(str::to_owned)
+                                    };
+                                    pending_user_parts.push(Part::file_data(url.as_ref(), mime));
+                                }
+                            }
+                            ContentPart::Text { .. } => {}
+                        }
                     }
                 }
             }
@@ -6287,21 +6331,18 @@ pub fn build_google_ai_studio_request(
                     ..Default::default()
                 });
                 for part in &output.content {
-                    if let CustomToolOutputContent::Image { url, .. } = part
-                        && let Some(rest) = url.strip_prefix("data:")
-                        && let Some((header, data)) = rest.split_once(',')
-                    {
-                        let mime_type = header
-                            .strip_suffix(";base64")
-                            .unwrap_or("image/png")
-                            .to_string();
-                        pending_user_parts.push(Part {
-                            inline_data: Some(Blob {
-                                mime_type,
-                                data: data.to_string(),
-                            }),
-                            ..Default::default()
-                        });
+                    if let CustomToolOutputContent::Image { url, .. } = part {
+                        if let Some(rest) = url.strip_prefix("data:")
+                            && let Some((header, data)) = rest.split_once(',')
+                        {
+                            let mime_type = parse_data_uri_mime(header)
+                                .unwrap_or_else(|| "image/png".to_owned());
+                            pending_user_parts.push(Part::inline_data(mime_type, data));
+                        } else if is_remote_media_uri(url.as_ref()) {
+                            let mime = infer_media_mime_from_path_or_url(None, url.as_ref())
+                                .map(str::to_owned);
+                            pending_user_parts.push(Part::file_data(url.as_ref(), mime));
+                        }
                     }
                 }
             }
@@ -6678,17 +6719,142 @@ impl From<crate::google_ai_studio::GenerateContentResponse> for ConversationResp
 // Gemini Interactions API Conversion
 // ============================================================================
 
+/// Normalize common MIME-type aliases to the canonical media MIME strings
+/// accepted by the Gemini Interactions and Google AI Studio APIs.
+pub fn normalize_gemini_media_mime(raw: &str) -> String {
+    let base = raw
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    match base.as_str() {
+        "image/jpg" => "image/jpeg".to_owned(),
+        "audio/x-wav" | "audio/wave" | "audio/vnd.wave" => "audio/wav".to_owned(),
+        "audio/mp4" | "audio/x-m4a" => "audio/m4a".to_owned(),
+        "audio/x-flac" => "audio/flac".to_owned(),
+        "audio/x-aiff" => "audio/aiff".to_owned(),
+        "audio/x-aac" => "audio/aac".to_owned(),
+        "audio/x-mpeg" => "audio/mpeg".to_owned(),
+        "video/quicktime" => "video/mov".to_owned(),
+        "video/x-msvideo" => "video/avi".to_owned(),
+        "video/x-ms-wmv" => "video/wmv".to_owned(),
+        _ => base,
+    }
+}
+
+/// Infer a canonical Gemini-supported multimodal MIME type from a file
+/// extension (case-insensitive, with or without a leading `.`).
+pub fn infer_media_mime_from_extension(ext: &str) -> Option<&'static str> {
+    let clean = ext.trim().trim_start_matches('.').to_ascii_lowercase();
+    match clean.as_str() {
+        // Images
+        "png" => Some("image/png"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "webp" => Some("image/webp"),
+        "heic" => Some("image/heic"),
+        "heif" => Some("image/heif"),
+        "gif" => Some("image/gif"),
+        "bmp" => Some("image/bmp"),
+        "tif" | "tiff" => Some("image/tiff"),
+        // Audio
+        "wav" => Some("audio/wav"),
+        "mp3" => Some("audio/mpeg"),
+        "aiff" | "aif" => Some("audio/aiff"),
+        "aac" => Some("audio/aac"),
+        "ogg" | "oga" => Some("audio/ogg"),
+        "flac" => Some("audio/flac"),
+        "m4a" => Some("audio/m4a"),
+        "opus" => Some("audio/opus"),
+        "weba" => Some("audio/webm"),
+        "pcm" | "l16" => Some("audio/l16"),
+        // Video
+        "mp4" | "m4v" => Some("video/mp4"),
+        "mpeg" => Some("video/mpeg"),
+        "mpg" => Some("video/mpg"),
+        "mov" => Some("video/mov"),
+        "avi" => Some("video/avi"),
+        "flv" => Some("video/x-flv"),
+        "webm" => Some("video/webm"),
+        "wmv" => Some("video/wmv"),
+        "3gp" | "3gpp" => Some("video/3gpp"),
+        // Documents (PDF, CSV, Office, OpenDocument)
+        "pdf" => Some("application/pdf"),
+        "csv" => Some("text/csv"),
+        "pptx" => Some("application/vnd.openxmlformats-officedocument.presentationml.presentation"),
+        "ppt" => Some("application/vnd.ms-powerpoint"),
+        "odp" => Some("application/vnd.oasis.opendocument.presentation"),
+        "docx" => Some("application/vnd.openxmlformats-officedocument.wordprocessingml.document"),
+        "doc" => Some("application/msword"),
+        "dotx" => Some("application/vnd.openxmlformats-officedocument.wordprocessingml.template"),
+        "odt" => Some("application/vnd.oasis.opendocument.text"),
+        "xlsx" => Some("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
+        "xls" => Some("application/vnd.ms-excel"),
+        "ods" => Some("application/vnd.oasis.opendocument.spreadsheet"),
+        _ => None,
+    }
+}
+
+fn parse_data_uri_mime(header: &str) -> Option<String> {
+    let normalized = normalize_gemini_media_mime(header);
+    (!normalized.is_empty() && normalized != "base64").then_some(normalized)
+}
+
+fn is_remote_media_uri(url: &str) -> bool {
+    url.starts_with("https://") || url.starts_with("http://") || url.starts_with("gs://")
+}
+
+fn is_youtube_url(url: &str) -> bool {
+    let lower = url.to_ascii_lowercase();
+    lower.starts_with("https://www.youtube.com/")
+        || lower.starts_with("https://youtube.com/")
+        || lower.starts_with("https://m.youtube.com/")
+        || lower.starts_with("https://youtu.be/")
+        || lower.starts_with("http://www.youtube.com/")
+        || lower.starts_with("http://youtube.com/")
+        || lower.starts_with("http://youtu.be/")
+}
+
+fn infer_media_mime_from_path_or_url(filename: Option<&str>, url: &str) -> Option<&'static str> {
+    let ext_of = |s: &str| -> Option<&str> {
+        let no_frag = s.split(['?', '#']).next().unwrap_or(s);
+        let segment = no_frag.rsplit('/').next().unwrap_or(no_frag);
+        let (_, ext) = segment.rsplit_once('.')?;
+        Some(ext)
+    };
+    if let Some(name) = filename
+        && let Some(ext) = ext_of(name)
+        && let Some(mime) = infer_media_mime_from_extension(ext)
+    {
+        return Some(mime);
+    }
+    if !url.starts_with("data:")
+        && let Some(ext) = ext_of(url)
+        && let Some(mime) = infer_media_mime_from_extension(ext)
+    {
+        return Some(mime);
+    }
+    None
+}
+
 fn image_url_to_interaction_content(url: &str) -> crate::gemini_interactions::InteractionContent {
     use crate::gemini_interactions::InteractionContent;
     if let Some(rest) = url.strip_prefix("data:") {
         if let Some((header, data)) = rest.split_once(',') {
-            let mime = header.strip_suffix(";base64").unwrap_or(header).trim();
-            let mime_type = if mime.is_empty() { "image/png" } else { mime };
-            InteractionContent::image_data(mime_type, data)
+            let mime_type = parse_data_uri_mime(header).unwrap_or_else(|| "image/png".to_owned());
+            if mime_type.starts_with("audio/") {
+                InteractionContent::audio_data(mime_type, data)
+            } else if mime_type.starts_with("video/") {
+                InteractionContent::video_data(mime_type, data)
+            } else if mime_type.starts_with("image/") {
+                InteractionContent::image_data(mime_type, data)
+            } else {
+                InteractionContent::document_data(mime_type, data)
+            }
         } else {
             InteractionContent::text(format!("[invalid image: {url}]"))
         }
-    } else if url.starts_with("https://") || url.starts_with("http://") {
+    } else if is_remote_media_uri(url) {
         InteractionContent::image_uri(url, None)
     } else {
         InteractionContent::text(format!("[image: {url}]"))
@@ -6702,21 +6868,43 @@ fn file_url_to_interaction_content(
     use crate::gemini_interactions::InteractionContent;
     if let Some(rest) = url.strip_prefix("data:") {
         if let Some((header, data)) = rest.split_once(',') {
-            let mime = header.strip_suffix(";base64").unwrap_or(header).trim();
-            let mime_type = if mime.is_empty() {
-                "application/pdf"
+            let mime_type = parse_data_uri_mime(header)
+                .or_else(|| {
+                    infer_media_mime_from_path_or_url(filename, url).map(str::to_owned)
+                })
+                .unwrap_or_else(|| "application/pdf".to_owned());
+            if mime_type.starts_with("image/") {
+                InteractionContent::image_data(mime_type, data)
+            } else if mime_type.starts_with("audio/") {
+                InteractionContent::audio_data(mime_type, data)
+            } else if mime_type.starts_with("video/") {
+                InteractionContent::video_data(mime_type, data)
             } else {
-                mime
-            };
-            InteractionContent::document_data(mime_type, data)
+                InteractionContent::document_data(mime_type, data)
+            }
         } else {
             InteractionContent::text(format!(
                 "[invalid file: {}]",
                 filename.unwrap_or(url)
             ))
         }
-    } else if url.starts_with("https://") || url.starts_with("http://") {
-        InteractionContent::document_uri(url, None)
+    } else if is_remote_media_uri(url) {
+        if is_youtube_url(url) {
+            return InteractionContent::video_uri(url, None);
+        }
+        let inferred = infer_media_mime_from_path_or_url(filename, url);
+        match inferred {
+            Some(mime) if mime.starts_with("image/") => {
+                InteractionContent::image_uri(url, Some(mime.to_owned()))
+            }
+            Some(mime) if mime.starts_with("audio/") => {
+                InteractionContent::audio_uri(url, Some(mime.to_owned()))
+            }
+            Some(mime) if mime.starts_with("video/") => {
+                InteractionContent::video_uri(url, Some(mime.to_owned()))
+            }
+            other => InteractionContent::document_uri(url, other.map(str::to_owned)),
+        }
     } else {
         InteractionContent::text(format!("[file: {}]", filename.unwrap_or(url)))
     }
@@ -7327,6 +7515,114 @@ mod gemini_interactions_tests {
         assert!(matches!(tools[0], InteractionTool::GoogleSearch { .. }));
         assert!(matches!(tools[1], InteractionTool::UrlContext {}));
         assert!(matches!(tools[2], InteractionTool::Function { .. }));
+    }
+
+    #[test]
+    fn multimodal_video_audio_pdf_and_office_documents_route_to_native_blocks() {
+        let mut user = ConversationItem::user("Analyze all of these");
+        user.add_file(
+            Some("clip.mov".to_owned()),
+            "data:video/quicktime;base64,AAAA",
+        );
+        user.add_file(
+            None,
+            "https://www.youtube.com/watch?v=9hE5-98ZeCg",
+        );
+        user.add_file(
+            Some("memo.wav".to_owned()),
+            "data:audio/x-wav;base64,BBBB",
+        );
+        user.add_file(
+            Some("spec.pdf".to_owned()),
+            "data:application/pdf;base64,CCCC",
+        );
+        user.add_file(
+            Some("budget.xlsx".to_owned()),
+            "data:application/vnd.openxmlformats-officedocument.spreadsheetml.sheet;base64,DDDD",
+        );
+        let assistant = ConversationItem::assistant_tool_calls(vec![ToolCall {
+            id: Arc::from("call_media"),
+            name: "read".to_owned(),
+            arguments: Arc::from(r#"{"path":"meeting.mp3"}"#),
+            thought_signature: None,
+        }]);
+        let tool_result = ConversationItem::tool_result_with_images(
+            "call_media",
+            "Read media file: meeting.mp3",
+            vec![
+                ContentPart::File {
+                    filename: Some(Arc::from("meeting.mp3")),
+                    url: Arc::from("data:audio/mpeg;base64,EEEE"),
+                },
+                ContentPart::File {
+                    filename: Some(Arc::from("demo.mp4")),
+                    url: Arc::from("data:video/mp4;base64,FFFF"),
+                },
+            ],
+        );
+
+        let req = ConversationRequest {
+            model: Some("gemini-4-hydrogen".to_owned()),
+            items: vec![user, assistant, tool_result],
+            ..Default::default()
+        };
+
+        let wire = build_gemini_interactions_request(&req);
+        let InteractionInput::Steps(steps) = &wire.input else {
+            panic!("expected StepList input");
+        };
+        assert_eq!(
+            steps[0],
+            Step::UserInput {
+                content: vec![
+                    InteractionContent::text("Analyze all of these"),
+                    InteractionContent::video_data("video/mov", "AAAA"),
+                    InteractionContent::video_uri(
+                        "https://www.youtube.com/watch?v=9hE5-98ZeCg",
+                        None,
+                    ),
+                    InteractionContent::audio_data("audio/wav", "BBBB"),
+                    InteractionContent::document_data("application/pdf", "CCCC"),
+                    InteractionContent::document_data(
+                        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                        "DDDD",
+                    ),
+                ],
+            }
+        );
+        assert_eq!(
+            steps[2],
+            Step::FunctionResult {
+                call_id: "call_media".to_owned(),
+                name: Some("read".to_owned()),
+                result: FunctionResultValue::Parts(vec![
+                    InteractionContent::text("Read media file: meeting.mp3"),
+                    InteractionContent::audio_data("audio/mpeg", "EEEE"),
+                    InteractionContent::video_data("video/mp4", "FFFF"),
+                ]),
+                is_error: None,
+            }
+        );
+
+        let ai_studio = build_google_ai_studio_request(&req);
+        assert_eq!(ai_studio.contents[0].parts.len(), 6);
+        assert_eq!(
+            ai_studio.contents[0].parts[1].inline_data.as_ref().map(|b| b.mime_type.as_str()),
+            Some("video/mov")
+        );
+        assert_eq!(
+            ai_studio.contents[0].parts[2].file_data.as_ref().map(|f| f.file_uri.as_str()),
+            Some("https://www.youtube.com/watch?v=9hE5-98ZeCg")
+        );
+        assert_eq!(
+            ai_studio.contents[0].parts[3].inline_data.as_ref().map(|b| b.mime_type.as_str()),
+            Some("audio/wav")
+        );
+        assert_eq!(
+            ai_studio.contents[2].parts.len(),
+            3,
+            "Google AI Studio tool turn should include functionResponse + audio + video inline_data"
+        );
     }
 
     #[test]

@@ -255,6 +255,21 @@ pub struct PdfPageImages {
     /// File size in bytes
     pub file_size: usize,
 }
+/// Inline multimodal media or binary document returned when reading audio,
+/// video, PDF, or Office/OpenDocument files.
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct MediaContent {
+    /// Base64-encoded media/document bytes. May be empty in compacted raw_output metadata.
+    #[serde(default)]
+    pub data: String,
+    /// Canonical MIME type (e.g. "video/mp4", "audio/mpeg", "application/pdf").
+    pub mime_type: String,
+    /// Original filename (basename) when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filename: Option<String>,
+    /// Original file size in bytes.
+    pub file_size: usize,
+}
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 pub enum ReadFileOutput {
     FileContent(FileContent),
@@ -271,6 +286,7 @@ pub enum ReadFileOutput {
     ImageContent(ImageContent),
     ImageSizeError(String),
     PdfPageImages(PdfPageImages),
+    MediaContent(MediaContent),
 }
 /// Represents successful edits applied by SearchReplace
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
@@ -681,6 +697,12 @@ impl ToolOutput {
                 "mime_type": image.mime_type,
                 "note": "Pass this result to the global image(...) helper to view it.",
             })),
+            ToolOutput::ReadFile(ReadFileOutput::MediaContent(media)) => Ok(serde_json::json!({
+                "mime_type": media.mime_type,
+                "filename": media.filename,
+                "file_size": media.file_size,
+                "note": "Media content is attached inline when the active model supports it.",
+            })),
             ToolOutput::Dynamic(output) => Ok(output.value.clone()),
             ToolOutput::Text(output) => Ok(serde_json::Value::String(output.text.clone())),
             ToolOutput::WebRun(output) => Ok(serde_json::Value::String(output.output.clone())),
@@ -736,7 +758,8 @@ impl ToolOutput {
             ToolOutput::ReadFile(
                 ReadFileOutput::FileContent(_)
                 | ReadFileOutput::ImageContent(_)
-                | ReadFileOutput::PdfPageImages(_),
+                | ReadFileOutput::PdfPageImages(_)
+                | ReadFileOutput::MediaContent(_),
             ) => false,
             ToolOutput::ReadFile(_) => true,
             ToolOutput::TaskOutput(TaskOutputOutput::TaskNotFound(_)) => true,
@@ -803,6 +826,13 @@ impl ToolOutput {
                         page_list.join(", "),
                         pdf.total_pages,
                         pdf.file_size as f64 / 1024.0,
+                    )
+                }
+                ReadFileOutput::MediaContent(media) => {
+                    format!(
+                        "[Media content of type: {} ({:.1} KB) is included inline in this tool result]",
+                        media.mime_type,
+                        media.file_size as f64 / 1024.0,
                     )
                 }
             },

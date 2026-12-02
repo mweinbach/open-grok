@@ -172,6 +172,38 @@ impl InteractionContent {
         }
     }
 
+    pub fn audio_data(mime_type: impl Into<String>, data: impl Into<String>) -> Self {
+        Self::Audio {
+            data: Some(data.into()),
+            uri: None,
+            mime_type: Some(mime_type.into()),
+        }
+    }
+
+    pub fn audio_uri(uri: impl Into<String>, mime_type: Option<String>) -> Self {
+        Self::Audio {
+            data: None,
+            uri: Some(uri.into()),
+            mime_type,
+        }
+    }
+
+    pub fn video_data(mime_type: impl Into<String>, data: impl Into<String>) -> Self {
+        Self::Video {
+            data: Some(data.into()),
+            uri: None,
+            mime_type: Some(mime_type.into()),
+        }
+    }
+
+    pub fn video_uri(uri: impl Into<String>, mime_type: Option<String>) -> Self {
+        Self::Video {
+            data: None,
+            uri: Some(uri.into()),
+            mime_type,
+        }
+    }
+
     pub fn as_text(&self) -> Option<&str> {
         match self {
             Self::Text { text } => Some(text.as_str()),

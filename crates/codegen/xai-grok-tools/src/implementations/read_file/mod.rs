@@ -5,7 +5,7 @@ pub mod metadata;
 pub mod pdf;
 pub mod pptx;
 
-pub use metadata::{FileMetadata, bytes_to_metadata};
+pub use metadata::{FileMetadata, MAX_MEDIA_READ_BYTES, bytes_to_metadata, detect_media_mime};
 pub use pdf::{PDF_MAX_PAGES_PER_READ, parse_page_range};
 
 pub use image::{CompressImageError, compress_image_for_conversation, image_read_output};

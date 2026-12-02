@@ -28,6 +28,8 @@ pub enum ReadMediaKind {
     Image,
     /// PDF rendered as page images.
     Pdf { pages: usize },
+    /// Inline audio, video, or binary document media.
+    Media { mime_type: String },
 }
 
 /// Read file tool call.
@@ -201,6 +203,7 @@ impl ReadToolCallBlock {
             match media {
                 ReadMediaKind::Image => " (image)".to_string(),
                 ReadMediaKind::Pdf { pages } => format!(" ({pages} pages)"),
+                ReadMediaKind::Media { mime_type } => format!(" ({mime_type})"),
             }
         } else {
             String::new()

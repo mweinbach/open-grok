@@ -120,6 +120,8 @@ pub struct Part {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub inline_data: Option<Blob>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub file_data: Option<FileData>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub function_call: Option<FunctionCall>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub function_response: Option<FunctionResponse>,
@@ -149,6 +151,16 @@ impl Part {
         }
     }
 
+    pub fn file_data(file_uri: impl Into<String>, mime_type: Option<String>) -> Self {
+        Self {
+            file_data: Some(FileData {
+                mime_type,
+                file_uri: file_uri.into(),
+            }),
+            ..Default::default()
+        }
+    }
+
     pub fn function_call(name: impl Into<String>, args: serde_json::Value) -> Self {
         Self {
             function_call: Some(FunctionCall {
@@ -172,12 +184,21 @@ impl Part {
     }
 }
 
-/// Raw bytes with mime type, e.g. base64 image data.
+/// Raw bytes with mime type, e.g. base64 image/audio/video/document data.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct Blob {
     pub mime_type: String,
     pub data: String,
+}
+
+/// URI-based media reference (Gemini Files API, GCS, HTTPS, or YouTube URL).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct FileData {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mime_type: Option<String>,
+    pub file_uri: String,
 }
 
 /// A predicted function call emitted by the model.

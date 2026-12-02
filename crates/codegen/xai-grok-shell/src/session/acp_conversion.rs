@@ -114,7 +114,15 @@ pub(crate) fn raw_output_json(
     output: &ToolOutput,
     rewriter: Option<&PathRewriter>,
 ) -> Option<serde_json::Value> {
-    let value = serde_json::to_value(output).ok()?;
+    let value = match output {
+        ToolOutput::ReadFile(ReadFileOutput::MediaContent(media)) if !media.data.is_empty() => {
+            let mut stripped = media.clone();
+            stripped.data.clear();
+            serde_json::to_value(ToolOutput::ReadFile(ReadFileOutput::MediaContent(stripped)))
+                .ok()?
+        }
+        _ => serde_json::to_value(output).ok()?,
+    };
     Some(match rewriter {
         Some(rw) => rw.rewrite_json(value),
         None => value,
@@ -192,6 +200,30 @@ pub(crate) fn acp_tool_update(
                         })
                         .collect();
                     (Some(blocks), acp::ToolCallStatus::Completed)
+                }
+                ReadFileOutput::MediaContent(media) => {
+                    let block = if media.mime_type.starts_with("audio/") {
+                        acp::ContentBlock::Audio(acp::AudioContent::new(
+                            media.data.clone(),
+                            media.mime_type.clone(),
+                        ))
+                    } else {
+                        let uri = media
+                            .filename
+                            .as_deref()
+                            .map(|name| format!("file://{name}"))
+                            .unwrap_or_else(|| "file://attachment".to_owned());
+                        acp::ContentBlock::Resource(acp::EmbeddedResource::new(
+                            acp::EmbeddedResourceResource::BlobResourceContents(
+                                acp::BlobResourceContents::new(media.data.clone(), uri)
+                                    .mime_type(Some(media.mime_type.clone())),
+                            ),
+                        ))
+                    };
+                    (
+                        Some(vec![acp::ToolCallContent::from(block)]),
+                        acp::ToolCallStatus::Completed,
+                    )
                 }
             };
             Some(acp::ToolCallUpdate::new(

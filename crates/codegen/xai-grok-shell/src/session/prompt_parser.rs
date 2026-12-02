@@ -1,10 +1,120 @@
 use crate::session::user_message::user_query;
 use agent_client_protocol::{self as acp, ImageContent};
+use base64::Engine as _;
 use serde::Deserialize;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use xai_grok_workspace::file_system::{
     FileReference, render_embedded_resource, render_file_reference,
 };
+
+/// Maximum raw byte size (20 MiB -> ~26.7 MiB base64) for inline audio, video,
+/// PDF, and document attachments parsed from user prompts.
+const MAX_PROMPT_MEDIA_BYTES: usize = 20 * 1024 * 1024;
+const MAX_PROMPT_MEDIA_BASE64_LEN: usize = MAX_PROMPT_MEDIA_BYTES * 4 / 3 + 4;
+
+/// A non-image multimodal file attachment (audio, video, PDF, or Office
+/// document) extracted from an ACP prompt or `@file` reference.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PromptFileAttachment {
+    pub filename: Option<String>,
+    pub mime_type: String,
+    pub data: String,
+}
+
+/// Whether the active `(provider, backend)` route accepts an inline binary
+/// `ContentPart::File` with the given canonical MIME type.
+pub(crate) fn backend_accepts_media_mime(
+    provider: xai_grok_sampling_types::ModelProvider,
+    backend: crate::sampling::ApiBackend,
+    mime_type: &str,
+) -> bool {
+    match backend {
+        crate::sampling::ApiBackend::GeminiInteractions
+        | crate::sampling::ApiBackend::GoogleAiStudio => true,
+        crate::sampling::ApiBackend::Responses => mime_type.eq_ignore_ascii_case("application/pdf"),
+        crate::sampling::ApiBackend::ChatCompletions => {
+            provider == xai_grok_sampling_types::ModelProvider::OpenRouter
+                && mime_type.eq_ignore_ascii_case("application/pdf")
+        }
+        crate::sampling::ApiBackend::Messages => false,
+    }
+}
+
+fn is_supported_multimodal_file_mime(mime: &str) -> bool {
+    mime.starts_with("audio/")
+        || mime.starts_with("video/")
+        || matches!(
+            mime,
+            "application/pdf"
+                | "text/csv"
+                | "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+                | "application/vnd.ms-powerpoint"
+                | "application/vnd.oasis.opendocument.presentation"
+                | "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+                | "application/msword"
+                | "application/vnd.openxmlformats-officedocument.wordprocessingml.template"
+                | "application/vnd.oasis.opendocument.text"
+                | "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+                | "application/vnd.ms-excel"
+                | "application/vnd.oasis.opendocument.spreadsheet"
+        )
+}
+
+fn has_binary_media_extension(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .and_then(xai_grok_sampling_types::infer_media_mime_from_extension)
+        .is_some_and(|mime| !mime.eq_ignore_ascii_case("text/csv"))
+}
+
+fn detect_prompt_media_mime(path: &Path, bytes: &[u8]) -> Option<String> {
+    if let Some(ext) = path.extension().and_then(|e| e.to_str())
+        && let Some(mime) = xai_grok_sampling_types::infer_media_mime_from_extension(ext)
+    {
+        return Some(mime.to_owned());
+    }
+    let inferred = infer::get(bytes)?;
+    let normalized = xai_grok_sampling_types::normalize_gemini_media_mime(inferred.mime_type());
+    if normalized.starts_with("image/") || is_supported_multimodal_file_mime(&normalized) {
+        Some(normalized)
+    } else {
+        None
+    }
+}
+
+async fn read_at_mention_media(
+    path: &Path,
+    image_parts: &mut Vec<ImageContent>,
+    file_parts: &mut Vec<PromptFileAttachment>,
+) -> Option<String> {
+    let bytes = tokio::fs::read(path).await.ok()?;
+    let mime = detect_prompt_media_mime(path, &bytes)?;
+    let size = bytes.len();
+    if size > MAX_PROMPT_MEDIA_BYTES {
+        return Some(format!(
+            r#"<file_contents type="media" path="{}" mime_type="{mime}" size="{size}" skipped="true" reason="media file exceeds 20 MB inline limit"/>"#,
+            path.display(),
+        ));
+    }
+    let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
+    if mime.starts_with("image/") {
+        image_parts.push(ImageContent::new(encoded, mime.clone()));
+    } else {
+        let filename = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned());
+        file_parts.push(PromptFileAttachment {
+            filename,
+            mime_type: mime.clone(),
+            data: encoded,
+        });
+    }
+    Some(format!(
+        r#"<file_contents type="media" path="{}" mime_type="{mime}" size="{size}"/>"#,
+        path.display(),
+    ))
+}
+
 /// Parsed prompt with context and query kept separate.
 ///
 /// Some templates put `<user_query>` last (context first); Grok puts it first.
@@ -24,6 +134,8 @@ pub struct ParsedPrompt {
     pub skill_information: String,
     /// Extracted images from the prompt.
     pub images: Vec<ImageContent>,
+    /// Extracted non-image multimodal files (audio, video, PDF, Office docs).
+    pub files: Vec<PromptFileAttachment>,
     /// Whether the prompt was parsed in query-last mode.
     pub is_cursor: bool,
 }
@@ -104,12 +216,30 @@ pub(crate) async fn parse_prompt_with_skills(
 ) -> Result<ParsedPrompt, acp::Error> {
     let mut message_parts: Vec<String> = Vec::new();
     let mut image_parts = Vec::new();
+    let mut file_parts: Vec<PromptFileAttachment> = Vec::new();
     let mut resource_links = Vec::new();
     let mut embedded_resources = Vec::new();
     for block in prompt {
         match block {
             acp::ContentBlock::Text(text) => message_parts.push(text.text.clone()),
             acp::ContentBlock::Image(image_content) => image_parts.push(image_content.clone()),
+            acp::ContentBlock::Audio(audio_content) => {
+                if audio_content.data.len() <= MAX_PROMPT_MEDIA_BASE64_LEN {
+                    let mime = xai_grok_sampling_types::normalize_gemini_media_mime(
+                        &audio_content.mime_type,
+                    );
+                    let mime_type = if mime.is_empty() {
+                        "audio/wav".to_owned()
+                    } else {
+                        mime
+                    };
+                    file_parts.push(PromptFileAttachment {
+                        filename: None,
+                        mime_type,
+                        data: audio_content.data.clone(),
+                    });
+                }
+            }
             acp::ContentBlock::ResourceLink(link) => {
                 resource_links.push(link.clone());
                 if link.meta.is_none() {
@@ -117,7 +247,41 @@ pub(crate) async fn parse_prompt_with_skills(
                     message_parts.push(format!("@{path}"));
                 }
             }
-            acp::ContentBlock::Resource(resource) => embedded_resources.push(resource.clone()),
+            acp::ContentBlock::Resource(resource) => {
+                if let acp::EmbeddedResourceResource::BlobResourceContents(blob) =
+                    &resource.resource
+                    && blob.blob.len() <= MAX_PROMPT_MEDIA_BASE64_LEN
+                {
+                    let raw_name = blob.uri.strip_prefix("file://").unwrap_or(&blob.uri);
+                    let path = Path::new(raw_name);
+                    let filename = path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned());
+                    let mime = blob
+                        .mime_type
+                        .as_deref()
+                        .map(xai_grok_sampling_types::normalize_gemini_media_mime)
+                        .filter(|m| !m.is_empty())
+                        .or_else(|| {
+                            path.extension()
+                                .and_then(|e| e.to_str())
+                                .and_then(xai_grok_sampling_types::infer_media_mime_from_extension)
+                                .map(str::to_owned)
+                        });
+                    if let Some(mime_type) = mime {
+                        if mime_type.starts_with("image/") {
+                            image_parts.push(ImageContent::new(blob.blob.clone(), mime_type));
+                        } else if is_supported_multimodal_file_mime(&mime_type) {
+                            file_parts.push(PromptFileAttachment {
+                                filename,
+                                mime_type,
+                                data: blob.blob.clone(),
+                            });
+                        }
+                    }
+                }
+                embedded_resources.push(resource.clone());
+            }
             other => {
                 return Err(acp::Error::invalid_params()
                     .data(format!("unsupported content block in prompt: {other:?}")));
@@ -132,11 +296,24 @@ pub(crate) async fn parse_prompt_with_skills(
             continue;
         };
         file_ref.path = working_directory.join(&file_ref.path);
-        let rendered_file = render_file_reference(file_ref, is_cursor).await;
-        let success = rendered_file.is_some();
-        tracing::info_span!("at_mention", mention_type = "file", success).in_scope(|| {});
+        let media_path = file_ref.path.clone();
+        let prefer_binary_media = file_ref.start_line.is_none()
+            && file_ref.end_line.is_none()
+            && has_binary_media_extension(&media_path);
+        let rendered_file = if prefer_binary_media {
+            read_at_mention_media(&media_path, &mut image_parts, &mut file_parts).await
+        } else if let Some(rendered) = render_file_reference(file_ref, is_cursor).await {
+            Some(rendered)
+        } else {
+            read_at_mention_media(&media_path, &mut image_parts, &mut file_parts).await
+        };
         if let Some(rendered_file) = rendered_file {
+            tracing::info_span!("at_mention", mention_type = "file", success = true)
+                .in_scope(|| {});
             file_ref_contents.push(rendered_file);
+        } else {
+            tracing::info_span!("at_mention", mention_type = "file", success = false)
+                .in_scope(|| {});
         }
     }
     let mut embedded_contents = Vec::new();
@@ -158,6 +335,7 @@ pub(crate) async fn parse_prompt_with_skills(
         query: parsed.1,
         skill_information,
         images: image_parts,
+        files: file_parts,
         is_cursor,
     })
 }
@@ -562,5 +740,181 @@ mod tests {
             !result.contains("<open_and_recently_viewed_files>"),
             "got: {result}"
         );
+    }
+
+    #[tokio::test]
+    async fn test_parse_prompt_accepts_audio_and_embedded_media_blobs() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let info = crate::session::info::Info {
+            id: acp::SessionId::new("test-media-blobs"),
+            cwd: dir.path().to_string_lossy().into_owned(),
+        };
+        let prompt = vec![
+            acp::ContentBlock::Text(acp::TextContent::new("Analyze all attachments")),
+            acp::ContentBlock::Audio(acp::AudioContent::new("AAAA", "audio/x-wav")),
+            acp::ContentBlock::Resource(acp::EmbeddedResource::new(
+                acp::EmbeddedResourceResource::BlobResourceContents(
+                    acp::BlobResourceContents::new("BBBB", "file:///tmp/demo.mov")
+                        .mime_type(Some("video/quicktime".to_owned())),
+                ),
+            )),
+            acp::ContentBlock::Resource(acp::EmbeddedResource::new(
+                acp::EmbeddedResourceResource::BlobResourceContents(
+                    acp::BlobResourceContents::new("CCCC", "file:///tmp/spec.pdf"),
+                ),
+            )),
+            acp::ContentBlock::Resource(acp::EmbeddedResource::new(
+                acp::EmbeddedResourceResource::BlobResourceContents(
+                    acp::BlobResourceContents::new("DDDD", "file:///tmp/pic.png")
+                        .mime_type(Some("image/png".to_owned())),
+                ),
+            )),
+        ];
+
+        let parsed = parse_prompt(&prompt, dir.path().to_path_buf(), &info, false, false)
+            .await
+            .expect("audio and embedded media blobs should parse");
+
+        assert_eq!(parsed.images.len(), 1);
+        assert_eq!(parsed.images[0].mime_type, "image/png");
+        assert_eq!(parsed.images[0].data, "DDDD");
+
+        assert_eq!(
+            parsed.files,
+            vec![
+                PromptFileAttachment {
+                    filename: None,
+                    mime_type: "audio/wav".to_owned(),
+                    data: "AAAA".to_owned(),
+                },
+                PromptFileAttachment {
+                    filename: Some("demo.mov".to_owned()),
+                    mime_type: "video/mov".to_owned(),
+                    data: "BBBB".to_owned(),
+                },
+                PromptFileAttachment {
+                    filename: Some("spec.pdf".to_owned()),
+                    mime_type: "application/pdf".to_owned(),
+                    data: "CCCC".to_owned(),
+                },
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_parse_prompt_at_mentions_load_multimodal_files() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            dir.path().join("clip.mp4"),
+            [0x00, 0x00, 0x00, 0x18, b'f', b't', b'y', b'p', b'm', b'p', b'4', b'2'],
+        )
+        .expect("write mp4");
+        std::fs::write(dir.path().join("memo.wav"), b"RIFF\x24\x00\x00\x00WAVEfmt ")
+            .expect("write wav");
+        std::fs::write(dir.path().join("spec.pdf"), b"%PDF-1.4\n%%EOF").expect("write pdf");
+        std::fs::write(dir.path().join("report.docx"), b"PK\x03\x04fake-docx")
+            .expect("write docx");
+        std::fs::write(dir.path().join("table.csv"), "a,b\n1,2\n").expect("write csv");
+        std::fs::write(
+            dir.path().join("archive.zip"),
+            [0x50, 0x4b, 0x03, 0x04, 0xff, 0x00, 0x00, 0x00],
+        )
+        .expect("write zip");
+
+        let info = crate::session::info::Info {
+            id: acp::SessionId::new("test-at-mentions"),
+            cwd: dir.path().to_string_lossy().into_owned(),
+        };
+        let prompt = vec![acp::ContentBlock::Text(acp::TextContent::new(
+            "Check @clip.mp4 @memo.wav @spec.pdf @report.docx @table.csv @archive.zip",
+        ))];
+
+        let parsed = parse_prompt(&prompt, dir.path().to_path_buf(), &info, false, false)
+            .await
+            .expect("at-mentions should parse");
+
+        assert!(parsed.images.is_empty());
+        let mime_pairs: Vec<(Option<&str>, &str)> = parsed
+            .files
+            .iter()
+            .map(|f| (f.filename.as_deref(), f.mime_type.as_str()))
+            .collect();
+        assert_eq!(
+            mime_pairs,
+            vec![
+                (Some("clip.mp4"), "video/mp4"),
+                (Some("memo.wav"), "audio/wav"),
+                (Some("spec.pdf"), "application/pdf"),
+                (
+                    Some("report.docx"),
+                    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                ),
+            ]
+        );
+        assert!(parsed.context.contains(r#"type="media""#));
+        assert!(parsed.context.contains("1→a,b"));
+        assert!(!parsed.context.contains("archive.zip"));
+    }
+
+    #[test]
+    fn test_backend_accepts_media_mime_isolates_providers() {
+        use crate::sampling::ApiBackend;
+        use xai_grok_sampling_types::ModelProvider;
+
+        for backend in [ApiBackend::GeminiInteractions, ApiBackend::GoogleAiStudio] {
+            assert!(backend_accepts_media_mime(
+                ModelProvider::Gemini,
+                backend,
+                "video/mp4"
+            ));
+            assert!(backend_accepts_media_mime(
+                ModelProvider::Gemini,
+                backend,
+                "audio/wav"
+            ));
+            assert!(backend_accepts_media_mime(
+                ModelProvider::Gemini,
+                backend,
+                "application/pdf"
+            ));
+            assert!(backend_accepts_media_mime(
+                ModelProvider::Gemini,
+                backend,
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+            ));
+        }
+
+        assert!(backend_accepts_media_mime(
+            ModelProvider::Codex,
+            ApiBackend::Responses,
+            "application/pdf"
+        ));
+        assert!(!backend_accepts_media_mime(
+            ModelProvider::Codex,
+            ApiBackend::Responses,
+            "video/mp4"
+        ));
+
+        assert!(backend_accepts_media_mime(
+            ModelProvider::OpenRouter,
+            ApiBackend::ChatCompletions,
+            "application/pdf"
+        ));
+        assert!(!backend_accepts_media_mime(
+            ModelProvider::OpenRouter,
+            ApiBackend::ChatCompletions,
+            "audio/mpeg"
+        ));
+
+        assert!(!backend_accepts_media_mime(
+            ModelProvider::Xai,
+            ApiBackend::ChatCompletions,
+            "application/pdf"
+        ));
+        assert!(!backend_accepts_media_mime(
+            ModelProvider::Xai,
+            ApiBackend::Messages,
+            "application/pdf"
+        ));
     }
 }

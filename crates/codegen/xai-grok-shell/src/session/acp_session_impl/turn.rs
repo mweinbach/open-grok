@@ -917,6 +917,7 @@ impl SessionActor {
                 query,
                 skill_information: skill_info,
                 images: mut raw_images,
+                files: user_files,
                 is_cursor,
             } = match parse_prompt_with_skills(
                 &prompt_blocks,
@@ -1049,11 +1050,10 @@ impl SessionActor {
                 .send(PersistenceMsg::ContentChunk(PersistenceContentChunk::new(
                     prompt_blocks.to_vec(),
                 )));
-            let model_id = self
-                .chat_state_handle
-                .get_sampling_config()
-                .await
-                .map(|c| c.model)
+            let active_sampling = self.chat_state_handle.get_sampling_config().await;
+            let model_id = active_sampling
+                .as_ref()
+                .map(|c| c.model.clone())
                 .unwrap_or_default();
             let accepts_images = crate::model_image_input::model_accepts_images(&model_id);
             if self.telemetry_enabled || xai_grok_telemetry::external::is_active() {
@@ -1199,6 +1199,23 @@ impl SessionActor {
                     for image in &extra_images {
                         user_chat
                             .add_image(format!("data:{};base64,{}", image.mime_type, image.data));
+                    }
+                }
+                if !self.is_cursor_harness()
+                    && !user_files.is_empty()
+                    && let Some(cfg) = active_sampling.as_ref()
+                {
+                    for file in &user_files {
+                        if crate::session::prompt_parser::backend_accepts_media_mime(
+                            cfg.provider,
+                            cfg.api_backend,
+                            &file.mime_type,
+                        ) {
+                            user_chat.add_file(
+                                file.filename.clone(),
+                                format!("data:{};base64,{}", file.mime_type, file.data),
+                            );
+                        }
                     }
                 }
                 if self

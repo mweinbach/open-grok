@@ -4136,6 +4136,7 @@ impl SessionActor {
                     result.output,
                     ToolsToolOutput::ReadFile(ReadFileOutput::ImageContent(_))
                         | ToolsToolOutput::ReadFile(ReadFileOutput::PdfPageImages(_))
+                        | ToolsToolOutput::ReadFile(ReadFileOutput::MediaContent(_))
                 ) {
                 xai_grok_tools::util::base64_images::extract_base64_images(prompt_text)
             } else {
@@ -4219,6 +4220,41 @@ impl SessionActor {
                         "Read PDF file: {path} ({} pages rendered, {} total)",
                         pdf.pages.len(),
                         pdf.total_pages,
+                    );
+                }
+            }
+            if !self.is_cursor_harness()
+                && let ToolsToolOutput::ReadFile(ReadFileOutput::MediaContent(ref media)) =
+                    result.output
+            {
+                let path = tool_parsed_args
+                    .get("target_file")
+                    .or_else(|| tool_parsed_args.get("path"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("unknown");
+                let active_sampling = self.chat_state_handle.get_sampling_config().await;
+                let supported = active_sampling.as_ref().is_some_and(|cfg| {
+                    crate::session::prompt_parser::backend_accepts_media_mime(
+                        cfg.provider,
+                        cfg.api_backend,
+                        &media.mime_type,
+                    )
+                });
+                if supported {
+                    let url = format!("data:{};base64,{}", media.mime_type, media.data);
+                    inline_images.push(ContentPart::File {
+                        filename: media.filename.clone().map(std::sync::Arc::<str>::from),
+                        url: std::sync::Arc::<str>::from(url),
+                    });
+                    prompt_text = format!(
+                        "Read media file: {path} ({}, {:.1} KB)",
+                        media.mime_type,
+                        media.file_size as f64 / 1024.0,
+                    );
+                } else {
+                    prompt_text = format!(
+                        "Cannot attach inline {} media from {path}: the active model/backend does not support inline {} input.",
+                        media.mime_type, media.mime_type,
                     );
                 }
             }

@@ -143,9 +143,9 @@ impl ReadObservation {
         use crate::types::output::ReadFileOutput;
         match output {
             ReadFileOutput::FileContent(content) => self.note_early_content(content),
-            ReadFileOutput::PdfPageImages(_) | ReadFileOutput::ImageContent(_) => {
-                self.note_media_success()
-            }
+            ReadFileOutput::PdfPageImages(_)
+            | ReadFileOutput::ImageContent(_)
+            | ReadFileOutput::MediaContent(_) => self.note_media_success(),
             ReadFileOutput::FileNotFound(_) => self.note_not_found(),
             ReadFileOutput::IsADirectory(_) => self.note_directory(),
             ReadFileOutput::PermissionDenied(_) => self.note_denied(),

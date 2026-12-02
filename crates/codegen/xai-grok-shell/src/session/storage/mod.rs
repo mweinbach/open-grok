@@ -416,7 +416,62 @@ pub(crate) mod chat_rebuild {
                         });
                     }
                 }
-                _ => {} // Audio, Resource, etc. not needed for chat replay
+                acp::ContentBlock::Audio(audio) => {
+                    if !audio.data.is_empty() {
+                        let mime = xai_grok_sampling_types::normalize_gemini_media_mime(
+                            &audio.mime_type,
+                        );
+                        let mime_type = if mime.is_empty() {
+                            "audio/wav".to_owned()
+                        } else {
+                            mime
+                        };
+                        self.user_parts.push(ContentPart::File {
+                            filename: None,
+                            url: std::sync::Arc::<str>::from(format!(
+                                "data:{mime_type};base64,{}",
+                                audio.data
+                            )),
+                        });
+                    }
+                }
+                acp::ContentBlock::Resource(resource) => {
+                    if let acp::EmbeddedResourceResource::BlobResourceContents(blob) =
+                        &resource.resource
+                        && !blob.blob.is_empty()
+                    {
+                        let raw_name = blob.uri.strip_prefix("file://").unwrap_or(&blob.uri);
+                        let filename = std::path::Path::new(raw_name)
+                            .file_name()
+                            .map(|n| std::sync::Arc::<str>::from(n.to_string_lossy().into_owned()));
+                        let mime = blob
+                            .mime_type
+                            .as_deref()
+                            .map(xai_grok_sampling_types::normalize_gemini_media_mime)
+                            .filter(|m| !m.is_empty())
+                            .or_else(|| {
+                                std::path::Path::new(raw_name)
+                                    .extension()
+                                    .and_then(|e| e.to_str())
+                                    .and_then(
+                                        xai_grok_sampling_types::infer_media_mime_from_extension,
+                                    )
+                                    .map(str::to_owned)
+                            });
+                        if let Some(mime_type) = mime {
+                            let url = std::sync::Arc::<str>::from(format!(
+                                "data:{mime_type};base64,{}",
+                                blob.blob
+                            ));
+                            if mime_type.starts_with("image/") {
+                                self.user_parts.push(ContentPart::Image { url });
+                            } else {
+                                self.user_parts.push(ContentPart::File { filename, url });
+                            }
+                        }
+                    }
+                }
+                _ => {} // ResourceLink, etc. not needed for chat replay
             }
 
             out
