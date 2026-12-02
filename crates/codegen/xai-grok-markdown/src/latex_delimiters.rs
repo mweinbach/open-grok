@@ -503,6 +503,27 @@ fn scan_fence_close(bytes: &[u8], i: usize, ch: u8, len: usize, final_flush: boo
             FenceScan::NeedMore
         };
     }
+    if bytes[k] == b'\r' {
+        if k + 1 == n {
+            return if final_flush {
+                FenceScan::Match {
+                    ch,
+                    len: run,
+                    end: j + run,
+                }
+            } else {
+                FenceScan::NeedMore
+            };
+        }
+        if bytes[k + 1] == b'\n' {
+            return FenceScan::Match {
+                ch,
+                len: run,
+                end: j + run,
+            };
+        }
+        return FenceScan::No;
+    }
     if bytes[k] == b'\n' {
         FenceScan::Match {
             ch,
@@ -727,7 +748,7 @@ fn find_display_close(buf: &str, content_start: usize, final_flush: bool) -> Dis
                 k += run;
             }
             b'\n' => {
-                // Look at the next line's start: blank line or `>` marker
+                // Look at the next line's start: blank line (LF or CRLF) or `>` marker
                 // aborts the span (see doc comment).
                 let mut j = k + 1;
                 while j < n && matches!(bytes[j], b' ' | b'\t') {
@@ -736,7 +757,14 @@ fn find_display_close(buf: &str, content_start: usize, final_flush: bool) -> Dis
                 if j == n {
                     break; // need the next line's first byte to decide
                 }
-                if matches!(bytes[j], b'\n' | b'>') {
+                if bytes[j] == b'\r' {
+                    if j + 1 == n {
+                        break; // need next byte to distinguish CRLF blank line
+                    }
+                    if bytes[j + 1] == b'\n' {
+                        return DisplayClose::Unmatched;
+                    }
+                } else if matches!(bytes[j], b'\n' | b'>') {
                     return DisplayClose::Unmatched;
                 }
                 k += 1;
@@ -1301,5 +1329,29 @@ mod token_soup_stress {
             got.push_str(&nz.finish());
             assert_eq!(got, oneshot, "stream mismatch for {doc:?}");
         }
+    }
+
+    #[test]
+    fn crlf_closing_fence_exits_fenced_state_and_blank_line_aborts_display_math() {
+        let doc = "```rust\r\nfn f() {}\r\n```\r\n\\(x + 1\\)";
+        let expected = "```rust\r\nfn f() {}\r\n```\r\n$x + 1$";
+        assert_eq!(normalize_latex_delimiters(doc), expected);
+
+        // Streaming byte/char-by-char across the CRLF closing fence must match one-shot.
+        let mut nz = LatexDelimiterNormalizer::new();
+        let mut streamed = String::new();
+        for ch in doc.chars() {
+            streamed.push_str(&nz.push(ch.encode_utf8(&mut [0u8; 4])));
+        }
+        streamed.push_str(&nz.finish());
+        assert_eq!(streamed, expected);
+
+        // CRLF blank line aborts display math just like LF blank line.
+        let crlf_blank = "\\[x\r\n\r\ny\\]";
+        let lf_blank = "\\[x\n\ny\\]";
+        assert_eq!(
+            normalize_latex_delimiters(crlf_blank).replace("\r\n", "\n"),
+            normalize_latex_delimiters(lf_blank)
+        );
     }
 }
