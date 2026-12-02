@@ -238,34 +238,93 @@ impl Journal {
             .is_some_and(|last| last.kind == ESCALATE_KIND && last.result.is_null())
     }
 
+    /// Build the replacement entry and serialized line for a pending escalation
+    /// without mutating disk or in-memory state. Returns `Ok(None)` when no
+    /// pending escalation is rewritable, `Err(JournalError::Full)` when the
+    /// replacement would exceed [`MAX_JOURNAL_BYTES`].
+    fn prepare_pending_escalation_fulfillment(
+        &self,
+        note: &str,
+    ) -> Result<Option<(u64, JournalEntry, String)>, JournalError> {
+        if !self.has_pending_escalation() {
+            return Ok(None);
+        }
+        // A missing byte offset means the trailing entry was already popped
+        // and rewritten in-session; the placeholder it exposed belongs to an
+        // earlier, already-consumed gate — nothing is pending.
+        let Some(new_len) = self.last_line_start else {
+            return Ok(None);
+        };
+        let last = self.entries.last().expect("trailing entry checked above");
+        let entry = JournalEntry {
+            seq: last.seq,
+            kind: ESCALATE_KIND.to_string(),
+            req_hash: last.req_hash.clone(),
+            result: serde_json::Value::String(note.to_string()),
+            at_ms: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0),
+        };
+        let mut line = serde_json::to_string(&entry)
+            .map_err(|error| JournalError::Io(std::io::Error::other(error)))?;
+        line.push('\n');
+        if new_len.saturating_add(line.len() as u64) > MAX_JOURNAL_BYTES {
+            return Err(JournalError::Full {
+                seq: entry.seq,
+                limit: MAX_JOURNAL_BYTES,
+            });
+        }
+        Ok(Some((new_len, entry, line)))
+    }
+
+    /// Validate that a pending escalation exists and can be fulfilled with
+    /// `note` within [`MAX_JOURNAL_BYTES`] without mutating disk or memory.
+    pub fn validate_pending_escalation_fulfillment(
+        &self,
+        note: &str,
+    ) -> Result<bool, JournalError> {
+        self.prepare_pending_escalation_fulfillment(note)
+            .map(|prepared| prepared.is_some())
+    }
+
     /// Deliver the main model's fix note to a run paused at `escalate()`.
     ///
     /// The pending escalation is the trailing entry (escalate records its
     /// null placeholder and immediately pauses, so nothing can follow it).
     /// Rewrites that placeholder to the note so replay returns it to the
     /// script. Returns false when the run is not paused at an escalation.
+    ///
+    /// Validates [`MAX_JOURNAL_BYTES`] before mutating disk or memory so
+    /// [`JournalError::Full`] never erases the pending escalation.
     pub fn fulfill_pending_escalation(&mut self, note: &str) -> Result<bool, JournalError> {
-        if !self.has_pending_escalation() {
-            return Ok(false);
-        }
-        // A missing byte offset means the trailing entry was already popped
-        // and rewritten in-session; the placeholder it exposed belongs to an
-        // earlier, already-consumed gate — nothing is pending.
-        let Some(new_len) = self.last_line_start else {
+        let Some((new_len, entry, line)) = self.prepare_pending_escalation_fulfillment(note)?
+        else {
             return Ok(false);
         };
         if let Some(path) = &self.path {
+            let original_line = self
+                .entries
+                .last()
+                .and_then(|orig| serde_json::to_string(orig).ok())
+                .map(|mut s| {
+                    s.push('\n');
+                    s
+                });
             truncate_tail(path, new_len)?;
+            if let Err(err) = append_line(path, &line) {
+                if let Some(orig) = original_line {
+                    let _ = append_line(path, &orig);
+                }
+                return Err(JournalError::Io(err));
+            }
         }
-        let entry = self.entries.pop().expect("trailing entry checked above");
-        self.bytes = new_len;
-        self.last_line_start = None;
-        self.record(
-            entry.seq,
-            ESCALATE_KIND,
-            entry.req_hash,
-            serde_json::Value::String(note.to_string()),
-        )?;
+        *self
+            .entries
+            .last_mut()
+            .expect("trailing entry checked above") = entry;
+        self.bytes = new_len.saturating_add(line.len() as u64);
+        self.last_line_start = Some(new_len);
         Ok(true)
     }
 
@@ -771,5 +830,41 @@ mod tests {
         let a = request_hash("k", &serde_json::json!({"b": 2, "a": 1}));
         let b = request_hash("k", &serde_json::json!({"a": 1, "b": 2}));
         assert_eq!(a, b, "map key order must not affect the hash");
+    }
+
+    #[test]
+    fn fulfill_pending_escalation_full_preserves_disk_and_memory() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("journal.jsonl");
+        let mut journal = Journal::new(Some(path.clone()));
+        journal
+            .record(0, ESCALATE_KIND, "esc0".into(), serde_json::Value::Null)
+            .unwrap();
+        let before_disk = std::fs::read_to_string(&path).unwrap();
+        assert!(journal.has_pending_escalation());
+
+        let oversized_note = "x".repeat(MAX_JOURNAL_BYTES as usize);
+        assert!(matches!(
+            journal.validate_pending_escalation_fulfillment(&oversized_note),
+            Err(JournalError::Full { .. })
+        ));
+        let err = journal
+            .fulfill_pending_escalation(&oversized_note)
+            .unwrap_err();
+        assert!(matches!(err, JournalError::Full { .. }));
+
+        // Both disk and in-memory journal must retain the original pending escalation intact.
+        assert!(journal.has_pending_escalation());
+        assert_eq!(journal.len(), 1);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before_disk);
+
+        // A subsequent retry with a fitting note still succeeds cleanly.
+        assert!(journal.fulfill_pending_escalation("fits").unwrap());
+        assert!(!journal.has_pending_escalation());
+        let reloaded = Journal::load(path).unwrap();
+        assert_eq!(
+            reloaded.replay(0, ESCALATE_KIND, "esc0").unwrap(),
+            Some(serde_json::Value::String("fits".into()))
+        );
     }
 }

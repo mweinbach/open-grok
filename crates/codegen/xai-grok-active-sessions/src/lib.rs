@@ -135,45 +135,30 @@ fn read_data_file(path: &Path, backup_corrupt: bool) -> io::Result<Vec<ActiveSes
     }
 }
 
-/// Recover complete JSON objects even when another row or the array tail is damaged.
-/// String escapes and nested objects must not be mistaken for row boundaries.
+/// Recover complete JSON objects even when an earlier row has an unclosed `{`
+/// or the array tail is damaged.
 fn salvage_sessions(bytes: &[u8]) -> Vec<ActiveSession> {
     let mut sessions = Vec::new();
-    let mut start = None;
-    let mut depth = 0usize;
-    let mut in_string = false;
-    let mut escaped = false;
-    for (i, &byte) in bytes.iter().enumerate() {
-        if in_string {
-            if escaped {
-                escaped = false;
-            } else if byte == b'\\' {
-                escaped = true;
-            } else if byte == b'"' {
-                in_string = false;
+    let mut pos = 0usize;
+    while let Some(rest) = bytes.get(pos..) {
+        let Some(rel) = rest.iter().position(|&b| b == b'{') else {
+            break;
+        };
+        let start = pos + rel;
+        let Some(candidate) = bytes.get(start..) else {
+            break;
+        };
+        let mut stream =
+            serde_json::Deserializer::from_slice(candidate).into_iter::<ActiveSession>();
+        match stream.next() {
+            Some(Ok(session)) => {
+                sessions.push(session);
+                let consumed = stream.byte_offset().max(1);
+                pos = start.saturating_add(consumed);
             }
-            continue;
-        }
-        match byte {
-            b'"' if start.is_some() => in_string = true,
-            b'{' => {
-                if depth == 0 {
-                    start = Some(i);
-                }
-                depth += 1;
+            Some(Err(_)) | None => {
+                pos = start.saturating_add(1);
             }
-            b'}' if depth > 0 => {
-                depth -= 1;
-                if depth == 0 {
-                    if let Some(begin) = start.take()
-                        && let Some(row) = bytes.get(begin..=i)
-                        && let Ok(session) = serde_json::from_slice::<ActiveSession>(row)
-                    {
-                        sessions.push(session);
-                    }
-                }
-            }
-            _ => {}
         }
     }
     sessions
@@ -386,5 +371,14 @@ mod tests {
         assert!(list_in(dir.path()).unwrap().is_empty());
         register_in(dir.path(), make_session("s1", std::process::id())).unwrap();
         assert_eq!(1, list_in(dir.path()).unwrap().len());
+    }
+
+    #[test]
+    fn salvage_recovers_valid_suffix_after_unclosed_brace() {
+        let second = make_session("after-corrupt", std::process::id());
+        let second_json = serde_json::to_string(&second).unwrap();
+        let corrupt = format!("[{{\"session_id\":\"broken\", \"pid\":100\n,{second_json}]");
+        let salvaged = salvage_sessions(corrupt.as_bytes());
+        assert_eq!(salvaged, vec![second]);
     }
 }

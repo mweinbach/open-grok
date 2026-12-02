@@ -553,6 +553,26 @@ fn register_host_fns(engine: &mut rhai::Engine, ctx: &Rc<RefCell<Ctx>>) {
                 live
             };
             reserve_agent_calls(&c, live_count)?;
+            struct ParallelReservationGuard {
+                ctx: Rc<RefCell<Ctx>>,
+                count: usize,
+            }
+            impl ParallelReservationGuard {
+                fn disarm(&mut self) {
+                    self.count = 0;
+                }
+            }
+            impl Drop for ParallelReservationGuard {
+                fn drop(&mut self) {
+                    if self.count > 0 {
+                        release_agent_calls(&self.ctx, self.count);
+                    }
+                }
+            }
+            let mut reservation = ParallelReservationGuard {
+                ctx: c.clone(),
+                count: live_count,
+            };
             let mut pending = Vec::with_capacity(requests.len());
             for (opts, payload, hash) in requests {
                 let seq = c.borrow_mut().next_seq().inspect_err(|_| {
@@ -640,11 +660,17 @@ fn register_host_fns(engine: &mut rhai::Engine, ctx: &Rc<RefCell<Ctx>>) {
                                     .get_or_insert_with(|| TERMINAL_DROPPED_REPLY.to_string());
                                 host_terminal_sentinel(TERMINAL_DROPPED_REPLY)
                             }
-                            Ok(Err(
-                                HostError::AgentCallQuotaExceeded { .. }
-                                | HostError::Unsupported(_)
-                                | HostError::Failed(_),
-                            )) => serde_json::Value::Null,
+                            Ok(Err(HostError::AgentCallQuotaExceeded { requested, maximum })) => {
+                                let msg = format!(
+                                    "workflow agent-call quota exceeded: requested {requested}, maximum {maximum}"
+                                );
+                                terminal_error.get_or_insert_with(|| runtime_error(msg.clone()));
+                                host_error_sentinel(&msg)
+                            }
+                            Ok(Err(HostError::Unsupported(msg) | HostError::Failed(msg))) => {
+                                terminal_error.get_or_insert_with(|| runtime_error(msg.clone()));
+                                host_error_sentinel(&msg)
+                            }
                         };
                         resolved.push((Some((seq, hash)), value));
                     }
@@ -652,8 +678,9 @@ fn register_host_fns(engine: &mut rhai::Engine, ctx: &Rc<RefCell<Ctx>>) {
             }
 
             if resumable_terminal {
-                release_agent_calls(&c, live_count);
+                drop(reservation);
             } else {
+                reservation.disarm();
                 for (live, value) in &resolved {
                     let Some((seq, hash)) = live else {
                         continue;
@@ -1667,7 +1694,7 @@ mod tests {
     }
 
     #[test]
-    fn parallel_journals_soft_failure_null_and_later_success() {
+    fn parallel_journals_failure_sentinel_and_later_success_and_propagates_error() {
         let dir = tempfile::tempdir().unwrap();
         let journal_path = dir.path().join("journal.jsonl");
         let (tx, rx) = mpsc::unbounded_channel();
@@ -1689,16 +1716,22 @@ mod tests {
         "#;
         let outcome = run_workflow(params(script, Journal::new(Some(journal_path.clone())), tx));
         drop(host);
-        assert!(matches!(outcome, WorkflowOutcome::Completed { .. }));
+        match outcome {
+            WorkflowOutcome::Failed { error } => assert!(error.contains("boom"), "{error}"),
+            other => panic!("expected Failed, got {other:?}"),
+        }
         let journal = Journal::load(journal_path).unwrap();
         assert_eq!(journal.len(), 2);
 
         let (tx, mut rx) = mpsc::unbounded_channel();
         let replay = run_workflow(params(script, journal, tx));
-        assert!(matches!(replay, WorkflowOutcome::Completed { .. }));
+        match replay {
+            WorkflowOutcome::Failed { error } => assert!(error.contains("boom"), "{error}"),
+            other => panic!("expected Failed on replay, got {other:?}"),
+        }
         assert!(
             rx.try_recv().is_err(),
-            "dense soft-failure replay must not reexecute either sibling"
+            "dense failure replay must not reexecute either sibling"
         );
     }
 
@@ -1741,7 +1774,7 @@ mod tests {
     }
 
     #[test]
-    fn parallel_preserves_order_and_nulls_failures() {
+    fn parallel_preserves_order_and_propagates_host_errors() {
         let (tx, rx) = mpsc::unbounded_channel();
         let host = spawn_mock_host(rx, |req| {
             if let WorkflowHostRequest::SpawnAgent { opts, reply } = req {
@@ -1760,18 +1793,141 @@ mod tests {
                 #{ prompt: "fail-b" },
                 #{ prompt: "c" },
             ]);
-            let summary = results.map(|r| if r == () { "null" } else { r.output });
-            complete(summary);
+            complete(results);
             "#,
             Journal::new(None),
             tx,
         ));
         drop(host);
         match outcome {
+            WorkflowOutcome::Failed { error } => assert!(error.contains("boom"), "{error}"),
+            other => panic!("expected Failed, got {other:?}"),
+        }
+
+        // Also verify order preservation when all branches succeed.
+        let (tx2, rx2) = mpsc::unbounded_channel();
+        let host2 = spawn_mock_host(rx2, |req| {
+            if let WorkflowHostRequest::SpawnAgent { opts, reply } = req {
+                let _ = reply.send(Ok(agent_result(&format!("ok:{}", opts.prompt))));
+            }
+        });
+        let outcome2 = run_workflow(params(
+            r#"
+            let meta = #{ name: "t", description: "d" };
+            let results = parallel([
+                #{ prompt: "a" },
+                #{ prompt: "b" },
+                #{ prompt: "c" },
+            ]);
+            let summary = results.map(|r| r.output);
+            complete(summary);
+            "#,
+            Journal::new(None),
+            tx2,
+        ));
+        drop(host2);
+        match outcome2 {
             WorkflowOutcome::Completed { result } => {
-                assert_eq!(result, serde_json::json!(["ok:a", "null", "ok:c"]));
+                assert_eq!(result, serde_json::json!(["ok:a", "ok:b", "ok:c"]));
             }
             other => panic!("expected Completed, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parallel_setup_error_releases_reserved_agent_calls() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        let reserved = Arc::new(AtomicU64::new(0));
+        let released = Arc::new(AtomicU64::new(0));
+        let reserved_c = reserved.clone();
+        let released_c = released.clone();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let host = std::thread::spawn(move || {
+            while let Some(req) = rx.blocking_recv() {
+                match req {
+                    WorkflowHostRequest::ReserveAgentCalls { count, reply } => {
+                        reserved_c.fetch_add(count, Ordering::SeqCst);
+                        let _ = reply.send(Ok(()));
+                    }
+                    WorkflowHostRequest::ReleaseAgentCalls { count, reply } => {
+                        released_c.fetch_add(count, Ordering::SeqCst);
+                        let _ = reply.send(Ok(()));
+                    }
+                    WorkflowHostRequest::SpawnAgent { reply, .. } => {
+                        let _ = reply.send(Ok(agent_result("ok")));
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        // Pre-populate MAX_HOST_CALLS - 1 journal entries so the first item in
+        // parallel() succeeds next_seq() and the second overflows MAX_HOST_CALLS,
+        // triggering a mid-setup error AFTER reserve_agent_calls(2) succeeded.
+        let mut journal = Journal::new(None);
+        let hash = request_hash("budget", &serde_json::Value::Null);
+        for seq in 0..(MAX_HOST_CALLS - 1) {
+            journal
+                .record(
+                    seq,
+                    "budget",
+                    hash.clone(),
+                    serde_json::json!({ "total": null, "spent": 0, "reserved": 0, "remaining": null }),
+                )
+                .unwrap();
+        }
+        let script = format!(
+            r#"
+            let meta = #{{ name: "t", description: "d" }};
+            for i in 0..{} {{ budget(); }}
+            parallel([#{{ prompt: "live" }}, #{{ prompt: "over-limit" }}]);
+            "#,
+            MAX_HOST_CALLS - 1
+        );
+
+        let outcome = run_workflow(params(&script, journal, tx));
+        drop(host);
+        assert!(matches!(outcome, WorkflowOutcome::Failed { .. }));
+        assert_eq!(reserved.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            released.load(Ordering::SeqCst),
+            2,
+            "mid-setup error in parallel() must release all reserved agent calls"
+        );
+    }
+
+    #[test]
+    fn parallel_propagates_unsupported_and_quota_exceeded_errors() {
+        for err_variant in [
+            HostError::Unsupported("not supported".into()),
+            HostError::AgentCallQuotaExceeded {
+                requested: 5,
+                maximum: 2,
+            },
+        ] {
+            let (tx, rx) = mpsc::unbounded_channel();
+            let err_clone = err_variant.clone();
+            let host = spawn_mock_host(rx, move |req| {
+                if let WorkflowHostRequest::SpawnAgent { reply, .. } = req {
+                    let _ = reply.send(Err(err_clone.clone()));
+                }
+            });
+            let outcome = run_workflow(params(
+                r#"
+                let meta = #{ name: "t", description: "d" };
+                let results = parallel([#{ prompt: "x" }]);
+                complete(results);
+                "#,
+                Journal::new(None),
+                tx,
+            ));
+            drop(host);
+            assert!(
+                matches!(outcome, WorkflowOutcome::Failed { .. }),
+                "expected Failed for {err_variant:?}, got {outcome:?}"
+            );
         }
     }
 
