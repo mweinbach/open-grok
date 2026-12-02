@@ -6495,3 +6495,51 @@ fn ctrl_shift_uppercase_navigation_extends_selection() {
         Some(anchor..textarea.text().len())
     );
 }
+
+#[test]
+fn widget_ref_render_clamps_to_viewport_height() {
+    let ta = ta_with("a\nb\nc\nd");
+    let area = Rect::new(0, 0, 10, 2);
+    let mut buf = Buffer::empty(area);
+    WidgetRef::render_ref(&(&ta), area, &mut buf);
+    assert_eq!(buf[(0, 0)].symbol(), "a");
+    assert_eq!(buf[(0, 1)].symbol(), "b");
+}
+
+#[test]
+fn stateful_render_and_effective_scroll_handle_over_u16_max_lines() {
+    // 65_541 lines exceeds u16::MAX (65_535); cursor at line 65_535 and at EOF.
+    let mut text = String::with_capacity(65_541 * 2);
+    for _ in 0..65_540 {
+        text.push_str("x\n");
+    }
+    text.push('z');
+
+    let mut ta = ta_with(&text);
+    // Put cursor on line 65_535 (byte offset 65_535 * 2)
+    ta.set_cursor(65_535 * 2);
+    let area = Rect::new(0, 0, 10, 4);
+    let mut buf = Buffer::empty(area);
+    let mut state = TextAreaState::default();
+    render_stateful(&ta, area, &mut buf, &mut state);
+    assert_eq!(buf[(0, 3)].symbol(), "x");
+
+    // Cursor on the very last line (65_540) must render 'z' on the bottom row without panicking.
+    ta.set_cursor(text.len());
+    let mut buf2 = Buffer::empty(area);
+    render_stateful(&ta, area, &mut buf2, &mut state);
+    assert_eq!(buf2[(0, 3)].symbol(), "z");
+
+    // Exactly 65_536 lines (u16::MAX + 1) must NOT wrap to 0 and render blank.
+    let mut exact = String::with_capacity(65_536 * 2);
+    for _ in 0..65_535 {
+        exact.push_str("a\n");
+    }
+    exact.push('b');
+    let mut ta2 = ta_with(&exact);
+    ta2.set_cursor(0);
+    let mut buf3 = Buffer::empty(area);
+    let mut state2 = TextAreaState::default();
+    render_stateful(&ta2, area, &mut buf3, &mut state2);
+    assert_eq!(buf3[(0, 0)].symbol(), "a");
+}

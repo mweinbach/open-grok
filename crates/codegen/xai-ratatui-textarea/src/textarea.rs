@@ -807,7 +807,7 @@ impl TextArea {
     pub fn cursor_pos_with_state(&self, area: Rect, state: TextAreaState) -> Option<(u16, u16)> {
         let tw = self.text_width(area);
         let lines = self.wrapped_lines(tw);
-        let effective_scroll = self.effective_scroll(area.height, &lines, state.scroll);
+        let scroll = self.effective_scroll_usize(area.height, &lines, usize::from(state.scroll));
         let mut i = Self::wrapped_line_index_by_start(&lines, self.cursor())?;
         let ls = &lines[i];
         let mut col = self.display_width_of_range(ls.start, self.cursor()) as u16;
@@ -823,8 +823,7 @@ impl TextArea {
         }
 
         // If the cursor's visual line is outside the visible viewport, hide it.
-        let scroll = effective_scroll as usize;
-        if i < scroll || i >= scroll + area.height as usize {
+        if i < scroll || i >= scroll.saturating_add(usize::from(area.height)) {
             return None;
         }
 
@@ -845,13 +844,12 @@ impl TextArea {
     ) -> Option<(u16, u16)> {
         let tw = self.text_width(area);
         let lines = self.wrapped_lines(tw);
-        let effective_scroll = self.effective_scroll(area.height, &lines, state.scroll);
+        let scroll = self.effective_scroll_usize(area.height, &lines, usize::from(state.scroll));
         let i = Self::wrapped_line_index_by_start(&lines, pos)?;
         let ls = &lines[i];
         let col = self.display_width_of_range(ls.start, pos) as u16;
 
-        let scroll = effective_scroll as usize;
-        if i < scroll || i >= scroll + area.height as usize {
+        if i < scroll || i >= scroll.saturating_add(usize::from(area.height)) {
             return None;
         }
 
@@ -886,7 +884,7 @@ impl TextArea {
         }
         let tw = self.text_width(area);
         let lines = self.wrapped_lines(tw);
-        let scroll = self.effective_scroll(area.height, &lines, state.scroll) as usize;
+        let scroll = self.effective_scroll_usize(area.height, &lines, usize::from(state.scroll));
         // Rows before the one containing `range.start` cannot intersect;
         // `None` (start ahead of the first row) falls back to scanning all.
         let first = Self::wrapped_line_index_by_start(&lines, range.start).unwrap_or(0);
@@ -952,9 +950,9 @@ impl TextArea {
 
         let tw = self.text_width(area);
         let lines = self.wrapped_lines(tw);
-        let scroll = self.effective_scroll(area.height, &lines, state.scroll);
+        let scroll = self.effective_scroll_usize(area.height, &lines, usize::from(state.scroll));
 
-        let visual_row = (row - area.y) as usize + scroll as usize;
+        let visual_row = usize::from(row - area.y).saturating_add(scroll);
 
         // Below all text → end of text.
         if visual_row >= lines.len() {
@@ -986,9 +984,9 @@ impl TextArea {
 
         let tw = self.text_width(area);
         let lines = self.wrapped_lines(tw);
-        let scroll = self.effective_scroll(area.height, &lines, state.scroll);
+        let scroll = self.effective_scroll_usize(area.height, &lines, usize::from(state.scroll));
 
-        let visual_row = (row - area.y) as usize + scroll as usize;
+        let visual_row = usize::from(row - area.y).saturating_add(scroll);
 
         if visual_row >= lines.len() {
             return Some((self.text.len(), false));
@@ -3252,44 +3250,55 @@ impl TextArea {
         result.push(line_start..end);
     }
 
-    /// Calculate the scroll offset that should be used to satisfy the
-    /// invariants given the current area size and wrapped lines.
+    /// Calculate the scroll offset (in `usize` line coordinates) that satisfies
+    /// the invariants given the current area size and wrapped lines.
     ///
     /// - Cursor is always on screen.
     /// - No scrolling if content fits in the area.
+    /// - Never truncates or overflows `u16` when wrapped line count exceeds 65,535.
+    fn effective_scroll_usize(
+        &self,
+        area_height: u16,
+        lines: &[Range<usize>],
+        current_scroll: usize,
+    ) -> usize {
+        let area_h = usize::from(area_height);
+        let total_lines = lines.len();
+        if area_h == 0 || area_h >= total_lines {
+            return 0;
+        }
+
+        let max_scroll = total_lines.saturating_sub(area_h);
+
+        // If we have an internal scroll override (from mousewheel), use it
+        // — but still clamp to valid range.
+        if let Some(ovr) = self.scroll_override {
+            return usize::from(ovr).min(max_scroll);
+        }
+
+        // Where is the cursor within wrapped lines? Prefer assigning boundary positions
+        // (where pos equals the start of a wrapped line) to that later line.
+        let cursor_line_idx = Self::wrapped_line_index_by_start(lines, self.cursor()).unwrap_or(0);
+
+        let mut scroll = current_scroll.min(max_scroll);
+
+        // Ensure cursor is visible within [scroll, scroll + area_h)
+        if cursor_line_idx < scroll {
+            scroll = cursor_line_idx;
+        } else if cursor_line_idx >= scroll.saturating_add(area_h) {
+            scroll = cursor_line_idx.saturating_add(1).saturating_sub(area_h);
+        }
+        scroll.min(max_scroll)
+    }
+
     fn effective_scroll(
         &self,
         area_height: u16,
         lines: &[Range<usize>],
         current_scroll: u16,
     ) -> u16 {
-        let total_lines = lines.len() as u16;
-        if area_height >= total_lines {
-            return 0;
-        }
-
-        let max_scroll = total_lines.saturating_sub(area_height);
-
-        // If we have an internal scroll override (from mousewheel), use it
-        // — but still clamp to valid range.
-        if let Some(ovr) = self.scroll_override {
-            return ovr.min(max_scroll);
-        }
-
-        // Where is the cursor within wrapped lines? Prefer assigning boundary positions
-        // (where pos equals the start of a wrapped line) to that later line.
-        let cursor_line_idx =
-            Self::wrapped_line_index_by_start(lines, self.cursor()).unwrap_or(0) as u16;
-
-        let mut scroll = current_scroll.min(max_scroll);
-
-        // Ensure cursor is visible within [scroll, scroll + area_height)
-        if cursor_line_idx < scroll {
-            scroll = cursor_line_idx;
-        } else if cursor_line_idx >= scroll + area_height {
-            scroll = cursor_line_idx + 1 - area_height;
-        }
-        scroll
+        u16::try_from(self.effective_scroll_usize(area_height, lines, usize::from(current_scroll)))
+            .unwrap_or(u16::MAX)
     }
 
     /// Compute the effective content width for text wrapping, accounting for
@@ -3306,7 +3315,7 @@ impl TextArea {
         }
         // First shot — wrap at full width to check if content overflows.
         let lines = self.wrapped_lines(area_width);
-        let needs = lines.len() as u16 > area_height;
+        let needs = lines.len() > usize::from(area_height);
         if needs {
             // 1 for scrollbar track + padding gap
             let reserved = 1 + self.scrollbar_padding;
@@ -3324,12 +3333,17 @@ impl TextArea {
 
 impl WidgetRef for &TextArea {
     fn render_ref(&self, area: Rect, buf: &mut Buffer) {
+        let area = area.intersection(buf.area);
+        if area.width == 0 || area.height == 0 {
+            return;
+        }
         let (cw, needs_sb) = self.content_width(area.width, area.height);
         let content_area = Rect { width: cw, ..area };
         let lines = self.wrapped_lines(cw);
-        self.render_lines(content_area, buf, &lines, 0..lines.len());
+        let end = usize::from(area.height).min(lines.len());
+        self.render_lines(content_area, buf, &lines, 0..end);
         if needs_sb {
-            self.render_scrollbar(area, buf, lines.len() as u16, area.height, 0);
+            self.render_scrollbar(area, buf, lines.len(), area.height, 0);
         }
     }
 }
@@ -3338,17 +3352,23 @@ impl StatefulWidgetRef for &TextArea {
     type State = TextAreaState;
 
     fn render_ref(&self, area: Rect, buf: &mut Buffer, state: &mut Self::State) {
+        let area = area.intersection(buf.area);
+        if area.width == 0 || area.height == 0 {
+            return;
+        }
         let (cw, needs_sb) = self.content_width(area.width, area.height);
         let content_area = Rect { width: cw, ..area };
         let lines = self.wrapped_lines(cw);
-        let scroll = self.effective_scroll(area.height, &lines, state.scroll);
-        state.scroll = scroll;
+        let scroll = self.effective_scroll_usize(area.height, &lines, usize::from(state.scroll));
+        state.scroll = u16::try_from(scroll).unwrap_or(u16::MAX);
 
-        let start = scroll as usize;
-        let end = (scroll + area.height).min(lines.len() as u16) as usize;
+        let start = scroll.min(lines.len());
+        let end = start
+            .saturating_add(usize::from(area.height))
+            .min(lines.len());
         self.render_lines(content_area, buf, &lines, start..end);
         if needs_sb {
-            self.render_scrollbar(area, buf, lines.len() as u16, area.height, scroll);
+            self.render_scrollbar(area, buf, lines.len(), area.height, scroll);
         }
     }
 }
@@ -3362,11 +3382,11 @@ impl TextArea {
         &self,
         area: Rect,
         buf: &mut Buffer,
-        total_lines: u16,
+        total_lines: usize,
         viewport_lines: u16,
-        offset: u16,
+        offset: usize,
     ) {
-        if total_lines <= viewport_lines || area.width == 0 || area.height == 0 {
+        if total_lines <= usize::from(viewport_lines) || area.width == 0 || area.height == 0 {
             return;
         }
 
@@ -3378,10 +3398,10 @@ impl TextArea {
         };
 
         let lengths = ScrollLengths {
-            content_len: total_lines as usize,
-            viewport_len: viewport_lines as usize,
+            content_len: total_lines,
+            viewport_len: usize::from(viewport_lines),
         };
-        let scrollbar = ScrollBar::vertical(lengths).offset(offset as usize);
+        let scrollbar = ScrollBar::vertical(lengths).offset(offset);
 
         // Render into ratatui-core scratch buffer then copy with styling.
         let core_area = CoreRect {
