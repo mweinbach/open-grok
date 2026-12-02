@@ -826,7 +826,7 @@ mod tests {
         let (record, _) = normalize_custom_model(CustomModelRecord {
             provider: Some("custom".into()),
             api_backend: Some("gemini_interactions".into()),
-            base_url: Some("https://generativelanguage.googleapis.com/v1beta".into()),
+            base_url: Some("https://generativelanguage.googleapis.com/v1".into()),
             api_key: Some("AIzaSyTestKey".into()),
             ..record("gemini-interactions-custom", "gemini-4-hydrogen")
         })

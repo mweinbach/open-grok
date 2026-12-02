@@ -698,7 +698,7 @@ const CUSTOM_MODEL_BACKEND_CHOICES: &[EnumChoice] = &[
     EnumChoice {
         canonical: "gemini_interactions",
         display: "Gemini Interactions",
-        description: "Gemini native /v1beta/interactions (steps + multimodal tools).",
+        description: "Gemini native /v1/interactions (steps + multimodal tools).",
     },
 ];
 

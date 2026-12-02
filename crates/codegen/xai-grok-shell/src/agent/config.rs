@@ -5027,8 +5027,11 @@ impl ConfigModelOverride {
         if self.base_url.is_none()
             && entry.info.provider == ModelProvider::Gemini
             && self.api_backend == Some(ApiBackend::ChatCompletions)
-            && entry.info.base_url.trim_end_matches('/')
-                == crate::gemini_models::GEMINI_INTERACTIONS_API_BASE_URL
+            && matches!(
+                entry.info.base_url.trim_end_matches('/'),
+                crate::gemini_models::GEMINI_INTERACTIONS_API_BASE_URL
+                    | "https://generativelanguage.googleapis.com/v1beta"
+            )
         {
             entry.info.base_url = crate::gemini_models::GEMINI_API_BASE_URL.to_owned();
         }

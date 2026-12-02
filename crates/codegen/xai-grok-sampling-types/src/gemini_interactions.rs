@@ -1,14 +1,11 @@
 //! Google Gemini Interactions API (`POST /v1/interactions` and `/v1beta/interactions`) wire types.
 //!
-//! Matches the Gemini Interactions API steps schema (`Api-Revision: 2026-05-20`),
-//! including stateless `Step` history replay, native multimodal `image` / `document`
-//! content blocks in both `user_input` and `function_result`, first-class `thought`
-//! steps with encrypted signatures, and step-based SSE streaming events.
+//! Matches the GA Gemini Interactions API (`v1`) steps schema, including
+//! stateless `Step` history replay, native multimodal `image` / `document`
+//! content blocks in both `user_input` and `function_result`, first-class
+//! `thought` steps with encrypted signatures, and step-based SSE streaming events.
 
 use serde::{Deserialize, Serialize};
-
-/// REST revision header required for the current `steps`-based Interactions schema.
-pub const GEMINI_INTERACTIONS_API_REVISION: &str = "2026-05-20";
 
 // ============================================================================
 // Request Types

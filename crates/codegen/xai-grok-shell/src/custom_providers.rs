@@ -138,8 +138,11 @@ impl CustomWireFormat {
     /// API mount path added when the user enters a bare host.
     pub const fn default_mount_path(self) -> &'static str {
         match self {
-            Self::GoogleAiStudio | Self::GeminiInteractions => "/v1beta",
-            Self::ChatCompletions | Self::Responses | Self::Messages => "/v1",
+            Self::GoogleAiStudio => "/v1beta",
+            Self::ChatCompletions
+            | Self::Responses
+            | Self::Messages
+            | Self::GeminiInteractions => "/v1",
         }
     }
 }
@@ -932,6 +935,24 @@ mod tests {
         );
 
         // Other formats keep the `/v1` default.
+        let interactions = normalize_server_address_for_format(
+            "generativelanguage.googleapis.com",
+            CustomWireFormat::GeminiInteractions,
+        )
+        .expect("bare host");
+        assert_eq!(
+            interactions.base_url,
+            "https://generativelanguage.googleapis.com/v1"
+        );
+        let pasted_interactions = normalize_server_address_for_format(
+            "https://generativelanguage.googleapis.com/v1/interactions",
+            CustomWireFormat::GeminiInteractions,
+        )
+        .expect("pasted interactions path");
+        assert_eq!(
+            pasted_interactions.base_url,
+            "https://generativelanguage.googleapis.com/v1"
+        );
         let openai = normalize_server_address("api.example.com").expect("bare host");
         assert_eq!(openai.base_url, "https://api.example.com/v1");
     }

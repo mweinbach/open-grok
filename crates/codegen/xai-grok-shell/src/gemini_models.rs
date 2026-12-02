@@ -18,9 +18,9 @@ use xai_grok_sampling_types::{
 
 /// Official Gemini OpenAI-compatible base URL.
 pub const GEMINI_API_BASE_URL: &str = "https://generativelanguage.googleapis.com/v1beta/openai";
-/// Official Gemini native REST / Interactions API base URL.
+/// Official Gemini GA Interactions API base URL (`v1`).
 pub const GEMINI_INTERACTIONS_API_BASE_URL: &str =
-    "https://generativelanguage.googleapis.com/v1beta";
+    "https://generativelanguage.googleapis.com/v1";
 pub const GEMINI_API_BASE_URL_ENV: &str = "OPENGROK_GEMINI_API_BASE_URL";
 /// Official Gemini API / AI Studio environment variable.
 pub const GEMINI_API_KEY_ENV: &str = "GEMINI_API_KEY";
@@ -262,7 +262,8 @@ fn uses_native_gemini_endpoint(base_url: &str) -> bool {
     let trimmed = base_url.trim_end_matches('/');
     trimmed == GEMINI_API_BASE_URL
         || trimmed == GEMINI_INTERACTIONS_API_BASE_URL
-        || trimmed == "https://generativelanguage.googleapis.com/v1"
+        || trimmed == "https://generativelanguage.googleapis.com/v1beta"
+        || trimmed == "https://generativelanguage.googleapis.com/v1alpha"
         || trimmed == "https://generativelanguage.googleapis.com"
 }
 
@@ -274,7 +275,10 @@ fn model_entry(id: &str, base_url: &str, wire: Option<&GeminiWireModel>) -> Mode
     let use_interactions = uses_native_gemini_endpoint(trimmed_base);
     info.id = Some(key);
     info.model = id.to_owned();
-    info.base_url = if use_interactions && trimmed_base == GEMINI_API_BASE_URL {
+    info.base_url = if use_interactions
+        && (trimmed_base == GEMINI_API_BASE_URL
+            || trimmed_base == "https://generativelanguage.googleapis.com")
+    {
         GEMINI_INTERACTIONS_API_BASE_URL.to_owned()
     } else {
         trimmed_base.to_owned()

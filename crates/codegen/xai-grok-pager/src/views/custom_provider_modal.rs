@@ -136,7 +136,7 @@ pub const WIRE_FORMATS: [WireFormatChoice; 5] = [
     WireFormatChoice {
         canonical: "gemini_interactions",
         label: "Google Gemini Interactions",
-        hint: "GET /v1beta/models - POST /v1beta/interactions with `x-goog-api-key`.",
+        hint: "GET /v1/models - POST /v1/interactions with `x-goog-api-key`.",
         auth_scheme: "x_goog_api_key",
     },
 ];

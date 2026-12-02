@@ -2005,15 +2005,19 @@ impl SamplingClient {
     fn gemini_interactions_endpoint(&self) -> String {
         let base = self.base_url.trim_end_matches('/');
         let base = base
-            .strip_suffix("/openai")
+            .strip_suffix("/v1beta/openai")
+            .or_else(|| base.strip_suffix("/openai"))
             .unwrap_or(base)
             .trim_end_matches('/');
         if base.ends_with("/interactions") {
             base.to_owned()
-        } else if base.ends_with("/v1") || base.ends_with("/v1beta") {
+        } else if base.ends_with("/v1")
+            || base.ends_with("/v1beta")
+            || base.ends_with("/v1alpha")
+        {
             format!("{base}/interactions")
         } else {
-            format!("{base}/v1beta/interactions")
+            format!("{base}/v1/interactions")
         }
     }
 
@@ -3876,17 +3880,9 @@ impl SamplingClient {
             sent_bearer,
         } = self.post(&url);
 
-        let mut http_request = builder
-            .header(ACCEPT, HeaderValue::from_static("text/event-stream"));
-        if !self.default_headers.contains_key("api-revision") {
-            http_request = http_request.header(
-                "api-revision",
-                HeaderValue::from_static(
-                    xai_grok_sampling_types::gemini_interactions::GEMINI_INTERACTIONS_API_REVISION,
-                ),
-            );
-        }
-        let http_request = http_request.json(&wire_req);
+        let http_request = builder
+            .header(ACCEPT, HeaderValue::from_static("text/event-stream"))
+            .json(&wire_req);
 
         let built_request = http_request.build().map_err(|e| {
             tracing::error!("Failed to build HTTP request: {}", e);
@@ -7896,7 +7892,7 @@ mod tests {
         );
         assert_eq!(
             client.gemini_interactions_endpoint(),
-            "https://generativelanguage.googleapis.com/v1beta/interactions"
+            "https://generativelanguage.googleapis.com/v1/interactions"
         );
     }
 
@@ -7905,11 +7901,15 @@ mod tests {
         for (base, expected) in [
             (
                 "https://generativelanguage.googleapis.com/v1beta/openai",
-                "https://generativelanguage.googleapis.com/v1beta/interactions",
+                "https://generativelanguage.googleapis.com/v1/interactions",
             ),
             (
                 "https://generativelanguage.googleapis.com/v1beta",
                 "https://generativelanguage.googleapis.com/v1beta/interactions",
+            ),
+            (
+                "https://generativelanguage.googleapis.com/v1alpha",
+                "https://generativelanguage.googleapis.com/v1alpha/interactions",
             ),
             (
                 "https://generativelanguage.googleapis.com/v1",
@@ -7917,7 +7917,7 @@ mod tests {
             ),
             (
                 "https://generativelanguage.googleapis.com",
-                "https://generativelanguage.googleapis.com/v1beta/interactions",
+                "https://generativelanguage.googleapis.com/v1/interactions",
             ),
             (
                 "https://generativelanguage.googleapis.com/v1/interactions",
