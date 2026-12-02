@@ -6816,12 +6816,12 @@ fn is_youtube_url(url: &str) -> bool {
 }
 
 fn infer_media_mime_from_path_or_url(filename: Option<&str>, url: &str) -> Option<&'static str> {
-    let ext_of = |s: &str| -> Option<&str> {
+    fn ext_of(s: &str) -> Option<&str> {
         let no_frag = s.split(['?', '#']).next().unwrap_or(s);
         let segment = no_frag.rsplit('/').next().unwrap_or(no_frag);
         let (_, ext) = segment.rsplit_once('.')?;
         Some(ext)
-    };
+    }
     if let Some(name) = filename
         && let Some(ext) = ext_of(name)
         && let Some(mime) = infer_media_mime_from_extension(ext)
