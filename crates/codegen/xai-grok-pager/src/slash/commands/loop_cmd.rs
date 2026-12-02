@@ -33,42 +33,46 @@ fn parse_loop_args(args: &str) -> (Option<&str>, &str) {
 /// of s/m/h/d. Zero is rejected so the preview never shows a cadence the tool
 /// would reject (`parse_interval` errors on zero).
 fn is_interval_token(s: &str) -> bool {
-    if s.len() < 2 {
+    let Some((last_idx, suffix)) = s.char_indices().next_back() else {
         return false;
-    }
-    let (digits, suffix) = s.split_at(s.len() - 1);
-    matches!(suffix, "s" | "m" | "h" | "d")
+    };
+    let digits = &s[..last_idx];
+    !digits.is_empty()
+        && matches!(suffix, 's' | 'm' | 'h' | 'd')
         && digits.chars().all(|c| c.is_ascii_digit())
         && digits.parse::<u64>().is_ok_and(|n| n > 0)
 }
 
 /// Convert an interval token like "5m" to a human string like "every 5 minutes".
 fn interval_to_human(token: &str) -> String {
-    let (digits, suffix) = token.split_at(token.len() - 1);
+    let Some((last_idx, suffix)) = token.char_indices().next_back() else {
+        return format!("every {token}");
+    };
+    let digits = &token[..last_idx];
     let n: u64 = digits.parse().unwrap_or(0);
     match suffix {
-        "s" => {
+        's' => {
             if n <= 1 {
                 "every 1 second".into()
             } else {
                 format!("every {n} seconds")
             }
         }
-        "m" => {
+        'm' => {
             if n == 1 {
                 "every 1 minute".into()
             } else {
                 format!("every {n} minutes")
             }
         }
-        "h" => {
+        'h' => {
             if n == 1 {
                 "every 1 hour".into()
             } else {
                 format!("every {n} hours")
             }
         }
-        "d" => {
+        'd' => {
             if n == 1 {
                 "every 1 day".into()
             } else {
@@ -387,5 +391,37 @@ mod tests {
             CommandResult::Message(msg) => assert_eq!(msg, loop_usage_message()),
             other => panic!("expected usage Message, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn parse_and_run_non_ascii_first_token_does_not_panic() {
+        for input in [
+            "café check build",
+            "日本語 test",
+            "5é check",
+            "é check",
+            "🚀 deploy status",
+            "5🚀 deploy",
+        ] {
+            let (interval, prompt) = parse_loop_args(input);
+            assert_eq!(
+                interval, None,
+                "non-ASCII token in {input:?} must not parse as interval"
+            );
+            assert_eq!(prompt, input);
+            match run_loop(input) {
+                CommandResult::InjectSkill {
+                    scheduled_task_preview: Some(preview),
+                    ..
+                } => {
+                    assert_eq!(preview.human_schedule, "scheduling…");
+                    assert_eq!(preview.prompt, input);
+                }
+                other => panic!("expected InjectSkill for {input:?}, got {other:?}"),
+            }
+        }
+        // `interval_to_human` must also be panic-free on arbitrary UTF-8.
+        assert_eq!(interval_to_human("café"), "every café");
+        assert_eq!(interval_to_human(""), "every ");
     }
 }

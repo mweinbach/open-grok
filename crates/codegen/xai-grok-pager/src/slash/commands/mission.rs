@@ -78,7 +78,7 @@ impl SlashCommand for MissionCommand {
                     })
                     .take(20)
                     .map(|m| ArgItem {
-                        display: format!("{} ({})", m.title, &m.id[..8.min(m.id.len())]),
+                        display: format!("{} ({})", m.title, truncate_prefix_chars(&m.id, 8)),
                         match_text: m.id.clone(),
                         insert_text: format!("{} {} ", op, m.id),
                         description: format!(
@@ -128,8 +128,29 @@ impl SlashCommand for MissionCommand {
     }
 }
 
-fn handle_list() -> CommandResult {
-    let missions = discover_all_missions();
+fn truncate_prefix_chars(s: &str, max_chars: usize) -> &str {
+    match s.char_indices().nth(max_chars) {
+        Some((idx, _)) => &s[..idx],
+        None => s,
+    }
+}
+
+fn format_short_working_dir(wd: &str) -> String {
+    let char_count = wd.chars().count();
+    if char_count > 25 {
+        let skip = char_count - 22;
+        let start = wd
+            .char_indices()
+            .nth(skip)
+            .map(|(idx, _)| idx)
+            .unwrap_or(wd.len());
+        format!("...{}", &wd[start..])
+    } else {
+        wd.to_string()
+    }
+}
+
+fn format_mission_list(missions: &[xai_grok_tools::mission::MissionSummary]) -> CommandResult {
     if missions.is_empty() {
         return CommandResult::Message(
             "No missions found in Open Grok (`$OPENGROK_HOME/missions`) or Factory Droid (`~/.factory/missions`).\n\
@@ -143,17 +164,13 @@ fn handle_list() -> CommandResult {
     out.push_str("| --- | --- | --- | --- | --- | --- |\n");
 
     for m in missions {
-        let short_id = if m.id.len() > 8 { &m.id[..8] } else { &m.id };
+        let short_id = truncate_prefix_chars(&m.id, 8);
         let src_label = match m.source {
             MissionSource::OpenGrok => "Open Grok",
             MissionSource::FactoryDroid => "Droid",
         };
         let wd = m.working_directory.as_deref().unwrap_or("-");
-        let short_wd = if wd.len() > 25 {
-            format!("...{}", &wd[wd.len() - 22..])
-        } else {
-            wd.to_string()
-        };
+        let short_wd = format_short_working_dir(wd);
 
         out.push_str(&format!(
             "| `{}` | {} | {} | `{}` | {}/{} done | `{}` |\n",
@@ -163,6 +180,11 @@ fn handle_list() -> CommandResult {
 
     out.push_str("\n*Tip: Run `/mission status <id>` to inspect or `/mission continue <id>` to resume an existing Droid or Open Grok mission.*");
     CommandResult::Message(out)
+}
+
+fn handle_list() -> CommandResult {
+    let missions = discover_all_missions();
+    format_mission_list(&missions)
 }
 
 fn handle_status(target: &str) -> CommandResult {
@@ -399,6 +421,47 @@ mod tests {
                 assert!(msg.contains("Missions") || msg.contains("No missions found"));
             }
             _ => panic!("Expected Message result"),
+        }
+    }
+
+    #[test]
+    fn test_mission_list_non_ascii_paths_and_ids_do_not_panic() {
+        // Reproduces INV-UI-12 Trace B: working_directory with 'é' straddling
+        // byte offset `len - 22`, plus multi-byte CJK/emoji paths and IDs.
+        let wd_jose = "/Users/josé/work/my-greater-repo";
+        assert_eq!(
+            format_short_working_dir(wd_jose),
+            "...é/work/my-greater-repo"
+        );
+
+        let wd_cjk = "/Users/開発者/プロジェクト/非常に長いディレクトリ名";
+        let short_cjk = format_short_working_dir(wd_cjk);
+        assert!(short_cjk.starts_with("..."));
+        assert_eq!(short_cjk.chars().count(), 25);
+
+        assert_eq!(truncate_prefix_chars("café-日本語-id", 8), "café-日本語");
+
+        let mission = xai_grok_tools::mission::MissionSummary {
+            id: "café-日本語-mission-id".to_string(),
+            mission_id: None,
+            source: MissionSource::OpenGrok,
+            title: "Café Build".to_string(),
+            dir: std::path::PathBuf::from("/tmp/mission"),
+            working_directory: Some(wd_jose.to_string()),
+            state: xai_grok_tools::mission::MissionState::Running,
+            completed_features: 1,
+            in_progress_features: 0,
+            pending_features: 2,
+            total_features: 3,
+            created_at: None,
+            updated_at: None,
+        };
+        match format_mission_list(&[mission]) {
+            CommandResult::Message(msg) => {
+                assert!(msg.contains("`café-日本語`"));
+                assert!(msg.contains("...é/work/my-greater-repo"));
+            }
+            other => panic!("Expected Message result, got {other:?}"),
         }
     }
 }
