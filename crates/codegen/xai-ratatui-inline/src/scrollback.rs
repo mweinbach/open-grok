@@ -23,14 +23,17 @@ pub fn emit_to_scrollback<T: TerminalLike>(terminal: &mut T, content: &str) -> i
     let size = terminal.size()?;
     let viewport_area = terminal.viewport_area();
     let terminal_width = size.width as usize;
-    debug_assert!(viewport_area.bottom() <= size.height);
 
     // Use zero-copy line segmentation
     let segments = split_into_line_segments(content, terminal_width);
 
     // Calculate where viewport will end up after content
-    let new_viewport_y =
-        (viewport_area.y + segments.len() as u16).min(size.height - viewport_area.height);
+    let max_viewport_y = size.height.saturating_sub(viewport_area.height);
+    let segment_lines = u16::try_from(segments.len()).unwrap_or(u16::MAX);
+    let new_viewport_y = viewport_area
+        .y
+        .saturating_add(segment_lines)
+        .min(max_viewport_y);
 
     // Position from viewport top and clear from this position down
     queue!(
@@ -230,5 +233,25 @@ mod tests {
         let sequences = parse_ansi_sequences(buffer);
         let has_color = sequences.iter().any(|s| s.contains("Red Text"));
         assert!(has_color, "Colored text should be present");
+    }
+
+    #[test]
+    fn test_emit_to_scrollback_handles_shrunk_terminal_without_underflow() {
+        let mut terminal = MockTerminal::new(80, 10, 5);
+        // Simulate terminal shrink where viewport_area.height (5) > size.height (2)
+        terminal.size.height = 2;
+        terminal.viewport_area = Rect::new(0, 1, 80, 5);
+        emit_to_scrollback(&mut terminal, "line1\nline2").unwrap();
+        assert_eq!(terminal.viewport_area.y, 0);
+    }
+
+    #[test]
+    fn test_emit_to_scrollback_handles_huge_segment_count_without_overflow() {
+        let mut terminal = MockTerminal::new(80, 25, 3);
+        terminal.viewport_area = Rect::new(0, 20, 80, 3);
+        // 70_000 lines > u16::MAX
+        let content = "\n".repeat(70_000);
+        emit_to_scrollback(&mut terminal, &content).unwrap();
+        assert_eq!(terminal.viewport_area.y, 22);
     }
 }

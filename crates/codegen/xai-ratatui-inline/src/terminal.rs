@@ -974,6 +974,7 @@ where
         if !matches!(self.viewport, Viewport::Inline(_)) {
             return Ok(());
         }
+        let new_height = new_height.min(self.last_known_area.height);
         // Judge grow-vs-shrink against the ACTUAL current viewport height, not
         // the stored `Viewport::Inline(height)`. The two can drift when a caller
         // repositions or resizes the inline viewport out-of-band via
@@ -989,7 +990,8 @@ where
         if let Viewport::Inline(height) = &mut self.viewport {
             *height = new_height;
         }
-        if old_height == new_height {
+        let max_y = self.last_known_area.height.saturating_sub(new_height);
+        if old_height == new_height && self.viewport_area.y <= max_y {
             return Ok(());
         }
 
@@ -997,8 +999,10 @@ where
 
         let new_y = match new_height.cmp(&old_height) {
             std::cmp::Ordering::Greater => {
-                let overflow =
-                    (self.viewport_area.y + new_height).saturating_sub(self.last_known_area.height);
+                let overflow = u32::from(self.viewport_area.y)
+                    .saturating_add(u32::from(new_height))
+                    .saturating_sub(u32::from(self.last_known_area.height))
+                    .min(u32::from(u16::MAX)) as u16;
                 if overflow > 0 {
                     // Scroll the rows the taller viewport will cover up into the
                     // terminal's native scrollback *before* moving the viewport
@@ -1010,12 +1014,12 @@ where
                     // (unused-by-the-pager) path left as a TODO.
                     #[cfg(not(feature = "scrolling-regions"))]
                     self.scroll_up(overflow)?;
-                    self.viewport_area.y.saturating_sub(overflow)
+                    self.viewport_area.y.saturating_sub(overflow).min(max_y)
                 } else {
-                    self.viewport_area.y
+                    self.viewport_area.y.min(max_y)
                 }
             }
-            _ => self.viewport_area.y,
+            _ => self.viewport_area.y.min(max_y),
         };
 
         self.set_viewport_area(Rect {
@@ -1033,13 +1037,18 @@ where
         height: u16,
         draw_fn: impl FnOnce(&mut Buffer),
     ) -> io::Result<()> {
+        if self.last_known_area.height == 0 {
+            return Ok(());
+        }
+
         // The approach of this function is to first render all of the lines to insert into a
         // temporary buffer, and then to loop drawing chunks from the buffer to the screen. drawing
         // this buffer onto the screen.
+        let draw_width = self.viewport_area.width.min(self.last_known_area.width);
         let area = Rect {
             x: 0,
             y: 0,
-            width: self.viewport_area.width,
+            width: draw_width,
             height,
         };
         let mut buffer = Buffer::empty(area);
@@ -1048,16 +1057,21 @@ where
 
         // Use i32 variables so we don't have worry about overflowed u16s when adding, or about
         // negative results when subtracting.
-        let mut drawn_height: i32 = self.viewport_area.top().into();
-        let mut buffer_height: i32 = height.into();
-        let viewport_height: i32 = self.viewport_area.height.into();
         let screen_height: i32 = self.last_known_area.height.into();
+        let clamped_viewport_height = self.viewport_area.height.min(self.last_known_area.height);
+        let mut drawn_height: i32 = self
+            .viewport_area
+            .top()
+            .min(self.last_known_area.height)
+            .into();
+        let mut buffer_height: i32 = height.into();
+        let viewport_height: i32 = clamped_viewport_height.into();
 
         // The algorithm here is to loop, drawing large chunks of text (up to a screen-full at a
         // time), until the remainder of the buffer plus the viewport fits on the screen. We choose
         // this loop condition because it guarantees that we can write the remainder of the buffer
         // with just one call to Self::draw_lines().
-        while buffer_height + viewport_height > screen_height {
+        while buffer_height > 0 && buffer_height + viewport_height > screen_height {
             // We will draw as much of the buffer as possible on this iteration in order to make
             // forward progress. So we have:
             //
@@ -1076,8 +1090,9 @@ where
             let to_draw = buffer_height.min(screen_height);
             let scroll_up = 0.max(drawn_height + to_draw - screen_height);
             self.scroll_up(scroll_up as u16)?;
-            buffer = self.draw_lines((drawn_height - scroll_up) as u16, to_draw as u16, buffer)?;
-            drawn_height += to_draw - scroll_up;
+            let y = (drawn_height - scroll_up).clamp(0, screen_height) as u16;
+            buffer = self.draw_lines(y, to_draw as u16, draw_width, buffer)?;
+            drawn_height = (drawn_height + to_draw - scroll_up).clamp(0, screen_height);
             buffer_height -= to_draw;
         }
 
@@ -1097,15 +1112,17 @@ where
         //   scroll_up = drawn_height + buffer_height + viewport_height - screen_height
         let scroll_up = 0.max(drawn_height + buffer_height + viewport_height - screen_height);
         self.scroll_up(scroll_up as u16)?;
-        self.draw_lines(
-            (drawn_height - scroll_up) as u16,
-            buffer_height as u16,
-            buffer,
-        )?;
-        drawn_height += buffer_height - scroll_up;
+        let y = (drawn_height - scroll_up).clamp(0, screen_height) as u16;
+        self.draw_lines(y, buffer_height as u16, draw_width, buffer)?;
+        drawn_height = (drawn_height + buffer_height - scroll_up).clamp(0, screen_height);
 
+        let max_y = self
+            .last_known_area
+            .height
+            .saturating_sub(clamped_viewport_height);
         self.set_viewport_area(Rect {
-            y: drawn_height as u16,
+            y: (drawn_height as u16).min(max_y),
+            height: clamped_viewport_height,
             ..self.viewport_area
         });
 
@@ -1128,10 +1145,18 @@ where
     where
         B: Write,
     {
-        let mut drawn_height: i32 = self.viewport_area.top().into();
-        let mut remaining: i32 = i32::from(height);
-        let viewport_height: i32 = self.viewport_area.height.into();
+        if self.last_known_area.height == 0 {
+            return Ok(());
+        }
         let screen_height: i32 = self.last_known_area.height.into();
+        let clamped_viewport_height = self.viewport_area.height.min(self.last_known_area.height);
+        let mut drawn_height: i32 = self
+            .viewport_area
+            .top()
+            .min(self.last_known_area.height)
+            .into();
+        let mut remaining: i32 = i32::from(height);
+        let viewport_height: i32 = clamped_viewport_height.into();
         let max_chunk = if screen_height > 1 {
             screen_height - 1
         } else {
@@ -1140,7 +1165,7 @@ where
         let mut row_idx = 0usize;
         let max_n = usize::try_from(max_chunk).unwrap_or(0);
 
-        while remaining + viewport_height > screen_height {
+        while remaining > 0 && remaining + viewport_height > screen_height {
             let end = mid_chunk_end(row_idx, rows, max_n);
             let n = end.saturating_sub(row_idx);
             if n == 0 {
@@ -1154,22 +1179,27 @@ where
             let consume_slack = if more_xenl && screen_height > 1 { 1 } else { 0 };
             let scroll_up = 0.max(drawn_height + to_draw + consume_slack - screen_height);
             self.scroll_up(scroll_up as u16)?;
-            let y = (drawn_height - scroll_up) as u16;
+            let y = (drawn_height - scroll_up).clamp(0, screen_height) as u16;
             self.write_semantic_rows(y, chunk, more_xenl)?;
             row_idx = end;
-            drawn_height += to_draw - scroll_up;
+            drawn_height = (drawn_height + to_draw - scroll_up).clamp(0, screen_height);
             remaining -= to_draw;
         }
 
         let scroll_up = 0.max(drawn_height + remaining + viewport_height - screen_height);
         self.scroll_up(scroll_up as u16)?;
-        let y = (drawn_height - scroll_up) as u16;
+        let y = (drawn_height - scroll_up).clamp(0, screen_height) as u16;
         let chunk = rows.get(row_idx..).unwrap_or(&[]);
         self.write_semantic_rows(y, chunk, false)?;
-        drawn_height += remaining - scroll_up;
+        drawn_height = (drawn_height + remaining - scroll_up).clamp(0, screen_height);
 
+        let max_y = self
+            .last_known_area
+            .height
+            .saturating_sub(clamped_viewport_height);
         self.set_viewport_area(Rect {
-            y: drawn_height as u16,
+            y: (drawn_height as u16).min(max_y),
+            height: clamped_viewport_height,
             ..self.viewport_area
         });
         self.clear()?;
@@ -1238,13 +1268,17 @@ where
         mut height: u16,
         draw_fn: impl FnOnce(&mut Buffer),
     ) -> io::Result<()> {
+        if self.last_known_area.height == 0 {
+            return Ok(());
+        }
         // The approach of this function is to first render all of the lines to insert into a
         // temporary buffer, and then to loop drawing chunks from the buffer to the screen. drawing
         // this buffer onto the screen.
+        let draw_width = self.viewport_area.width.min(self.last_known_area.width);
         let area = Rect {
             x: 0,
             y: 0,
-            width: self.viewport_area.width,
+            width: draw_width,
             height,
         };
         let mut buffer = Buffer::empty(area);
@@ -1252,15 +1286,15 @@ where
         let mut buffer = buffer.content.as_slice();
 
         // Handle the special case where the viewport takes up the whole screen.
-        if self.viewport_area.height == self.last_known_area.height {
+        if self.viewport_area.height >= self.last_known_area.height {
             // "Borrow" the top line of the viewport. Draw over it, then immediately scroll it into
             // scrollback. Do this repeatedly until the whole buffer has been put into scrollback.
             let mut first = true;
             while !buffer.is_empty() {
                 buffer = if first {
-                    self.draw_lines(0, 1, buffer)?
+                    self.draw_lines(0, 1, draw_width, buffer)?
                 } else {
-                    self.draw_lines_over_cleared(0, 1, buffer)?
+                    self.draw_lines_over_cleared(0, 1, draw_width, buffer)?
                 };
                 first = false;
                 self.backend.scroll_region_up(0..1, 1)?;
@@ -1268,8 +1302,10 @@ where
 
             // Redraw the top line of the viewport.
             let width = self.viewport_area.width as usize;
-            let top_line = self.buffers[1 - self.current].content[0..width].to_vec();
-            self.draw_lines_over_cleared(0, 1, &top_line)?;
+            let top_line = self.buffers[1 - self.current].content
+                [0..width.min(self.buffers[1 - self.current].content.len())]
+                .to_vec();
+            self.draw_lines_over_cleared(0, 1, self.viewport_area.width, &top_line)?;
             return Ok(());
         }
 
@@ -1282,7 +1318,7 @@ where
                 let to_draw = height.min(screen_bottom - viewport_bottom);
                 self.backend
                     .scroll_region_down(viewport_top..viewport_bottom + to_draw, to_draw)?;
-                buffer = self.draw_lines_over_cleared(viewport_top, to_draw, buffer)?;
+                buffer = self.draw_lines_over_cleared(viewport_top, to_draw, draw_width, buffer)?;
                 self.set_viewport_area(Rect {
                     y: viewport_top + to_draw,
                     ..self.viewport_area
@@ -1292,10 +1328,11 @@ where
         }
 
         let viewport_top = self.viewport_area.top();
-        while height > 0 {
+        while height > 0 && viewport_top > 0 {
             let to_draw = height.min(viewport_top);
             self.backend.scroll_region_up(0..viewport_top, to_draw)?;
-            buffer = self.draw_lines_over_cleared(viewport_top - to_draw, to_draw, buffer)?;
+            buffer =
+                self.draw_lines_over_cleared(viewport_top - to_draw, to_draw, draw_width, buffer)?;
             height -= to_draw;
         }
 
@@ -1308,19 +1345,30 @@ where
         &mut self,
         y_offset: u16,
         lines_to_draw: u16,
+        row_width: u16,
         cells: &'a [Cell],
     ) -> io::Result<&'a [Cell]> {
-        let width: usize = self.last_known_area.width.into();
-        let (to_draw, remainder) = cells.split_at(width * lines_to_draw as usize);
-        if lines_to_draw > 0 {
-            let iter = to_draw
-                .iter()
-                .enumerate()
-                .filter(|(_, c)| !c.skip)
-                .map(|(i, c)| ((i % width) as u16, y_offset + (i / width) as u16, c));
-            self.backend.draw(iter)?;
-            Backend::flush(&mut self.backend)?;
+        let width: usize = row_width.into();
+        if width == 0 || lines_to_draw == 0 {
+            return Ok(cells);
         }
+        let split_at = width
+            .saturating_mul(lines_to_draw as usize)
+            .min(cells.len());
+        let (to_draw, remainder) = cells.split_at(split_at);
+        let iter = to_draw
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| !c.skip)
+            .map(|(i, c)| {
+                (
+                    (i % width) as u16,
+                    y_offset.saturating_add((i / width) as u16),
+                    c,
+                )
+            });
+        self.backend.draw(iter)?;
+        Backend::flush(&mut self.backend)?;
         Ok(remainder)
     }
 
@@ -1332,16 +1380,24 @@ where
         &mut self,
         y_offset: u16,
         lines_to_draw: u16,
+        row_width: u16,
         cells: &'a [Cell],
     ) -> io::Result<&'a [Cell]> {
-        let width: usize = self.last_known_area.width.into();
-        let (to_draw, remainder) = cells.split_at(width * lines_to_draw as usize);
-        if lines_to_draw > 0 {
-            let area = Rect::new(0, y_offset, width as u16, y_offset + lines_to_draw);
+        let width: usize = row_width.into();
+        if width == 0 || lines_to_draw == 0 {
+            return Ok(cells);
+        }
+        let split_at = width
+            .saturating_mul(lines_to_draw as usize)
+            .min(cells.len());
+        let (to_draw, remainder) = cells.split_at(split_at);
+        let actual_lines = (to_draw.len() / width) as u16;
+        if actual_lines > 0 {
+            let area = Rect::new(0, y_offset, row_width, actual_lines);
             let old = Buffer::empty(area);
             let new = Buffer {
                 area,
-                content: to_draw.to_vec(),
+                content: to_draw[..width * actual_lines as usize].to_vec(),
             };
             self.backend.draw(old.diff(&new).into_iter())?;
             self.backend.flush()?;
@@ -1643,8 +1699,11 @@ impl<B: Backend> Terminal<B> {
 
 #[cfg(test)]
 mod inline_resize_tests {
-    use ratatui::backend::{Backend, TestBackend};
-    use ratatui::layout::{Position, Rect};
+    use std::io::{self, Write};
+
+    use ratatui::backend::{Backend, ClearType, TestBackend, WindowSize};
+    use ratatui::buffer::Cell;
+    use ratatui::layout::{Position, Rect, Size};
     use ratatui::style::Style;
     use ratatui::{TerminalOptions, Viewport};
 
@@ -1922,5 +1981,149 @@ mod inline_resize_tests {
         terminal.autoresize().unwrap();
 
         assert_eq!(terminal.viewport_area(), Rect::new(0, 0, 80, 40));
+    }
+
+    struct WritableTestBackend {
+        inner: TestBackend,
+        written: Vec<u8>,
+    }
+
+    impl WritableTestBackend {
+        fn new(width: u16, height: u16) -> Self {
+            Self {
+                inner: TestBackend::new(width, height),
+                written: Vec::new(),
+            }
+        }
+    }
+
+    impl Write for WritableTestBackend {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.written.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Backend for WritableTestBackend {
+        fn draw<'a, I>(&mut self, content: I) -> io::Result<()>
+        where
+            I: Iterator<Item = (u16, u16, &'a Cell)>,
+        {
+            self.inner.draw(content)
+        }
+
+        fn append_lines(&mut self, n: u16) -> io::Result<()> {
+            self.inner.append_lines(n)
+        }
+
+        fn hide_cursor(&mut self) -> io::Result<()> {
+            self.inner.hide_cursor()
+        }
+
+        fn show_cursor(&mut self) -> io::Result<()> {
+            self.inner.show_cursor()
+        }
+
+        fn get_cursor_position(&mut self) -> io::Result<Position> {
+            self.inner.get_cursor_position()
+        }
+
+        fn set_cursor_position<P: Into<Position>>(&mut self, position: P) -> io::Result<()> {
+            self.inner.set_cursor_position(position)
+        }
+
+        fn clear(&mut self) -> io::Result<()> {
+            self.inner.clear()
+        }
+
+        fn clear_region(&mut self, clear_type: ClearType) -> io::Result<()> {
+            self.inner.clear_region(clear_type)
+        }
+
+        fn size(&self) -> io::Result<Size> {
+            self.inner.size()
+        }
+
+        fn window_size(&mut self) -> io::Result<WindowSize> {
+            self.inner.window_size()
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            self.inner.flush()
+        }
+    }
+
+    #[test]
+    fn insert_before_zero_height_pty_terminates_cleanly() {
+        let mut terminal = Terminal::with_options(
+            TestBackend::new(80, 0),
+            TerminalOptions {
+                viewport: Viewport::Inline(4),
+            },
+        )
+        .unwrap();
+        terminal.insert_before(6, |_| {}).unwrap();
+        assert_eq!(terminal.viewport_area().height, 0);
+        assert_eq!(terminal.viewport_area().y, 0);
+    }
+
+    #[test]
+    fn set_viewport_height_clamps_to_screen_height_and_insert_before_terminates() {
+        let mut terminal = Terminal::with_options(
+            WritableTestBackend::new(80, 4),
+            TerminalOptions {
+                viewport: Viewport::Inline(2),
+            },
+        )
+        .unwrap();
+        terminal.set_viewport_height(5).unwrap();
+        assert!(terminal.viewport_area().height <= 4);
+        assert!(terminal.viewport_area().bottom() <= 4);
+
+        // Even if viewport_area was forced oversized out-of-band, insert_before_rows
+        // and insert_before must clamp and never wrap viewport_area.y to 65535.
+        terminal.set_viewport_area(Rect::new(0, 0, 80, 5));
+        let rows = vec![("row1".to_string(), false, false)];
+        terminal.insert_before_rows(&rows).unwrap();
+        assert!(terminal.viewport_area().y <= 4);
+        assert!(terminal.viewport_area().bottom() <= 4);
+        terminal.set_viewport_height(3).unwrap();
+        assert!(terminal.viewport_area().bottom() <= 4);
+
+        terminal.set_viewport_area(Rect::new(0, 0, 80, 5));
+        terminal.insert_before(3, |_| {}).unwrap();
+        assert!(terminal.viewport_area().y <= 4);
+        assert!(terminal.viewport_area().bottom() <= 4);
+    }
+
+    #[test]
+    fn insert_before_handles_mismatched_viewport_width() {
+        // viewport_area.width < last_known_area.width
+        let mut narrow = Terminal::with_options(
+            TestBackend::new(80, 10),
+            TerminalOptions {
+                viewport: Viewport::Inline(5),
+            },
+        )
+        .unwrap();
+        narrow.set_viewport_area(Rect::new(0, 0, 40, 5));
+        narrow.insert_before(2, |_| {}).unwrap();
+        assert!(narrow.viewport_area().bottom() <= 10);
+
+        // viewport_area.width > last_known_area.width
+        let mut wide = Terminal::with_options(
+            TestBackend::new(40, 10),
+            TerminalOptions {
+                viewport: Viewport::Inline(5),
+            },
+        )
+        .unwrap();
+        wide.set_viewport_area(Rect::new(0, 0, 80, 5));
+        wide.insert_before(2, |_| {}).unwrap();
+        assert!(wide.viewport_area().bottom() <= 10);
     }
 }

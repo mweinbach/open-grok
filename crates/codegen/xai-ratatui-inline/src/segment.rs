@@ -84,6 +84,24 @@ impl Perform for EventCollector {
     }
 }
 
+fn ceil_char_boundary(s: &str, mut idx: usize) -> usize {
+    if idx >= s.len() {
+        return s.len();
+    }
+    while idx < s.len() && !s.is_char_boundary(idx) {
+        idx += 1;
+    }
+    idx
+}
+
+fn floor_char_boundary(s: &str, mut idx: usize) -> usize {
+    idx = idx.min(s.len());
+    while idx > 0 && !s.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    idx
+}
+
 /// Main function for splitting text into line segments with zero-copy slices
 pub fn split_into_line_segments<'a>(input: &'a str, term_width: usize) -> Vec<LineSegment<'a>> {
     let mut parser = Parser::<DefaultCharAccumulator>::new();
@@ -100,8 +118,9 @@ pub fn split_into_line_segments<'a>(input: &'a str, term_width: usize) -> Vec<Li
         ($end:expr, $crlf:expr) => {
             #[allow(unused_assignments)]
             {
+                let end = ($end).max(segment_start);
                 segments.push(LineSegment {
-                    content: &input[segment_start..$end],
+                    content: &input[segment_start..end],
                     ends_with_crlf: $crlf,
                 });
                 visual_width = 0;
@@ -127,7 +146,9 @@ pub fn split_into_line_segments<'a>(input: &'a str, term_width: usize) -> Vec<Li
                 // Note: `segment_end` (not `index`) is deliberate — a LF can
                 // fire mid-escape-sequence ("\x1b[3\n1m"), and the pending
                 // escape bytes must not leak into the emitted segment.
-                push_segment!(segment_end - usize::from(prev_is_cr), true);
+                let end =
+                    floor_char_boundary(input, segment_end.saturating_sub(usize::from(prev_is_cr)));
+                push_segment!(end, true);
                 // We skip \n itself (and possibly the preceding \r, and any
                 // pending escape bytes) so they don't end up in segments
                 segment_end = index + 1;
@@ -144,8 +165,16 @@ pub fn split_into_line_segments<'a>(input: &'a str, term_width: usize) -> Vec<Li
                 // the char's UTF-8 encoding; anything unclaimed before the
                 // char (e.g. an aborted escape) folds into the current
                 // segment so the wrap point lands on the char boundary.
+                let char_end = ceil_char_boundary(input, index + 1);
                 let char_bytes = ch.len_utf8();
-                segment_end = index + 1 - char_bytes;
+                let raw_start = char_end.saturating_sub(char_bytes);
+                let char_start = if raw_start >= segment_start && input.is_char_boundary(raw_start)
+                {
+                    raw_start
+                } else {
+                    floor_char_boundary(input, index).max(segment_start)
+                };
+                segment_end = char_start;
 
                 // The only case where visual width actually grows
                 // (assuming we don't have cursor move etc, only CSI::Sgr/Control/Print)
@@ -155,7 +184,7 @@ pub fn split_into_line_segments<'a>(input: &'a str, term_width: usize) -> Vec<Li
                     // We're beyond term width, emit current segment and start next one from this char
                     push_segment!(segment_end, false);
                     segment_start = segment_end;
-                    segment_end += char_bytes;
+                    segment_end = char_end;
                     visual_width = char_width; // Reset to just this character's width
                     has_visual = true;
                     // Very unlikely edge case: char_width > term size and we have to flush it again
@@ -165,14 +194,18 @@ pub fn split_into_line_segments<'a>(input: &'a str, term_width: usize) -> Vec<Li
                     }
                 } else {
                     // We can safely extend our current pending segment
-                    segment_end += char_bytes;
+                    segment_end = char_end;
                     visual_width = new_width;
                     has_visual = true;
                 }
             }
             SegmentEvent::Other => {
-                // Extend current segment with other ansi markers
-                segment_end = index + 1;
+                // Extend current segment with other ansi markers.
+                // C1 control bytes (e.g. 0x9C ST) can occur inside multi-byte UTF-8
+                // characters (e.g. '✨' = [0xE2, 0x9C, 0xA8]) while the VTE parser
+                // is in a DCS/OSC string state; snap to the enclosing UTF-8 char
+                // boundary so slices never split a character.
+                segment_end = ceil_char_boundary(input, index + 1).max(segment_end);
             }
         }
 
@@ -189,11 +222,10 @@ pub fn split_into_line_segments<'a>(input: &'a str, term_width: usize) -> Vec<Li
         if let Some(last) = segments.last_mut() {
             // There's at least one segment
             let last_start = last.content.as_ptr();
-            let last_end = unsafe { last_start.add(last.content.len()) };
-            if !last.ends_with_crlf && !has_visual {
+            let last_offset = last_start as usize - input_start as usize;
+            let last_end_offset = last_offset + last.content.len();
+            if !last.ends_with_crlf && !has_visual && segment_start == last_end_offset {
                 // Last segment doesn't end with crlf and the current one has no visual actions, concatenate
-                debug_assert_eq!(segment_start, (last_end as usize - input_start as usize));
-                let last_offset = last_start as usize - input_start as usize;
                 last.content = &input[last_offset..segment_end];
             } else {
                 // There's last segment but either it ends with lf or pending segment has visual width
@@ -368,5 +400,24 @@ mod tests {
 
         let segments2 = split_into_line_segments(input, 9);
         assert_eq!(segments2.len(), 2); // Doesn't fit, must wrap
+    }
+
+    #[test]
+    fn test_multibyte_utf8_with_c1_byte_in_dcs_or_osc_never_panics() {
+        // '✨' = [0xE2, 0x9C, 0xA8]: 0x9C triggers C1 ST (unhook / osc_dispatch)
+        // inside anstyle-parse's DCS/OSC states; slices must stay on char boundaries.
+        let inputs = [
+            "\x1bPq✨",
+            "\x1bPq✨\n",
+            "\x1bPq✨abc",
+            "\x1b]0;✨\x07hello",
+            "\x1bPq✨\r\nnext",
+        ];
+        for input in inputs {
+            let segments = split_into_line_segments(input, 80);
+            for seg in &segments {
+                assert!(std::str::from_utf8(seg.content.as_bytes()).is_ok());
+            }
+        }
     }
 }
