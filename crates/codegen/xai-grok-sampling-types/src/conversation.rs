@@ -1280,6 +1280,11 @@ pub struct ConversationRequest {
     /// Sticky routing key for prompt-cache reuse; overrides `x_grok_conv_id` for routing.
     pub prompt_cache_key: Option<String>,
     /// GPT-5.6+ / Codex `prompt_cache_options` object. Default omit.
+    ///
+    /// openai/codex only sends `{ "ttl": "30m" | "12h" }` when a turn sets
+    /// `prompt_cache_ttl`. ChatGPT Codex returns 400
+    /// `prompt_cache_options is not supported on this model` for most catalog
+    /// models, so this must stay `None` on the default Codex path.
     pub prompt_cache_options: Option<serde_json::Value>,
     /// Gemini explicit cache resource name (`cachedContents/...`).
     pub cached_content: Option<String>,

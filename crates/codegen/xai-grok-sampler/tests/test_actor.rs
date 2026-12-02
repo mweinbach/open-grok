@@ -1658,6 +1658,10 @@ async fn codex_responses_wire_has_live_web_search_sources_and_never_x_search() {
             "Codex HTTP prompt caching must use the stable session ID: {body}"
         );
         assert!(
+            body.get("prompt_cache_options").is_none(),
+            "default Codex requests must omit prompt_cache_options like openai/codex: {body}"
+        );
+        assert!(
             body.get("previous_response_id")
                 .is_none_or(serde_json::Value::is_null),
             "HTTP Responses sends full input; previous_response_id is WebSocket-only in codex-rs: {body}"
@@ -2329,6 +2333,10 @@ async fn codex_compact_uses_unary_endpoint_auth_headers_and_exact_history() {
     assert_eq!(body["instructions"], "base instructions");
     assert_eq!(body["parallel_tool_calls"], true);
     assert_eq!(body["prompt_cache_key"], "session-cache-key");
+    assert!(
+        body.get("prompt_cache_options").is_none(),
+        "default Codex compact must omit prompt_cache_options like openai/codex: {body}"
+    );
     assert_eq!(body.pointer("/reasoning/summary"), Some(&json!("auto")));
     assert!(body["input"].is_array());
     let compact_input = body["input"].as_array().unwrap();
@@ -2511,6 +2519,10 @@ async fn codex_remote_compaction_v2_uses_responses_stream_contract() {
     assert_eq!(body["tool_choice"], "auto");
     assert_eq!(body["parallel_tool_calls"], true);
     assert_eq!(body["prompt_cache_key"], "session-cache-key");
+    assert!(
+        body.get("prompt_cache_options").is_none(),
+        "default Codex remote compaction must omit prompt_cache_options like openai/codex: {body}"
+    );
     assert_eq!(body["store"], false);
     assert_eq!(body["stream"], true);
     assert_eq!(body.pointer("/reasoning/effort"), Some(&json!("high")));

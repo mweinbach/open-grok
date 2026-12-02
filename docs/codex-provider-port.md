@@ -308,11 +308,14 @@ metadata replaces these fallback capabilities when OpenAI changes them.
 ## Response continuity and reasoning summaries
 
 Open Grok sends a stable `prompt_cache_key` derived from the session identity on
-normal Codex Responses turns and both compaction protocols. Full-input HTTP
-requests continue to send the complete provider-visible history and do not send
-`previous_response_id`, matching codex-rs's HTTP contract. Response IDs are
-observed for diagnostics; codex-rs reserves ID-based prefix reuse for its
-WebSocket transport after validating the server prefix.
+normal Codex Responses turns and both compaction protocols. Default requests
+omit `prompt_cache_options`: openai/codex only serializes `{ "ttl": "30m" | "12h" }`
+when a turn sets `prompt_cache_ttl`, and ChatGPT Codex returns 400
+`prompt_cache_options is not supported on this model` for most catalog models.
+Full-input HTTP requests continue to send the complete provider-visible history
+and do not send `previous_response_id`, matching codex-rs's HTTP contract.
+Response IDs are observed for diagnostics; codex-rs reserves ID-based prefix
+reuse for its WebSocket transport after validating the server prefix.
 
 The stream treats `response.output_item.done` as the durable Codex output
 carrier because `response.completed` may contain only response metadata and
