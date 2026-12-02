@@ -173,7 +173,8 @@ pub fn write_bundle_to_cache(root: &Path, bundle: &SubagentBundle) -> Result<Bun
 }
 
 pub fn extract_bundle_archive(root: &Path, archive_bytes: &[u8]) -> Result<BundleManifest> {
-    let decoder = flate2::read::GzDecoder::new(archive_bytes);
+    let decoder = flate2::read::GzDecoder::new(archive_bytes)
+        .take((ARCHIVE_MAX_DECOMPRESSED_SIZE as u64).saturating_add(1));
     let mut archive = tar::Archive::new(decoder);
 
     let old_manifest = read_cached_manifest(root)?.map(sanitize_manifest);
@@ -184,81 +185,89 @@ pub fn extract_bundle_archive(root: &Path, archive_bytes: &[u8]) -> Result<Bundl
     let mut total_decompressed: usize = 0;
     let mut entry_count: usize = 0;
 
-    for entry_result in archive
-        .entries()
-        .context("failed to read archive entries")?
-    {
-        let mut entry = entry_result.context("failed to read archive entry")?;
+    let loop_result: Result<()> = (|| {
+        for entry_result in archive
+            .entries()
+            .context("failed to read archive entries")?
+        {
+            let mut entry = entry_result.context("failed to read archive entry")?;
 
-        if entry.header().entry_type() != tar::EntryType::Regular {
-            continue;
-        }
-
-        entry_count += 1;
-        if entry_count > ARCHIVE_MAX_ENTRIES {
-            bail!("archive exceeds maximum entry count ({ARCHIVE_MAX_ENTRIES})");
-        }
-
-        let entry_size = entry.header().size().context("failed to read entry size")?;
-        if entry_size > ARCHIVE_MAX_ENTRY_SIZE {
-            bail!("archive entry exceeds maximum size ({ARCHIVE_MAX_ENTRY_SIZE} bytes)");
-        }
-
-        total_decompressed = total_decompressed
-            .checked_add(entry_size as usize)
-            .context("decompressed size overflow")?;
-        if total_decompressed > ARCHIVE_MAX_DECOMPRESSED_SIZE {
-            bail!(
-                "archive exceeds maximum decompressed size ({ARCHIVE_MAX_DECOMPRESSED_SIZE} bytes)"
-            );
-        }
-
-        let raw_path = entry
-            .path()
-            .context("failed to read entry path")?
-            .to_string_lossy()
-            .into_owned();
-        let path = raw_path.strip_prefix("./").unwrap_or(&raw_path);
-
-        if path == "bundle.json" {
-            let mut content = String::new();
-            entry
-                .read_to_string(&mut content)
-                .context("failed to read bundle.json")?;
-            let meta: ArchiveBundleMetadata =
-                serde_json::from_str(&content).context("failed to parse bundle.json")?;
-            version = meta.version;
-            continue;
-        }
-
-        let cache_relative_path = match map_archive_path_to_cache_path(path) {
-            Some(p) => p,
-            None => continue,
-        };
-
-        let mut content = Vec::with_capacity(entry_size as usize);
-        entry
-            .read_to_end(&mut content)
-            .with_context(|| format!("failed to read archive entry: {path}"))?;
-        let checksum = checksum_bytes(&content);
-
-        let absolute_path = root.join(&cache_relative_path);
-        let previous_checksum = old_manifest
-            .as_ref()
-            .and_then(|m| m.checksums.get(&cache_relative_path));
-
-        match bundle_file_state(&absolute_path, previous_checksum.map(String::as_str))? {
-            BundleFileState::Absent | BundleFileState::MatchesManaged => {
-                write_bundle_file(&absolute_path, &content)?;
-                next_checksums.insert(cache_relative_path, checksum);
+            entry_count += 1;
+            if entry_count > ARCHIVE_MAX_ENTRIES {
+                bail!("archive exceeds maximum entry count ({ARCHIVE_MAX_ENTRIES})");
             }
-            BundleFileState::ModifiedOrUnmanaged => {
-                if let Some(prev) = previous_checksum {
-                    next_checksums.insert(cache_relative_path, prev.clone());
+
+            let entry_size = entry.header().size().context("failed to read entry size")?;
+            if entry_size > ARCHIVE_MAX_ENTRY_SIZE {
+                bail!("archive entry exceeds maximum size ({ARCHIVE_MAX_ENTRY_SIZE} bytes)");
+            }
+
+            total_decompressed = total_decompressed
+                .checked_add(entry_size as usize)
+                .context("decompressed size overflow")?;
+            if total_decompressed > ARCHIVE_MAX_DECOMPRESSED_SIZE {
+                bail!(
+                    "archive exceeds maximum decompressed size ({ARCHIVE_MAX_DECOMPRESSED_SIZE} bytes)"
+                );
+            }
+
+            if entry.header().entry_type() != tar::EntryType::Regular {
+                continue;
+            }
+
+            let raw_path = entry
+                .path()
+                .context("failed to read entry path")?
+                .to_string_lossy()
+                .into_owned();
+            let path = raw_path.strip_prefix("./").unwrap_or(&raw_path);
+
+            if path == "bundle.json" {
+                let mut content = String::new();
+                entry
+                    .read_to_string(&mut content)
+                    .context("failed to read bundle.json")?;
+                let meta: ArchiveBundleMetadata =
+                    serde_json::from_str(&content).context("failed to parse bundle.json")?;
+                version = meta.version;
+                continue;
+            }
+
+            let cache_relative_path = match map_archive_path_to_cache_path(path) {
+                Some(p) => p,
+                None => continue,
+            };
+
+            let mut content = Vec::with_capacity(entry_size as usize);
+            entry
+                .read_to_end(&mut content)
+                .with_context(|| format!("failed to read archive entry: {path}"))?;
+            let checksum = checksum_bytes(&content);
+
+            let absolute_path = root.join(&cache_relative_path);
+            let previous_checksum = old_manifest
+                .as_ref()
+                .and_then(|m| m.checksums.get(&cache_relative_path));
+
+            match bundle_file_state(&absolute_path, previous_checksum.map(String::as_str))? {
+                BundleFileState::Absent | BundleFileState::MatchesManaged => {
+                    write_bundle_file(&absolute_path, &content)?;
+                    next_checksums.insert(cache_relative_path, checksum);
+                }
+                BundleFileState::ModifiedOrUnmanaged => {
+                    if let Some(prev) = previous_checksum {
+                        next_checksums.insert(cache_relative_path, prev.clone());
+                    }
                 }
             }
         }
+        Ok(())
+    })();
+
+    if archive.into_inner().limit() == 0 {
+        bail!("archive exceeds maximum decompressed size ({ARCHIVE_MAX_DECOMPRESSED_SIZE} bytes)");
     }
+    loop_result?;
 
     if version.is_empty() {
         bail!("archive missing bundle.json with version field");
@@ -1528,6 +1537,80 @@ mod tests {
         assert!(
             err.to_string()
                 .contains("exceeds maximum decompressed size")
+        );
+    }
+
+    #[test]
+    fn extract_archive_counts_non_regular_entries_against_max_entries() {
+        let tmp = TempDir::new().unwrap();
+        let root = cache_root(&tmp);
+
+        let encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        let mut builder = tar::Builder::new(encoder);
+
+        for i in 0..=ARCHIVE_MAX_ENTRIES {
+            let mut dir_h = tar::Header::new_gnu();
+            dir_h.set_size(0);
+            dir_h.set_mode(0o755);
+            dir_h.set_entry_type(tar::EntryType::Directory);
+            dir_h.set_cksum();
+            builder
+                .append_data(&mut dir_h, format!("d{i}/"), &[] as &[u8])
+                .unwrap();
+        }
+
+        let v = r#"{"version":"v1"}"#;
+        let mut h = tar::Header::new_gnu();
+        h.set_size(v.len() as u64);
+        h.set_mode(0o644);
+        h.set_cksum();
+        builder
+            .append_data(&mut h, "bundle.json", v.as_bytes())
+            .unwrap();
+
+        let encoder = builder.into_inner().unwrap();
+        let archive = encoder.finish().unwrap();
+
+        let err = extract_bundle_archive(&root, &archive).unwrap_err();
+        assert!(
+            err.to_string().contains("exceeds maximum entry count"),
+            "unexpected error: {err:#}"
+        );
+    }
+
+    #[test]
+    fn extract_archive_caps_raw_gzip_decompressed_stream() {
+        let tmp = TempDir::new().unwrap();
+        let root = cache_root(&tmp);
+
+        // Craft a raw gzip stream exceeding ARCHIVE_MAX_DECOMPRESSED_SIZE using
+        // GNU long-name extension blocks (which tar consumes internally before
+        // yielding a single entry, bypassing per-entry counting if the decoder
+        // is not bounded).
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        let mut long_name_header = tar::Header::new_gnu();
+        let payload_len = (ARCHIVE_MAX_DECOMPRESSED_SIZE as u64) + 1024;
+        long_name_header.set_entry_type(tar::EntryType::GNULongName);
+        long_name_header.set_path("././@LongLink").unwrap();
+        long_name_header.set_size(payload_len);
+        long_name_header.set_mode(0o644);
+        long_name_header.set_cksum();
+        use std::io::Write as _;
+        encoder.write_all(long_name_header.as_bytes()).unwrap();
+        let chunk = vec![b'a'; 64 * 1024];
+        let mut remaining = payload_len as usize;
+        while remaining > 0 {
+            let n = remaining.min(chunk.len());
+            encoder.write_all(&chunk[..n]).unwrap();
+            remaining -= n;
+        }
+        let archive = encoder.finish().unwrap();
+
+        let err = extract_bundle_archive(&root, &archive).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("exceeds maximum decompressed size"),
+            "unexpected error: {err:#}"
         );
     }
 
