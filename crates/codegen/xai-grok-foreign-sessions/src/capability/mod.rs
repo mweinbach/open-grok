@@ -116,7 +116,37 @@ impl ApprovedRoot {
                 directory: Arc::new(directory),
             })
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            let relative = self.relative_path(path)?;
+            let mut cursor = self.path.clone();
+            for component in relative.components() {
+                if let std::path::Component::Normal(name) = component {
+                    cursor.push(name);
+                    let meta = std::fs::symlink_metadata(&cursor).ok()?;
+                    if !meta.is_dir() || meta.file_type().is_symlink() || has_reparse_point(&meta) {
+                        return None;
+                    }
+                }
+            }
+            let canonical = dunce::canonicalize(&cursor).ok()?;
+            if !canonical.starts_with(&self.path) {
+                return None;
+            }
+            let directory = windows::open_directory_path(&canonical)?;
+            let metadata = directory.metadata().ok()?;
+            if !metadata.is_dir() || has_reparse_point(&metadata) {
+                return None;
+            }
+            if !windows::directory_path_matches(&canonical, &directory) {
+                return None;
+            }
+            Some(Self {
+                path: canonical,
+                directory: Arc::new(directory),
+            })
+        }
+        #[cfg(not(any(unix, windows)))]
         {
             let _ = path;
             None
@@ -128,7 +158,14 @@ impl ApprovedRoot {
         {
             unix::visit_directory_names(&self.directory, visit)
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            if !windows::directory_path_matches(&self.path, &self.directory) {
+                return false;
+            }
+            visit_read_dir_bounded(&self.path, usize::MAX, visit).complete
+        }
+        #[cfg(not(any(unix, windows)))]
         {
             let _ = visit;
             false
@@ -144,7 +181,17 @@ impl ApprovedRoot {
         {
             unix::visit_directory_names_bounded(&self.directory, max_entries, visit)
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            if !windows::directory_path_matches(&self.path, &self.directory) {
+                return DirectoryVisit {
+                    visited: 0,
+                    complete: false,
+                };
+            }
+            visit_read_dir_bounded(&self.path, max_entries, visit)
+        }
+        #[cfg(not(any(unix, windows)))]
         {
             let _ = (max_entries, visit);
             DirectoryVisit {
@@ -302,6 +349,41 @@ fn has_reparse_point(metadata: &Metadata) -> bool {
 #[cfg(not(windows))]
 fn has_reparse_point(_metadata: &Metadata) -> bool {
     false
+}
+
+#[cfg(any(windows, test))]
+pub(super) fn visit_read_dir_bounded(
+    dir: &Path,
+    max_entries: usize,
+    mut visit: impl FnMut(OsString),
+) -> DirectoryVisit {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return DirectoryVisit {
+            visited: 0,
+            complete: false,
+        };
+    };
+    let mut visited = 0usize;
+    for entry in entries {
+        let Ok(entry) = entry else {
+            return DirectoryVisit {
+                visited,
+                complete: false,
+            };
+        };
+        if visited >= max_entries {
+            return DirectoryVisit {
+                visited,
+                complete: false,
+            };
+        }
+        visited += 1;
+        visit(entry.file_name());
+    }
+    DirectoryVisit {
+        visited,
+        complete: true,
+    }
 }
 
 #[cfg(test)]

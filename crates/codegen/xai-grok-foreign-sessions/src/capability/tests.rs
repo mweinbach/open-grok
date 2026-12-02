@@ -213,11 +213,68 @@ fn windows_open_verifies_stable_file_identity() {
 
 #[cfg(windows)]
 #[test]
-fn windows_directory_scans_fail_closed() {
+fn inv_stor_25_windows_directory_scans_traverse_safely() {
     let root = tempfile::tempdir().unwrap();
     let child = root.path().join("child");
     std::fs::create_dir_all(&child).unwrap();
+    std::fs::write(child.join("a.jsonl"), "{}").unwrap();
+    std::fs::write(child.join("b.jsonl"), "{}").unwrap();
+
     let approved = ApprovedRoot::new(root.path()).unwrap();
-    assert!(approved.subroot(&child).is_none());
-    assert!(!approved.for_each_entry(|_| panic!("enumerated on Windows")));
+    let sub = approved
+        .subroot(&child)
+        .expect("Windows subroot must open safe child directory");
+    let mut names = Vec::new();
+    assert!(sub.for_each_entry(|name| names.push(name)));
+    assert_eq!(names.len(), 2);
+
+    let mut bounded = Vec::new();
+    let visit = sub.for_each_entry_bounded(1, |name| bounded.push(name));
+    assert_eq!(
+        visit,
+        DirectoryVisit {
+            visited: 1,
+            complete: false
+        }
+    );
+    assert!(approved.subroot(Path::new("..")).is_none());
+}
+
+#[test]
+fn inv_stor_25_visit_read_dir_bounded_enforces_limit_and_reports_completeness() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join("a"), "").unwrap();
+    std::fs::write(root.path().join("b"), "").unwrap();
+    std::fs::write(root.path().join("c"), "").unwrap();
+
+    let mut names = Vec::new();
+    let full = super::visit_read_dir_bounded(root.path(), 3, |n| names.push(n));
+    assert_eq!(
+        full,
+        DirectoryVisit {
+            visited: 3,
+            complete: true
+        }
+    );
+    assert_eq!(names.len(), 3);
+
+    let mut capped = Vec::new();
+    let partial = super::visit_read_dir_bounded(root.path(), 2, |n| capped.push(n));
+    assert_eq!(
+        partial,
+        DirectoryVisit {
+            visited: 2,
+            complete: false
+        }
+    );
+    assert_eq!(capped.len(), 2);
+
+    let missing = super::visit_read_dir_bounded(&root.path().join("nonexistent"), 10, |_| {});
+    assert_eq!(
+        missing,
+        DirectoryVisit {
+            visited: 0,
+            complete: false
+        }
+    );
 }

@@ -78,15 +78,21 @@ struct SessionSearchKey {
 
 enum SearchIndexJob {
     Upsert(SessionSearchKey),
-    BootstrapAll,
+    BootstrapAll(BootstrappingGuard),
     /// Re-verify the on-disk completed-bootstrap marker; re-run the full
     /// bootstrap when it is missing.
-    RecheckBootstrap,
+    RecheckBootstrap(BootstrappingGuard),
 }
 
 enum SearchManagerCmd {
-    Enqueue { root: PathBuf, job: SearchIndexJob },
-    BootstrapOnce { root: PathBuf },
+    Enqueue {
+        root: PathBuf,
+        job: SearchIndexJob,
+    },
+    BootstrapOnce {
+        root: PathBuf,
+        guard: BootstrappingGuard,
+    },
 }
 
 struct SearchManagerState {
@@ -107,8 +113,10 @@ struct WorkerContext {
 impl WorkerContext {
     /// Requeue from inside a worker. `handle_job` re-reads the switch when the job arrives.
     fn bootstrap_once(&self, root: PathBuf) {
-        self.progress.begin_bootstrapping();
-        let _ = self.tx.send(SearchManagerCmd::BootstrapOnce { root });
+        let guard = BootstrappingGuard::new(&self.progress);
+        let _ = self
+            .tx
+            .send(SearchManagerCmd::BootstrapOnce { root, guard });
     }
 }
 
@@ -163,13 +171,13 @@ impl SearchIndexManager {
                     SearchManagerCmd::Enqueue { root, job } => {
                         Self::dispatch(&mut state, &context, root, job);
                     }
-                    SearchManagerCmd::BootstrapOnce { root } => {
+                    SearchManagerCmd::BootstrapOnce { root, guard } => {
                         if state.bootstrapped.insert(root.clone()) {
                             Self::dispatch(
                                 &mut state,
                                 &context,
                                 root,
-                                SearchIndexJob::BootstrapAll,
+                                SearchIndexJob::BootstrapAll(guard),
                             );
                         } else {
                             // The DB is shared: re-verify the on-disk marker,
@@ -178,7 +186,7 @@ impl SearchIndexManager {
                                 &mut state,
                                 &context,
                                 root,
-                                SearchIndexJob::RecheckBootstrap,
+                                SearchIndexJob::RecheckBootstrap(guard),
                             );
                         }
                     }
@@ -200,8 +208,10 @@ impl SearchIndexManager {
         if !(self.enabled)() {
             return;
         }
-        self.progress.begin_bootstrapping();
-        let _ = self.tx.send(SearchManagerCmd::BootstrapOnce { root });
+        let guard = BootstrappingGuard::new(&self.progress);
+        let _ = self
+            .tx
+            .send(SearchManagerCmd::BootstrapOnce { root, guard });
     }
 
     pub fn status(&self) -> SearchIndexStatus {
@@ -373,9 +383,7 @@ async fn handle_job(
         SearchIndexJob::Upsert(key) => {
             pending.insert(key, Instant::now() + debounce);
         }
-        SearchIndexJob::BootstrapAll => {
-            // Take the guard first so the bootstrapping flag clears even when we decline.
-            let _bootstrapping = BootstrappingGuard::new(&context.progress);
+        SearchIndexJob::BootstrapAll(_bootstrapping) => {
             if !(context.enabled)() {
                 return;
             }
@@ -400,8 +408,7 @@ async fn handle_job(
                 ),
             }
         }
-        SearchIndexJob::RecheckBootstrap => {
-            let _bootstrapping = BootstrappingGuard::new(&context.progress);
+        SearchIndexJob::RecheckBootstrap(_bootstrapping) => {
             if !(context.enabled)() {
                 return;
             }
@@ -716,7 +723,7 @@ mod tests {
             &source,
             &context,
             &mut pending,
-            SearchIndexJob::RecheckBootstrap,
+            SearchIndexJob::RecheckBootstrap(BootstrappingGuard::new(&context.progress)),
             Duration::from_millis(1),
         )
         .await;
@@ -807,8 +814,8 @@ mod tests {
         let mut pending = HashMap::new();
 
         for job in [
-            SearchIndexJob::BootstrapAll,
-            SearchIndexJob::RecheckBootstrap,
+            SearchIndexJob::BootstrapAll(BootstrappingGuard::new(&context.progress)),
+            SearchIndexJob::RecheckBootstrap(BootstrappingGuard::new(&context.progress)),
         ] {
             handle_job(
                 tmp.path(),
@@ -895,6 +902,40 @@ mod tests {
         assert!(
             !session_is_indexed(root, "a memorable title"),
             "a delete must land even with the index switched off",
+        );
+    }
+
+    #[test]
+    fn inv_stor_24_bootstrap_progress_tracks_multi_root_and_closed_channel() {
+        let progress = Arc::new(BootstrapProgress::default());
+        assert!(!progress.is_bootstrapping());
+
+        // Two concurrent roots bootstrapping: finishing root B while root A is
+        // still running must keep `is_bootstrapping()` true.
+        let guard_a = BootstrappingGuard::new(&progress);
+        let guard_b = BootstrappingGuard::new(&progress);
+        assert!(progress.is_bootstrapping());
+        drop(guard_b);
+        assert!(
+            progress.is_bootstrapping(),
+            "root B finishing must not clear bootstrapping while root A is active"
+        );
+        drop(guard_a);
+        assert!(!progress.is_bootstrapping());
+
+        // Sending into a closed manager channel drops the guard immediately so
+        // `is_bootstrapping()` never sticks true.
+        let (tx, rx) = mpsc::unbounded_channel();
+        drop(rx);
+        let manager = SearchIndexManager {
+            tx,
+            progress: Arc::clone(&progress),
+            enabled: || true,
+        };
+        manager.bootstrap_once(PathBuf::from("/tmp/closed-channel-root"));
+        assert!(
+            !manager.status().bootstrapping,
+            "closed channel must not leave bootstrapping stuck true"
         );
     }
 }

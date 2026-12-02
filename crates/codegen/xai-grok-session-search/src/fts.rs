@@ -158,34 +158,36 @@ impl SessionSearchIndex {
         // busy_timeout + journal pragma live in the helper (see JournalMode::open).
         let mut db = journal_mode.open(db_path)?;
 
-        let stored_version: Option<String> = db
+        // Perform schema version inspection, conditional upgrade rebuild, DDL,
+        // and the one-way schema_version ratchet inside a single `BEGIN IMMEDIATE`
+        // transaction so concurrent openers cannot double-drop tables, observe a
+        // transient `no such table` window, or downgrade a higher schema version.
+        let current: u64 = SCHEMA_VERSION
+            .parse()
+            .expect("SCHEMA_VERSION is an integer");
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        tx.execute_batch(
+            "
+            CREATE TABLE IF NOT EXISTS meta (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
+            ",
+        )?;
+        let stored_version: Option<String> = tx
             .query_row(
                 "SELECT value FROM meta WHERE key = ?1",
                 params![META_KEY_SCHEMA_VERSION],
                 |row| row.get(0),
             )
-            .optional()
-            .unwrap_or(None);
-
-        // One-way ratchet: drop only on UPGRADE (stored < current). Multiple
-        // grok generations share this DB (stable vs alpha); an equality check
-        // made each binary wipe the other's index in a ping-pong that left
-        // search empty mid-rebootstrap. A newer index is safe to read: bumps
-        // regenerate content only (table schema is column-identical), and the
-        // newer binary re-upserts any rows we write via content-hash mismatch.
-        // `None` = fresh DB; a non-integer stored value = legacy/corrupt → 0.
-        let current: u64 = SCHEMA_VERSION
-            .parse()
-            .expect("SCHEMA_VERSION is an integer");
+            .optional()?;
         let stored: Option<u64> = stored_version.as_deref().map(|v| v.parse().unwrap_or(0));
         let owned_by_newer = stored.is_some_and(|s| s > current);
         if stored.is_some_and(|s| s < current) {
             // The marker and claim die with the tables: a surviving marker
             // reads as "bootstrap complete" over an empty index, and a
             // surviving claim blocks its rebuild until the lease expires.
-            // Other `meta` keys are preserved. Immediate: a deferred begin
-            // can fail with SQLITE_BUSY_SNAPSHOT, which skips the handler.
-            let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            // Other `meta` keys are preserved.
             tx.execute_batch(
                 "
                 DROP TRIGGER IF EXISTS session_docs_ai;
@@ -199,7 +201,6 @@ impl SessionSearchIndex {
                 "DELETE FROM meta WHERE key IN (?1, ?2)",
                 params![META_KEY_LAST_BOOTSTRAP, META_KEY_BOOTSTRAP_CLAIM],
             )?;
-            tx.commit()?;
         } else if owned_by_newer {
             tracing::debug!(
                 stored = stored.unwrap_or_default(),
@@ -208,13 +209,8 @@ impl SessionSearchIndex {
             );
         }
 
-        db.execute_batch(
+        tx.execute_batch(
             "
-            CREATE TABLE IF NOT EXISTS meta (
-                key TEXT PRIMARY KEY,
-                value TEXT NOT NULL
-            );
-
             CREATE TABLE IF NOT EXISTS session_docs (
                 session_id TEXT PRIMARY KEY,
                 cwd TEXT NOT NULL,
@@ -254,14 +250,15 @@ impl SessionSearchIndex {
             ",
         )?;
 
-        // Persist schema version — but never regress the row a newer
-        // generation owns (it would re-trigger that binary's upgrade drop).
+        // Persist schema version — never regress the row a newer generation
+        // owns (it would re-trigger that binary's upgrade drop).
         if stored != Some(current) && !owned_by_newer {
-            db.execute(
+            tx.execute(
                 "INSERT OR REPLACE INTO meta(key, value) VALUES (?1, ?2)",
                 params![META_KEY_SCHEMA_VERSION, SCHEMA_VERSION],
             )?;
         }
+        tx.commit()?;
 
         Ok(Self { db })
     }
@@ -441,13 +438,15 @@ impl SessionSearchIndex {
     }
 
     /// Refresh the claim under `token` and delete indexed session ids not in
-    /// `keep`, in one Immediate transaction. Returns `false` without deleting
-    /// when this process is not the claim owner.
+    /// `keep` (and not updated after `prune_cutoff_unix`), in one Immediate
+    /// transaction. Returns `false` without deleting when this process is not
+    /// the claim owner.
     pub(crate) fn prune_missing_if_claim_owner(
         &self,
         now_unix: i64,
         token: &str,
         keep: &std::collections::HashSet<String>,
+        prune_cutoff_unix: Option<i64>,
     ) -> Result<bool, rusqlite::Error> {
         let tx = rusqlite::Transaction::new_unchecked(
             &self.db,
@@ -456,8 +455,17 @@ impl SessionSearchIndex {
         if !self.refresh_bootstrap_claim(now_unix, token)? {
             return Ok(false);
         }
-        for id in self.all_indexed_session_ids()? {
-            if !keep.contains(&id) {
+        let rows: Vec<(String, i64)> = {
+            let mut stmt = self
+                .db
+                .prepare("SELECT session_id, updated_at FROM session_docs")?;
+            let mapped = stmt
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+                .collect::<Result<Vec<_>, _>>()?;
+            mapped
+        };
+        for (id, updated_at) in rows {
+            if !keep.contains(&id) && prune_cutoff_unix.is_none_or(|cutoff| updated_at <= cutoff) {
                 self.delete_doc(&id)?;
             }
         }
@@ -1529,5 +1537,91 @@ mod tests {
         let qr = index.query("…", None, 10, 0, false).unwrap();
         assert!(qr.results.is_empty());
         assert_eq!(qr.total_estimate, Some(0));
+    }
+
+    #[test]
+    fn inv_stor_22_concurrent_upgrade_never_double_drops_or_downgrades() {
+        let tmp = TempDir::new().unwrap();
+        let db_path = tmp.path().join("sessions.db");
+
+        // Seed an older schema version (1) with a sentinel row.
+        {
+            let conn = JournalMode::Wal.open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                 INSERT INTO meta VALUES ('session_search_schema_version', '1');
+                 CREATE TABLE session_docs (
+                     session_id TEXT PRIMARY KEY, cwd TEXT NOT NULL,
+                     updated_at INTEGER NOT NULL, title TEXT NOT NULL,
+                     content TEXT NOT NULL, content_hash TEXT NOT NULL
+                 );",
+            )
+            .unwrap();
+        }
+
+        // Two concurrent openers racing an upgrade must serialize cleanly and
+        // leave valid tables at SCHEMA_VERSION without `no such table` errors.
+        let p1 = db_path.clone();
+        let p2 = db_path.clone();
+        let t1 = std::thread::spawn(move || SessionSearchIndex::open_or_create(&p1).unwrap());
+        let t2 = std::thread::spawn(move || SessionSearchIndex::open_or_create(&p2).unwrap());
+        let i1 = t1.join().unwrap();
+        let i2 = t2.join().unwrap();
+        assert_eq!(
+            i1.get_meta(META_KEY_SCHEMA_VERSION).unwrap().as_deref(),
+            Some(SCHEMA_VERSION)
+        );
+        assert_eq!(
+            i2.get_meta(META_KEY_SCHEMA_VERSION).unwrap().as_deref(),
+            Some(SCHEMA_VERSION)
+        );
+        drop(i1);
+        drop(i2);
+
+        // Higher schema version (999) must never be downgraded on open.
+        {
+            let conn = JournalMode::Wal.open(&db_path).unwrap();
+            conn.execute(
+                "INSERT OR REPLACE INTO meta(key, value) VALUES (?1, '999')",
+                params![META_KEY_SCHEMA_VERSION],
+            )
+            .unwrap();
+        }
+        let reopened = SessionSearchIndex::open_or_create(&db_path).unwrap();
+        assert_eq!(
+            reopened
+                .get_meta(META_KEY_SCHEMA_VERSION)
+                .unwrap()
+                .as_deref(),
+            Some("999")
+        );
+    }
+
+    #[test]
+    fn inv_stor_23_prune_missing_preserves_sessions_newer_than_cutoff() {
+        let tmp = TempDir::new().unwrap();
+        let index = open(&tmp);
+        let token = "claim-tok";
+        assert!(
+            index
+                .try_claim_bootstrap(1_000, Duration::from_secs(60), token)
+                .unwrap()
+        );
+
+        let mut old_orphan = test_doc("orphan", "Old", "deleted");
+        old_orphan.updated_at_unix = 900;
+        let mut live_new = test_doc("new-live", "New", "created mid-bootstrap");
+        live_new.updated_at_unix = 1_005;
+        index.upsert_doc(&old_orphan).unwrap();
+        index.upsert_doc(&live_new).unwrap();
+
+        let keep = std::collections::HashSet::new();
+        assert!(
+            index
+                .prune_missing_if_claim_owner(1_006, token, &keep, Some(1_000))
+                .unwrap()
+        );
+        let ids = index.all_indexed_session_ids().unwrap();
+        assert_eq!(ids, vec!["new-live".to_string()]);
     }
 }

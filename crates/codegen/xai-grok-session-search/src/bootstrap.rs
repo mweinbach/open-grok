@@ -49,11 +49,11 @@ const _: () = assert!(TIMING.poll.as_millis() < TIMING.peer_wait.as_millis());
 
 #[derive(Default)]
 pub(crate) struct BootstrapProgress {
-    /// Bit 0 is the `bootstrapping` flag; the upper bits count armings.
-    /// One atomic, so a finished job can clear the flag with a single
-    /// compare-exchange only when nothing newer (a heal re-enqueue, a
-    /// concurrent search) armed it.
-    state: AtomicU64,
+    /// Count of queued or actively running bootstrap jobs across all roots.
+    /// Each queued/active job owns a [`BootstrappingGuard`], so multi-root
+    /// concurrency stays `true` until every root finishes and closed channels
+    /// decrement on drop instead of sticking `true` forever.
+    active: AtomicU64,
     pub indexed: AtomicU64,
     pub total: AtomicU64,
     /// Sessions skipped due to size limit or timeout.
@@ -64,57 +64,42 @@ pub(crate) struct BootstrapProgress {
 
 impl BootstrapProgress {
     pub(crate) fn is_bootstrapping(&self) -> bool {
-        self.state.load(Ordering::Acquire) & 1 == 1
+        self.active.load(Ordering::Acquire) > 0
     }
 
-    /// Set the flag; returns the generation a guard must match to clear it.
-    pub(crate) fn begin_bootstrapping(&self) -> u64 {
-        let mut current = self.state.load(Ordering::Acquire);
-        loop {
-            let generation = (current >> 1) + 1;
-            match self.state.compare_exchange_weak(
-                current,
-                generation << 1 | 1,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => return generation,
-                Err(next) => current = next,
-            }
-        }
+    /// Increment the active bootstrap count.
+    pub(crate) fn begin_bootstrapping(&self) {
+        self.active.fetch_add(1, Ordering::AcqRel);
     }
 
-    /// Clear the flag, unless a newer arming owns it.
-    fn end_bootstrapping(&self, generation: u64) {
-        let _ = self.state.compare_exchange(
-            generation << 1 | 1,
-            generation << 1,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        );
+    /// Decrement the active bootstrap count (saturating at 0).
+    fn end_bootstrapping(&self) {
+        let _ = self
+            .active
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+                current.checked_sub(1)
+            });
     }
 }
 
-/// Holds the `bootstrapping` flag high for the duration of a bootstrap job
-/// and clears it on every exit, including unwind, unless a newer set has
-/// taken ownership since.
+/// Holds one reference in [`BootstrapProgress::active`] from enqueue through
+/// completion (or drop on closed channel / panic unwind).
 pub(crate) struct BootstrappingGuard {
     progress: Arc<BootstrapProgress>,
-    generation: u64,
 }
 
 impl BootstrappingGuard {
     pub(crate) fn new(progress: &Arc<BootstrapProgress>) -> Self {
+        progress.begin_bootstrapping();
         Self {
             progress: Arc::clone(progress),
-            generation: progress.begin_bootstrapping(),
         }
     }
 }
 
 impl Drop for BootstrappingGuard {
     fn drop(&mut self) {
-        self.progress.end_bootstrapping(self.generation);
+        self.progress.end_bootstrapping();
     }
 }
 
@@ -660,26 +645,41 @@ async fn reindex_all(
         });
     }
 
-    // Prune sessions deleted on disk. Fenced: `expected_ids` is a startup
-    // snapshot, so a claimant that lost its lease must not delete rows a
-    // successor indexed since; the refresh doubles as the ownership check.
-    let db_path = search_db_path(root_dir);
-    let token = claim_token.as_str().to_string();
-    let shared = shared.clone();
-    tokio::task::spawn_blocking(move || -> io::Result<()> {
-        shared.with(&db_path, |index| {
-            if !index.prune_missing_if_claim_owner(
-                chrono::Utc::now().timestamp(),
-                &token,
-                &expected_ids,
-            )? {
-                tracing::warn!("bootstrap claim lost; skipping stale orphan prune");
-            }
-            Ok(())
-        })
-    })
-    .await
-    .map_err(io::Error::other)??;
+    // Re-enumerate live sessions right before pruning so sessions created and
+    // enqueued while `reindex_all` was running are never deleted as orphans.
+    // Fail safe if re-enumeration errors: skip pruning rather than risking
+    // deleting live sessions.
+    let prune_cutoff_unix = chrono::Utc::now().timestamp();
+    let mut expected_ids = expected_ids;
+    match source.list_sessions().await {
+        Ok(current_sessions) => {
+            expected_ids.extend(current_sessions.into_iter().map(|s| s.session_id));
+            let db_path = search_db_path(root_dir);
+            let token = claim_token.as_str().to_string();
+            let shared = shared.clone();
+            tokio::task::spawn_blocking(move || -> io::Result<()> {
+                shared.with(&db_path, |index| {
+                    if !index.prune_missing_if_claim_owner(
+                        chrono::Utc::now().timestamp(),
+                        &token,
+                        &expected_ids,
+                        Some(prune_cutoff_unix),
+                    )? {
+                        tracing::warn!("bootstrap claim lost; skipping stale orphan prune");
+                    }
+                    Ok(())
+                })
+            })
+            .await
+            .map_err(io::Error::other)??;
+        }
+        Err(e) => {
+            tracing::warn!(
+                error = %e,
+                "failed to re-list sessions before orphan prune; skipping prune"
+            );
+        }
+    }
 
     let elapsed = start.elapsed();
     tracing::info!(
