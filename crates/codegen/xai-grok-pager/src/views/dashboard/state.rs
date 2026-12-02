@@ -2079,7 +2079,7 @@ impl DashboardState {
                         key,
                         &config,
                     ) {
-                        ModalWindowOutcome::CloseRequested => SettingsKeyOutcome::Close,
+                        ModalWindowOutcome::CloseRequested => state.close_with_preview_revert(),
                         ModalWindowOutcome::Unhandled => handle_settings_key(state, key),
                         _ => SettingsKeyOutcome::Changed,
                     }
@@ -2091,7 +2091,7 @@ impl DashboardState {
                 mouse.column,
                 mouse.row,
             ) {
-                ModalWindowOutcome::CloseRequested => SettingsKeyOutcome::Close,
+                ModalWindowOutcome::CloseRequested => state.close_with_preview_revert(),
                 ModalWindowOutcome::Handled => {
                     if matches!(mouse.kind, crossterm::event::MouseEventKind::Moved) {
                         state.hover_row = None;

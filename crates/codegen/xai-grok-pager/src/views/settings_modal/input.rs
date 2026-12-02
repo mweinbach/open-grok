@@ -38,7 +38,7 @@ pub fn handle_settings_key(state: &mut SettingsModalState, key: &KeyEvent) -> Se
     }
 
     if is_close_key(key) {
-        return SettingsKeyOutcome::Close;
+        return state.close_with_preview_revert();
     }
 
     // Exhaustive per-mode dispatch.

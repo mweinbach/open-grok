@@ -604,6 +604,10 @@ pub struct PromptWidget {
     /// Stores the display text of the previously-active value so we can
     /// revert on Esc. `None` = no preview in progress.
     pub(crate) slash_preview_original: Option<String>,
+    /// Canonical command name that started the active slash preview, so
+    /// `slash_cancel_preview` can still invoke `cancel_preview` even after the
+    /// user clears or backspaces out of the command text (e.g. Ctrl-U / Backspace).
+    pub(crate) slash_preview_command: Option<String>,
 
     /// Shell command suggestion controller (ghost text + progressive matching).
     pub(crate) suggestions: SuggestionController,
@@ -695,6 +699,7 @@ impl PromptWidget {
             slash_hovered: None,
             last_input_delta: crate::input_log::LastInputDelta::default(),
             slash_preview_original: None,
+            slash_preview_command: None,
             suggestions: SuggestionController::new(),
             prompt_suggestion: crate::views::prompt_suggestion::PromptSuggestionController::new(),
             prompt_suggestion_active: false,
@@ -1111,11 +1116,8 @@ impl PromptWidget {
     pub fn set_text(&mut self, text: &str) {
         self.post_insert_image_preview = None;
         self.hovered_image_element_id = None;
-        if text.is_empty() {
-            // Revert any in-progress preview while the command text is
-            // still in the textarea (parse_invocation needs it).
-            self.slash_cancel_preview();
-        }
+        // Revert any in-progress preview before replacing textarea text.
+        self.slash_cancel_preview();
         self.textarea.set_text(text);
         // Suggestion state (ghost, dropdown items, in-flight fetches) is
         // tied to a SPECIFIC draft: every wholesale content swap — empty or
@@ -1135,6 +1137,7 @@ impl PromptWidget {
             // slash_cancel_preview was a no-op (e.g. command not
             // found after registry changes).
             self.slash_preview_original = None;
+            self.slash_preview_command = None;
         } else if !chip_placeholder_regex().is_match(text) {
             // Non-empty replacement with no chip placeholder match —
             // any retained `PastedImage` records are now orphan (no
@@ -1215,8 +1218,9 @@ impl PromptWidget {
             // Trigger preview for the auto-selected first suggestion when
             // transitioning into args mode, or when the suggestion list changes.
             self.slash_preview_current_selection();
-        } else if was_in_args && !now_in_args {
-            // Left the args phase (e.g., user deleted text) — cancel preview.
+        } else if (was_in_args || self.slash_preview_original.is_some()) && !now_in_args {
+            // Left the args phase (e.g., user deleted text via Ctrl-U or Backspace)
+            // — cancel preview using the remembered command name.
             self.slash_cancel_preview();
         }
     }
@@ -1463,17 +1467,32 @@ impl PromptWidget {
         let Some(invocation) = crate::slash::parse_invocation(&text) else {
             return;
         };
-        let Some(command) = self.slash_controller.registry().get(invocation.token) else {
+        let Some(command) = self
+            .slash_controller
+            .registry()
+            .get(invocation.token)
+            .cloned()
+        else {
             return;
         };
         if !command.supports_preview() {
             return;
         }
 
-        // Capture original value on first preview call via the command's
-        // preview_state() method (e.g., current theme name for /theme).
-        if self.slash_preview_original.is_none() {
-            self.slash_preview_original = command.preview_state();
+        // If a different previewable command was active before, revert it first.
+        if self.slash_preview_original.is_some()
+            && self.slash_preview_command.as_deref() != Some(command.name())
+        {
+            self.slash_cancel_preview();
+        }
+
+        // Capture original value and command name on first preview call via the
+        // command's preview_state() method (e.g., current theme name for /theme).
+        if self.slash_preview_original.is_none()
+            && let Some(original) = command.preview_state()
+        {
+            self.slash_preview_original = Some(original);
+            self.slash_preview_command = Some(command.name().to_string());
         }
 
         // Preview the highlighted suggestion.
@@ -1484,16 +1503,25 @@ impl PromptWidget {
 
     /// Cancel an in-progress slash preview, reverting to the original state.
     ///
-    /// Called when the user presses Esc on the dropdown or clears the input.
+    /// Called when the user presses Esc on the dropdown or clears/edits away
+    /// from the previewed command (e.g. Ctrl-U, Backspace, or text replacement).
     pub fn slash_cancel_preview(&mut self) {
+        let saved_command = self.slash_preview_command.take();
         let Some(original) = self.slash_preview_original.take() else {
             return;
         };
 
-        // Resolve the command to call cancel_preview.
-        let text = self.textarea.text().to_string();
-        if let Some(invocation) = crate::slash::parse_invocation(&text)
-            && let Some(command) = self.slash_controller.registry().get(invocation.token)
+        // Prefer the remembered command name because the textarea may already
+        // have been cleared (Ctrl-U) or backspaced past the command boundary.
+        let command = saved_command
+            .as_deref()
+            .and_then(|name| self.slash_controller.registry().get(name))
+            .or_else(|| {
+                let text = self.textarea.text();
+                let invocation = crate::slash::parse_invocation(text)?;
+                self.slash_controller.registry().get(invocation.token)
+            });
+        if let Some(command) = command
             && command.supports_preview()
         {
             command.cancel_preview(&original);
@@ -1506,6 +1534,7 @@ impl PromptWidget {
     /// revert on subsequent dropdown close.
     pub fn slash_commit_preview(&mut self) {
         self.slash_preview_original = None;
+        self.slash_preview_command = None;
     }
 
     /// Poll the file search daemon for new results. Returns `true` if changed.

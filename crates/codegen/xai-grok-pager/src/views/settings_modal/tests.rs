@@ -8829,3 +8829,48 @@ fn static_group_sheet_keeps_plain_typing_unfiltered() {
         SettingsModalMode::PickingGroup { child_idx: 1, .. }
     ));
 }
+
+#[test]
+fn close_keys_revert_theme_preview_while_picking_enum() {
+    let close_keys = [
+        KeyEvent::new(KeyCode::F(2), KeyModifiers::NONE),
+        KeyEvent::new(KeyCode::Char(','), KeyModifiers::CONTROL),
+        KeyEvent::new(KeyCode::Char(','), KeyModifiers::SUPER),
+    ];
+
+    for key in close_keys {
+        let mut s = enter_picker_for("theme");
+        // Move selection to trigger a live preview of another theme.
+        let preview_out =
+            handle_settings_key(&mut s, &KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        assert!(
+            matches!(
+                preview_out,
+                SettingsKeyOutcome::Action(Action::PreviewTheme(_))
+            ),
+            "expected Down to preview another theme, got {preview_out:?}"
+        );
+
+        let close_out = handle_settings_key(&mut s, &key);
+        match close_out {
+            SettingsKeyOutcome::ActionThenClose(Action::PreviewTheme(orig)) => {
+                assert_eq!(
+                    orig, "groknight",
+                    "close key {key:?} must revert to original theme"
+                );
+            }
+            other => panic!("close key {key:?} must revert preview before closing, got {other:?}"),
+        }
+    }
+
+    // Non-preview enum picker closes cleanly without emitting a revert action.
+    let mut non_preview = enter_picker_for("scroll_mode");
+    let out = handle_settings_key(
+        &mut non_preview,
+        &KeyEvent::new(KeyCode::F(2), KeyModifiers::NONE),
+    );
+    assert!(
+        matches!(out, SettingsKeyOutcome::Close),
+        "non-preview enum close should return Close, got {out:?}"
+    );
+}

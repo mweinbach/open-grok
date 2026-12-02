@@ -683,6 +683,22 @@ impl SettingsModalState {
         self.reset_group_sheet_state();
     }
 
+    /// Close outcome that reverts any live enum preview (e.g. theme) back to
+    /// its persisted value before dismissing the modal.
+    pub fn close_with_preview_revert(&self) -> SettingsKeyOutcome {
+        if let SettingsMode::PickingEnum {
+            key: setting_key,
+            original_value: SettingValue::Enum(orig),
+            supports_preview: true,
+            ..
+        } = &self.state.mode
+            && let Some(action) = action_for_enum(setting_key, orig)
+        {
+            return SettingsKeyOutcome::ActionThenClose(action);
+        }
+        SettingsKeyOutcome::Close
+    }
+
     /// Clear sub-sheet search + scroll state so reopening a group
     /// (or opening a different one) starts unfiltered and at the top.
     pub(super) fn reset_group_sheet_state(&mut self) {

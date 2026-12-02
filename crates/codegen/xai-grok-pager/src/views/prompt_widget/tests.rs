@@ -5171,3 +5171,66 @@
         assert_eq!(event, PromptEvent::Edited);
         assert_eq!(pw.textarea.text(), "hello\n");
     }
+
+    #[test]
+    fn theme_slash_preview_reverts_on_ctrl_u_and_backspace() {
+        use crate::acp::model_state::ModelState;
+        use crate::theme::{Theme, ThemeKind};
+
+        let models = ModelState::default();
+        let initial_kind = ThemeKind::GrokNight;
+        let other_kind = ThemeKind::available()
+            .iter()
+            .copied()
+            .find(|k| *k != initial_kind)
+            .expect("at least two themes available");
+
+        // 1. Ctrl-U clears `/theme <other>` -> must revert live theme back to initial_kind.
+        Theme::apply_kind(initial_kind);
+        let mut pw = PromptWidget::new();
+        pw.set_screen_mode(crate::app::ScreenMode::Fullscreen);
+        pw.textarea
+            .insert_str(&format!("/theme {}", other_kind.display_name()));
+        pw.refresh_slash(&models);
+        assert_eq!(
+            Theme::current_kind(),
+            other_kind,
+            "typing `/theme <other>` must live-preview the other theme"
+        );
+        assert!(pw.slash_preview_original.is_some());
+        assert_eq!(pw.slash_preview_command.as_deref(), Some("theme"));
+
+        let ev = pw.handle_key(&KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        assert_eq!(ev, PromptEvent::Edited);
+        pw.refresh_slash(&models);
+        assert_eq!(pw.textarea.text(), "");
+        assert_eq!(
+            Theme::current_kind(),
+            initial_kind,
+            "Ctrl-U clearing `/theme ...` must revert the previewed theme"
+        );
+        assert!(pw.slash_preview_original.is_none());
+        assert!(pw.slash_preview_command.is_none());
+
+        // 2. Backspacing out of `/theme ` into `/them` -> must revert live theme.
+        Theme::apply_kind(initial_kind);
+        pw.textarea
+            .insert_str(&format!("/theme {}", other_kind.display_name()));
+        pw.refresh_slash(&models);
+        assert_eq!(Theme::current_kind(), other_kind);
+
+        // Backspace back to `/them` (deleting arg, space, and 'e').
+        let chars_to_delete = other_kind.display_name().chars().count() + 2;
+        for _ in 0..chars_to_delete {
+            let _ = pw.handle_key(&KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE));
+            pw.refresh_slash(&models);
+        }
+        assert_eq!(pw.textarea.text(), "/them");
+        assert_eq!(
+            Theme::current_kind(),
+            initial_kind,
+            "Backspacing out of `/theme ` to `/them` must revert the previewed theme"
+        );
+        assert!(pw.slash_preview_original.is_none());
+        assert!(pw.slash_preview_command.is_none());
+    }
