@@ -833,6 +833,22 @@ fn validate_responses_wire_body_for_provider(
     Ok(())
 }
 
+/// Whether a Codex Responses request should include `prompt_cache_options`.
+///
+/// openai/codex (`codex-rs` `ResponsesApiRequest`) only serializes the field
+/// when a turn sets `prompt_cache_ttl`; the default `Prompt` leaves it `None`.
+/// ChatGPT Codex (`POST /backend-api/codex/responses`) returns
+/// `400 invalid_request_error: prompt_cache_options is not supported on this
+/// model` for most catalog models, so Open Grok must not emit it just because
+/// `ModelProvider::Codex`. An explicit wrapper flag or request payload is
+/// required.
+fn emit_codex_prompt_cache_options(
+    request_flag: bool,
+    request_options: Option<&serde_json::Value>,
+) -> bool {
+    request_flag || request_options.is_some_and(|value| !value.is_null())
+}
+
 fn retain_codex_compact_request_fields(request_body: &mut serde_json::Value) -> Result<()> {
     let body = request_body
         .as_object_mut()
@@ -2011,10 +2027,7 @@ impl SamplingClient {
             .trim_end_matches('/');
         if base.ends_with("/interactions") {
             base.to_owned()
-        } else if base.ends_with("/v1")
-            || base.ends_with("/v1beta")
-            || base.ends_with("/v1alpha")
-        {
+        } else if base.ends_with("/v1") || base.ends_with("/v1beta") || base.ends_with("/v1alpha") {
             format!("{base}/interactions")
         } else {
             format!("{base}/v1/interactions")
@@ -2593,8 +2606,10 @@ impl SamplingClient {
                 session_id: request.x_grok_session_id.clone(),
                 turn_id: request.x_grok_turn_idx.clone(),
                 service_tier: request.service_tier.clone(),
-                emit_prompt_cache_options: self.defaults.provider == ModelProvider::Codex
-                    || request.prompt_cache_options.is_some(),
+                emit_prompt_cache_options: emit_codex_prompt_cache_options(
+                    false,
+                    request.prompt_cache_options.as_ref(),
+                ),
             },
         );
         if remote_v2 {
@@ -3018,8 +3033,10 @@ impl SamplingClient {
                 session_id: request.x_grok_session_id.clone(),
                 turn_id: request.x_grok_turn_idx.clone(),
                 service_tier: request.service_tier.clone(),
-                emit_prompt_cache_options: self.defaults.provider == ModelProvider::Codex
-                    || request.emit_prompt_cache_options,
+                emit_prompt_cache_options: emit_codex_prompt_cache_options(
+                    request.emit_prompt_cache_options,
+                    None,
+                ),
             },
         );
         validate_responses_wire_body_for_provider(&request_body, self.defaults.provider)?;
@@ -3227,8 +3244,10 @@ impl SamplingClient {
                 session_id: request.x_grok_session_id.clone(),
                 turn_id: request.x_grok_turn_idx.clone(),
                 service_tier: request.service_tier.clone(),
-                emit_prompt_cache_options: self.defaults.provider == ModelProvider::Codex
-                    || request.emit_prompt_cache_options,
+                emit_prompt_cache_options: emit_codex_prompt_cache_options(
+                    request.emit_prompt_cache_options,
+                    None,
+                ),
             },
         );
         validate_responses_wire_body_for_provider(&request_body, self.defaults.provider)?;
@@ -4261,8 +4280,8 @@ impl SamplingClient {
         wrapper.plugins =
             xai_grok_sampling_types::openrouter_plugins_for_request(&request).unwrap_or_default();
         wrapper.service_tier = request.service_tier.clone();
-        wrapper.emit_prompt_cache_options = self.defaults.provider == ModelProvider::Codex
-            || request.prompt_cache_options.is_some();
+        wrapper.emit_prompt_cache_options =
+            emit_codex_prompt_cache_options(false, request.prompt_cache_options.as_ref());
         wrapper.named_custom_tool_outputs = named_custom_tool_outputs;
         wrapper.original_detail_custom_output_images = original_detail_custom_output_images;
         wrapper.raw_input_replacements = raw_input_replacements;
@@ -4320,8 +4339,8 @@ impl SamplingClient {
         wrapper.plugins =
             xai_grok_sampling_types::openrouter_plugins_for_request(&request).unwrap_or_default();
         wrapper.service_tier = request.service_tier.clone();
-        wrapper.emit_prompt_cache_options = self.defaults.provider == ModelProvider::Codex
-            || request.prompt_cache_options.is_some();
+        wrapper.emit_prompt_cache_options =
+            emit_codex_prompt_cache_options(false, request.prompt_cache_options.as_ref());
         wrapper.named_custom_tool_outputs = named_custom_tool_outputs;
         wrapper.original_detail_custom_output_images = original_detail_custom_output_images;
         wrapper.raw_input_replacements = raw_input_replacements;
@@ -4522,7 +4541,9 @@ impl SamplingClient {
                 crate::stream::collect_response(events).await
             }
             ApiBackend::GeminiInteractions => {
-                let (raw, meta) = self.conversation_stream_gemini_interactions(request).await?;
+                let (raw, meta) = self
+                    .conversation_stream_gemini_interactions(request)
+                    .await?;
                 let events = crate::stream::stream_gemini_interactions_for_provider(
                     raw,
                     meta,
@@ -4966,6 +4987,20 @@ mod tests {
                 .headers()
                 .contains_key(crate::provider::X_CODEX_TURN_METADATA_HEADER)
         );
+    }
+
+    #[test]
+    fn emit_codex_prompt_cache_options_stays_off_without_an_explicit_request() {
+        assert!(!emit_codex_prompt_cache_options(false, None));
+        assert!(!emit_codex_prompt_cache_options(
+            false,
+            Some(&serde_json::Value::Null)
+        ));
+        assert!(emit_codex_prompt_cache_options(true, None));
+        assert!(emit_codex_prompt_cache_options(
+            false,
+            Some(&serde_json::json!({ "ttl": "12h" }))
+        ));
     }
 
     #[test]
@@ -7930,7 +7965,11 @@ mod tests {
             cfg.auth_scheme = AuthScheme::XGoogApiKey;
             cfg.base_url = base.to_string();
             let client = SamplingClient::new(cfg).unwrap();
-            assert_eq!(client.gemini_interactions_endpoint(), expected, "base={base}");
+            assert_eq!(
+                client.gemini_interactions_endpoint(),
+                expected,
+                "base={base}"
+            );
         }
     }
 

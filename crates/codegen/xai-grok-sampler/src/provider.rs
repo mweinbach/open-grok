@@ -67,7 +67,12 @@ pub struct ResponsesRequestPolicy {
     pub turn_id: Option<String>,
     /// Catalog/request service-tier id. Used to JSON-patch `ultrafast`.
     pub service_tier: Option<String>,
-    /// When true, Codex emits `prompt_cache_options` `{mode:implicit,ttl:30m}`.
+    /// When true, Codex emits `prompt_cache_options` `{ttl: "30m"}`.
+    ///
+    /// openai/codex only serializes this when a turn sets `prompt_cache_ttl`.
+    /// ChatGPT Codex 400s `prompt_cache_options is not supported on this model`
+    /// for most catalog models, so callers must not set this just because the
+    /// provider is Codex.
     pub emit_prompt_cache_options: bool,
 }
 
@@ -1315,8 +1320,10 @@ fn patch_codex_responses_request(request_body: &mut Value, policy: ResponsesRequ
         request_body["service_tier"] = Value::String(tier.to_owned());
     }
     if policy.emit_prompt_cache_options {
+        // Match openai/codex `PromptCacheOptions { ttl }` (no `mode`). Public
+        // GPT-5.6+ docs add `mode`, but `/backend-api/codex/responses` treats
+        // the object as unsupported on most models.
         request_body["prompt_cache_options"] = serde_json::json!({
-            "mode": "implicit",
             "ttl": "30m",
         });
     }
@@ -3816,7 +3823,25 @@ mod tests {
             },
         );
         assert_eq!(request["service_tier"], "ultrafast");
-        assert_eq!(request["prompt_cache_options"]["mode"], "implicit");
-        assert_eq!(request["prompt_cache_options"]["ttl"], "30m");
+        assert_eq!(
+            request["prompt_cache_options"],
+            serde_json::json!({ "ttl": "30m" })
+        );
+        assert!(
+            request["prompt_cache_options"].get("mode").is_none(),
+            "openai/codex serializes PromptCacheOptions as {{ttl}} only: {}",
+            request["prompt_cache_options"]
+        );
+    }
+
+    #[test]
+    fn codex_omits_prompt_cache_options_unless_explicitly_enabled() {
+        let mut request = base_request();
+        provider_adapter(ModelProvider::Codex)
+            .patch_responses_request(&mut request, ResponsesRequestPolicy::default());
+        assert!(
+            request.get("prompt_cache_options").is_none(),
+            "default Codex requests must stay implicit-only like openai/codex: {request}"
+        );
     }
 }

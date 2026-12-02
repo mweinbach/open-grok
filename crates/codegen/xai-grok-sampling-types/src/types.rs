@@ -2463,6 +2463,7 @@ pub struct CreateResponseWrapper {
     pub service_tier: Option<String>,
 
     /// When true, the Codex adapter emits `prompt_cache_options`.
+    /// Defaults false: ChatGPT Codex 400s the field on most models.
     pub emit_prompt_cache_options: bool,
 }
 
