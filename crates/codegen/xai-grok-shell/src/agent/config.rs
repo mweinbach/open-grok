@@ -6064,6 +6064,78 @@ pub fn effective_auth_scheme(provider: ModelProvider, configured: AuthScheme) ->
     }
 }
 
+/// Default authentication header scheme for a wire backend when no live route,
+/// catalog entry, or disk model override specifies one explicitly.
+pub(crate) fn default_auth_scheme_for_backend(api_backend: ApiBackend) -> AuthScheme {
+    match api_backend {
+        ApiBackend::GoogleAiStudio | ApiBackend::GeminiInteractions => AuthScheme::XGoogApiKey,
+        _ => AuthScheme::Bearer,
+    }
+}
+
+/// Resolve the effective authentication header scheme for a live session route.
+///
+/// `chat_state`'s `SamplingConfig` carries the authoritative `(provider,
+/// api_backend, base_url, model)` tuple but does not store `auth_scheme`.
+/// Disk-only lookups (`resolve_model_auth_facts_and_provider`,
+/// `try_resolve_model_credentials`) cannot see live provider catalogs (such as
+/// Google Gemini's Interactions/AI Studio models or OpenCode Go's Messages
+/// models) or per-alias overrides that share a wire slug.
+///
+/// Precedence:
+/// 1. The active route snapshot (`active_sampling`) when it matches the live
+///    route's `(provider, api_backend, base_url, model)`.
+/// 2. The live merged catalog (`models`) matching `(provider, api_backend,
+///    base_url)` + `model`, then `(provider, api_backend)` + `model`.
+/// 3. The active route snapshot when `(provider, api_backend, base_url)` still
+///    match (e.g. reasoning-effort routing switched only the model slug).
+/// 4. An explicit disk-backed override (`disk_auth_scheme`) when present.
+/// 5. The wire backend's default scheme (`XGoogApiKey` for Google AI Studio /
+///    Gemini Interactions, `Bearer` otherwise).
+///
+/// Finally, [`effective_auth_scheme`] enforces provider invariants (e.g. Codex
+/// always uses `Bearer`).
+pub(crate) fn resolve_route_auth_scheme(
+    cfg: &xai_grok_sampling_types::SamplingConfig,
+    active_sampling: Option<&SamplerConfig>,
+    models: &IndexMap<String, ModelEntry>,
+    disk_auth_scheme: Option<AuthScheme>,
+) -> AuthScheme {
+    let cfg_base = cfg.base_url.trim_end_matches('/');
+    let active_matches_route = active_sampling.filter(|active| {
+        let active_base = active.base_url.trim_end_matches('/');
+        !active_base.is_empty()
+            && active.provider == cfg.provider
+            && active.api_backend == cfg.api_backend
+            && active_base == cfg_base
+    });
+    let scheme = active_matches_route
+        .filter(|active| active.model == cfg.model)
+        .map(|active| active.auth_scheme)
+        .or_else(|| {
+            models
+                .values()
+                .find(|entry| {
+                    entry.info.provider == cfg.provider
+                        && entry.info.api_backend == cfg.api_backend
+                        && entry.info.base_url.trim_end_matches('/') == cfg_base
+                        && entry.info.has_model_id(&cfg.model)
+                })
+                .or_else(|| {
+                    models.values().find(|entry| {
+                        entry.info.provider == cfg.provider
+                            && entry.info.api_backend == cfg.api_backend
+                            && entry.info.has_model_id(&cfg.model)
+                    })
+                })
+                .map(|entry| entry.info.auth_scheme)
+        })
+        .or_else(|| active_matches_route.map(|active| active.auth_scheme))
+        .or(disk_auth_scheme)
+        .unwrap_or_else(|| default_auth_scheme_for_backend(cfg.api_backend));
+    effective_auth_scheme(cfg.provider, scheme)
+}
+
 /// Whether a built-in session credential may be sent to this endpoint.
 /// Explicit model-owned API keys are handled before this gate.
 fn trusted_built_in_session_endpoint(provider: ModelProvider, base_url: &str) -> bool {
@@ -6321,7 +6393,7 @@ pub fn try_resolve_model_credentials(
 #[derive(Clone, Copy)]
 pub(crate) struct ModelAuthFacts {
     pub(crate) byok: ModelByok,
-    pub(crate) auth_scheme: AuthScheme,
+    pub(crate) auth_scheme: Option<AuthScheme>,
     pub(crate) provider: ModelProvider,
 }
 /// Resolve `model_id` to its auth facts and auth-provider reference from one
@@ -6337,7 +6409,7 @@ pub(crate) fn resolve_model_auth_facts_and_provider(
         return (
             ModelAuthFacts {
                 byok: ModelByok::Unknown,
-                auth_scheme: AuthScheme::default(),
+                auth_scheme: None,
                 // Fork field: the inference provider, kept alongside upstream's
                 // named-auth-provider tuple element.
                 provider: ModelProvider::default(),
@@ -6349,8 +6421,8 @@ pub(crate) fn resolve_model_auth_facts_and_provider(
         let facts = ModelAuthFacts {
             byok: byok_from_lookup(&lookup),
             auth_scheme: match lookup {
-                ModelLookup::Loaded(Some(e)) => e.info().auth_scheme,
-                _ => AuthScheme::default(),
+                ModelLookup::Loaded(Some(e)) => Some(e.info().auth_scheme),
+                _ => None,
             },
             provider: match lookup {
                 ModelLookup::Loaded(Some(e)) => e.info().provider,
@@ -9346,9 +9418,120 @@ reasoning_effort = "low"
     }
     #[test]
     fn resolve_model_auth_facts_empty_model_id_is_unknown() {
+        let facts = resolve_model_auth_facts_and_provider("").0;
+        assert_eq!(facts.byok, ModelByok::Unknown);
+        assert_eq!(facts.auth_scheme, None);
+    }
+
+    #[test]
+    fn resolve_route_auth_scheme_preserves_gemini_and_opencode_go_routes() {
+        let gemini_chat_cfg = xai_grok_sampling_types::SamplingConfig {
+            base_url: crate::gemini_models::GEMINI_INTERACTIONS_API_BASE_URL.to_owned(),
+            model: "gemini-4-hydrogen".to_owned(),
+            max_completion_tokens: None,
+            temperature: None,
+            top_p: None,
+            api_backend: ApiBackend::GeminiInteractions,
+            provider: ModelProvider::Gemini,
+            extra_headers: Default::default(),
+            query_params: Default::default(),
+            env_http_headers: Default::default(),
+            context_window: NonZeroU64::new(1_048_576).unwrap(),
+            max_request_bytes: None,
+            reasoning_effort: None,
+            service_tier: None,
+            stream_tool_calls: None,
+        };
+        let mut active_gemini = SamplerConfig {
+            base_url: crate::gemini_models::GEMINI_INTERACTIONS_API_BASE_URL.to_owned(),
+            model: "gemini-4-hydrogen".to_owned(),
+            api_backend: ApiBackend::GeminiInteractions,
+            provider: ModelProvider::Gemini,
+            auth_scheme: AuthScheme::XGoogApiKey,
+            ..Default::default()
+        };
+        let empty_models = IndexMap::new();
+
+        // 1. Active route snapshot preserves XGoogApiKey even when disk & catalog are empty.
         assert_eq!(
-            resolve_model_auth_facts_and_provider("").0.byok,
-            ModelByok::Unknown
+            resolve_route_auth_scheme(&gemini_chat_cfg, Some(&active_gemini), &empty_models, None),
+            AuthScheme::XGoogApiKey,
+        );
+
+        // 2. Explicit Bearer override on a GeminiInteractions proxy is respected via active route.
+        active_gemini.auth_scheme = AuthScheme::Bearer;
+        assert_eq!(
+            resolve_route_auth_scheme(&gemini_chat_cfg, Some(&active_gemini), &empty_models, None),
+            AuthScheme::Bearer,
+        );
+
+        // 3. Stale active route (e.g. subagent after parent switched from xAI) falls back to live catalog.
+        let stale_xai = SamplerConfig {
+            base_url: "https://api.x.ai/v1".to_owned(),
+            model: "grok-4".to_owned(),
+            api_backend: ApiBackend::Responses,
+            provider: ModelProvider::Xai,
+            auth_scheme: AuthScheme::Bearer,
+            ..Default::default()
+        };
+        let mut live_models = IndexMap::new();
+        let mut gemini_entry = test_model_entry(
+            "gemini-4-hydrogen",
+            crate::gemini_models::GEMINI_INTERACTIONS_API_BASE_URL,
+            None,
+            None,
+            None,
+        );
+        gemini_entry.info.provider = ModelProvider::Gemini;
+        gemini_entry.info.api_backend = ApiBackend::GeminiInteractions;
+        gemini_entry.info.auth_scheme = AuthScheme::XGoogApiKey;
+        live_models.insert("gemini:gemini-4-hydrogen".to_owned(), gemini_entry);
+        assert_eq!(
+            resolve_route_auth_scheme(&gemini_chat_cfg, Some(&stale_xai), &live_models, None),
+            AuthScheme::XGoogApiKey,
+        );
+
+        // 4. Unlisted GeminiInteractions route defaults to XGoogApiKey rather than Bearer.
+        assert_eq!(
+            resolve_route_auth_scheme(&gemini_chat_cfg, Some(&stale_xai), &empty_models, None),
+            AuthScheme::XGoogApiKey,
+        );
+
+        // 5. Live OpenCode Go Messages route preserves XApiKey.
+        let opencode_cfg = xai_grok_sampling_types::SamplingConfig {
+            base_url: "https://opencode.ai/zen/go/v1".to_owned(),
+            model: "claude-sonnet-4-6".to_owned(),
+            api_backend: ApiBackend::Messages,
+            provider: ModelProvider::OpenCodeGo,
+            ..gemini_chat_cfg.clone()
+        };
+        let mut opencode_entry = test_model_entry(
+            "claude-sonnet-4-6",
+            "https://opencode.ai/zen/go/v1",
+            None,
+            None,
+            None,
+        );
+        opencode_entry.info.provider = ModelProvider::OpenCodeGo;
+        opencode_entry.info.api_backend = ApiBackend::Messages;
+        opencode_entry.info.auth_scheme = AuthScheme::XApiKey;
+        live_models.insert("opencode-go:claude-sonnet-4-6".to_owned(), opencode_entry);
+        assert_eq!(
+            resolve_route_auth_scheme(&opencode_cfg, Some(&stale_xai), &live_models, None),
+            AuthScheme::XApiKey,
+        );
+
+        // 6. Codex always enforces Bearer even if a stale disk override says XApiKey.
+        let codex_cfg = xai_grok_sampling_types::SamplingConfig {
+            base_url: "https://chatgpt.com/backend-api/codex".to_owned(),
+            model: "gpt-5.4".to_owned(),
+            api_backend: ApiBackend::Responses,
+            provider: ModelProvider::Codex,
+            ..gemini_chat_cfg
+        };
+        assert_eq!(
+            resolve_route_auth_scheme(&codex_cfg, None, &empty_models, Some(AuthScheme::XApiKey)),
+            AuthScheme::Bearer,
         );
     }
     #[test]

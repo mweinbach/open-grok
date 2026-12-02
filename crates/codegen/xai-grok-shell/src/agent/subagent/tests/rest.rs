@@ -2099,6 +2099,65 @@ async fn read_parent_sampling_config_fallback_resolves_compactions_remaining_fro
         );
 }
 #[tokio::test]
+async fn read_parent_sampling_config_preserves_gemini_x_goog_api_key_after_model_switch() {
+    let mut gemini = test_model_entry("gemini-4-hydrogen");
+    gemini.info.id = Some("gemini:gemini-4-hydrogen".to_string());
+    gemini.info.provider = xai_grok_sampling_types::ModelProvider::Gemini;
+    gemini.info.api_backend = xai_grok_sampling_types::ApiBackend::GeminiInteractions;
+    gemini.info.base_url = crate::gemini_models::GEMINI_INTERACTIONS_API_BASE_URL.to_string();
+    gemini.info.auth_scheme = xai_grok_sampler::AuthScheme::XGoogApiKey;
+
+    let mut models = indexmap::IndexMap::new();
+    models.insert("gemini:gemini-4-hydrogen".to_string(), gemini);
+
+    // Simulate a parent that spawned on xAI (`ctx.sampling_config` is still xAI/Bearer)
+    // and then switched its live `parent_chat_state` to Gemini Interactions.
+    let mut ctx = ctx_with_parent_chat_state(
+        "gemini:gemini-4-hydrogen",
+        "gemini-4-hydrogen",
+        "auto",
+        models,
+    );
+    ctx.sampling_config.provider = xai_grok_sampling_types::ModelProvider::Xai;
+    ctx.sampling_config.api_backend = xai_grok_sampling_types::ApiBackend::Responses;
+    ctx.sampling_config.base_url = "https://api.x.ai/v1".to_string();
+    ctx.sampling_config.auth_scheme = xai_grok_sampler::AuthScheme::Bearer;
+
+    let chat_state = ctx.parent_chat_state.as_ref().expect("parent chat state");
+    let mut live_cfg = chat_state
+        .get_sampling_config()
+        .await
+        .expect("parent chat state config");
+    live_cfg.provider = xai_grok_sampling_types::ModelProvider::Gemini;
+    live_cfg.api_backend = xai_grok_sampling_types::ApiBackend::GeminiInteractions;
+    live_cfg.base_url = crate::gemini_models::GEMINI_INTERACTIONS_API_BASE_URL.to_string();
+    live_cfg.model = "gemini-4-hydrogen".to_string();
+    chat_state.update_sampling_config(live_cfg);
+    chat_state.update_credentials(xai_chat_state::Credentials {
+        api_key: Some("AIza-parent-gemini-key".to_string()),
+        auth_type: xai_chat_state::AuthType::ApiKey,
+        ..Default::default()
+    });
+
+    let (config, model_id) = read_parent_sampling_config(&ctx).await;
+    assert_eq!(model_id.0.as_ref(), "gemini:gemini-4-hydrogen");
+    assert_eq!(
+        config.provider,
+        xai_grok_sampling_types::ModelProvider::Gemini
+    );
+    assert_eq!(
+        config.api_backend,
+        xai_grok_sampling_types::ApiBackend::GeminiInteractions
+    );
+    assert_eq!(
+        config.auth_scheme,
+        xai_grok_sampler::AuthScheme::XGoogApiKey,
+        "subagent inheriting a Gemini parent must keep x-goog-api-key auth scheme"
+    );
+    assert_eq!(config.api_key.as_deref(), Some("AIza-parent-gemini-key"));
+    assert!(config.bearer_resolver.is_none());
+}
+#[tokio::test]
 async fn xai_parent_to_codex_child_uses_only_codex_credentials() {
     use xai_grok_agent::config::ModelOverride;
     let mut ctx = ctx_with_toggle(HashMap::new());

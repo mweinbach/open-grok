@@ -1004,7 +1004,7 @@ async fn reconstruct_full_config_uses_chat_state_provider_for_remote_only_codex_
                     model_id: model,
                     facts: ModelAuthFacts {
                         byok: ModelByok::NotByok,
-                        auth_scheme: xai_grok_sampler::AuthScheme::XApiKey,
+                        auth_scheme: Some(xai_grok_sampler::AuthScheme::XApiKey),
                         // Simulate a disk resolver that cannot see the remote
                         // catalog entry and therefore falls back to xAI.
                         provider: xai_grok_sampling_types::ModelProvider::Xai,
@@ -1031,6 +1031,210 @@ async fn reconstruct_full_config_uses_chat_state_provider_for_remote_only_codex_
             assert!(
                 reconstructed.attribution_callback.is_none(),
                 "OpenAI tokens must not flow into xAI auth attribution"
+            );
+        })
+        .await;
+}
+
+/// Regression test: built-in Gemini models live in the live/curated
+/// `GeminiModelsCatalog`, not on disk in `config.toml`. Before the fix,
+/// `reconstruct_full_config()` read `auth_scheme` from disk-only
+/// `model_auth_facts`, which missed and fell back to `AuthScheme::Bearer`,
+/// sending `Authorization: Bearer <key>` instead of `x-goog-api-key: <key>` to
+/// `/v1/interactions` and causing an immediate 401 `Authentication required`.
+#[tokio::test(flavor = "current_thread")]
+async fn reconstruct_full_config_preserves_gemini_x_goog_api_key_and_sends_header() {
+    use axum::{Router, http::HeaderMap, response::IntoResponse, routing::post};
+    use std::sync::Mutex;
+
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let captured_headers: Arc<Mutex<Option<(Option<String>, Option<String>)>>> =
+                Arc::new(Mutex::new(None));
+            let captured_for_route = Arc::clone(&captured_headers);
+            let app = Router::new().route(
+                "/v1/interactions",
+                post(move |headers: HeaderMap| {
+                    let captured = Arc::clone(&captured_for_route);
+                    async move {
+                        let x_goog = headers
+                            .get("x-goog-api-key")
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_owned);
+                        let auth = headers
+                            .get("authorization")
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_owned);
+                        *captured.lock().expect("lock headers") = Some((x_goog, auth));
+                        (
+                            axum::http::StatusCode::OK,
+                            [("content-type", "text/event-stream")],
+                            "data: [DONE]\n\n",
+                        )
+                            .into_response()
+                    }
+                }),
+            );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind mock Gemini server");
+            let addr = listener.local_addr().expect("local addr");
+            let server = tokio::task::spawn_local(async move {
+                let _ = axum::serve(listener, app).await;
+            });
+            let base_url = format!("http://{addr}/v1");
+
+            let (actor, _rx) = make_actor_with_method_and_credentials(
+                None,
+                "xai.api_key",
+                xai_chat_state::AuthType::ApiKey,
+                "AIza-test-gemini-key".to_string(),
+            )
+            .await;
+
+            let mut chat_config = actor
+                .chat_state_handle
+                .get_sampling_config()
+                .await
+                .expect("test actor has sampling config");
+            chat_config.provider = xai_grok_sampling_types::ModelProvider::Gemini;
+            chat_config.api_backend = xai_grok_sampling_types::ApiBackend::GeminiInteractions;
+            chat_config.base_url = base_url.clone();
+            chat_config.model = "gemini-4-hydrogen".to_owned();
+            actor.chat_state_handle.update_sampling_config(chat_config);
+            actor
+                .rebuild_spec
+                .replace_active_sampling_config(xai_grok_sampler::SamplerConfig {
+                    api_key: Some("AIza-test-gemini-key".to_owned()),
+                    base_url: base_url.clone(),
+                    model: "gemini-4-hydrogen".to_owned(),
+                    api_backend: xai_grok_sampling_types::ApiBackend::GeminiInteractions,
+                    provider: xai_grok_sampling_types::ModelProvider::Gemini,
+                    auth_scheme: xai_grok_sampler::AuthScheme::XGoogApiKey,
+                    ..Default::default()
+                });
+            actor.invalidate_model_auth_memo();
+
+            let reconstructed = actor.reconstruct_full_config().await;
+            assert_eq!(
+                reconstructed.provider,
+                xai_grok_sampling_types::ModelProvider::Gemini
+            );
+            assert_eq!(
+                reconstructed.api_backend,
+                xai_grok_sampling_types::ApiBackend::GeminiInteractions
+            );
+            assert_eq!(
+                reconstructed.auth_scheme,
+                xai_grok_sampler::AuthScheme::XGoogApiKey,
+                "live Gemini Interactions route must preserve x-goog-api-key auth scheme"
+            );
+            assert_eq!(
+                reconstructed.api_key.as_deref(),
+                Some("AIza-test-gemini-key")
+            );
+            assert!(reconstructed.bearer_resolver.is_none());
+
+            let client =
+                xai_grok_sampler::SamplingClient::new(reconstructed).expect("build Gemini client");
+            assert_eq!(client.auth_info().auth_type, "x-goog-api-key");
+            let request = xai_grok_sampling_types::ConversationRequest {
+                items: vec![xai_grok_sampling_types::ConversationItem::user("ping")],
+                model: Some("gemini-4-hydrogen".to_owned()),
+                ..Default::default()
+            };
+            let _ = client
+                .create_gemini_interactions_stream(request)
+                .await
+                .expect("mock Gemini Interactions request succeeds");
+            server.abort();
+
+            let (x_goog, auth) = captured_headers
+                .lock()
+                .expect("lock headers")
+                .clone()
+                .expect("mock server received request");
+            assert_eq!(x_goog.as_deref(), Some("AIza-test-gemini-key"));
+            assert_eq!(
+                auth, None,
+                "native Gemini Interactions requests must not send Authorization: Bearer"
+            );
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn reconstruct_full_config_respects_bearer_override_and_opencode_go_x_api_key() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let (actor, _rx) = make_actor_with_method_and_credentials(
+                None,
+                "xai.api_key",
+                xai_chat_state::AuthType::ApiKey,
+                "proxy-secret".to_string(),
+            )
+            .await;
+
+            // Explicit Bearer override on a custom GeminiInteractions proxy must stay Bearer.
+            let mut chat_config = actor
+                .chat_state_handle
+                .get_sampling_config()
+                .await
+                .expect("test actor has sampling config");
+            chat_config.provider = xai_grok_sampling_types::ModelProvider::Custom;
+            chat_config.api_backend = xai_grok_sampling_types::ApiBackend::GeminiInteractions;
+            chat_config.base_url = "https://proxy.example.com/v1".to_owned();
+            chat_config.model = "gemini-4-hydrogen".to_owned();
+            actor.chat_state_handle.update_sampling_config(chat_config);
+            actor
+                .rebuild_spec
+                .replace_active_sampling_config(xai_grok_sampler::SamplerConfig {
+                    api_key: Some("proxy-secret".to_owned()),
+                    base_url: "https://proxy.example.com/v1".to_owned(),
+                    model: "gemini-4-hydrogen".to_owned(),
+                    api_backend: xai_grok_sampling_types::ApiBackend::GeminiInteractions,
+                    provider: xai_grok_sampling_types::ModelProvider::Custom,
+                    auth_scheme: xai_grok_sampler::AuthScheme::Bearer,
+                    ..Default::default()
+                });
+            actor.invalidate_model_auth_memo();
+
+            let reconstructed = actor.reconstruct_full_config().await;
+            assert_eq!(
+                reconstructed.auth_scheme,
+                xai_grok_sampler::AuthScheme::Bearer
+            );
+
+            // Live OpenCode Go Messages route must preserve XApiKey.
+            let mut opencode_cfg = actor
+                .chat_state_handle
+                .get_sampling_config()
+                .await
+                .expect("test actor has sampling config");
+            opencode_cfg.provider = xai_grok_sampling_types::ModelProvider::OpenCodeGo;
+            opencode_cfg.api_backend = xai_grok_sampling_types::ApiBackend::Messages;
+            opencode_cfg.base_url = "https://opencode.ai/zen/go/v1".to_owned();
+            opencode_cfg.model = "claude-sonnet-4-6".to_owned();
+            actor.chat_state_handle.update_sampling_config(opencode_cfg);
+            actor
+                .rebuild_spec
+                .replace_active_sampling_config(xai_grok_sampler::SamplerConfig {
+                    api_key: Some("opencode-secret".to_owned()),
+                    base_url: "https://opencode.ai/zen/go/v1".to_owned(),
+                    model: "claude-sonnet-4-6".to_owned(),
+                    api_backend: xai_grok_sampling_types::ApiBackend::Messages,
+                    provider: xai_grok_sampling_types::ModelProvider::OpenCodeGo,
+                    auth_scheme: xai_grok_sampler::AuthScheme::XApiKey,
+                    ..Default::default()
+                });
+            actor.invalidate_model_auth_memo();
+
+            let reconstructed = actor.reconstruct_full_config().await;
+            assert_eq!(
+                reconstructed.auth_scheme,
+                xai_grok_sampler::AuthScheme::XApiKey
             );
         })
         .await;

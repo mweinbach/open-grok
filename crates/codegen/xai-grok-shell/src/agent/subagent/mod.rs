@@ -1028,6 +1028,14 @@ async fn read_parent_sampling_config(
         if let Some(cfg) = chat_state.get_sampling_config().await {
             let creds = chat_state.get_credentials().await;
             let provider = cfg.provider;
+            let models = ctx.models_manager.models();
+            let auth_scheme = crate::agent::config::resolve_route_auth_scheme(
+                &cfg,
+                Some(&ctx.sampling_config),
+                &models,
+                crate::agent::config::try_resolve_model_credentials(&cfg.model, None)
+                    .map(|r| r.auth_scheme),
+            );
             let uses_session_token = creds.auth_type == xai_chat_state::AuthType::SessionToken;
             let mut extra_headers = cfg.extra_headers;
             crate::agent::config::inject_url_derived_headers(
@@ -1048,12 +1056,6 @@ async fn read_parent_sampling_config(
                     ),
                     (_, false) => None,
                 };
-            let auth_scheme = crate::agent::config::effective_auth_scheme(
-                provider,
-                crate::agent::config::try_resolve_model_credentials(&cfg.model, None)
-                    .map(|r| r.auth_scheme)
-                    .unwrap_or_default(),
-            );
             let profile = provider.profile();
             let inherited = xai_grok_sampler::SamplerConfig {
                 api_key: creds.api_key,

@@ -1115,8 +1115,14 @@ impl SessionActor {
         } else {
             creds.api_key
         };
-        let auth_scheme =
-            crate::agent::config::effective_auth_scheme(cfg.provider, model_facts.auth_scheme);
+        let active_sampling = self.rebuild_spec.active_sampling_config();
+        let models = self.models_manager.models();
+        let auth_scheme = crate::agent::config::resolve_route_auth_scheme(
+            &cfg,
+            Some(&active_sampling),
+            &models,
+            model_facts.auth_scheme,
+        );
         let mut extra_headers = cfg.extra_headers;
         crate::agent::config::inject_url_derived_headers(
             &mut extra_headers,
@@ -1172,7 +1178,6 @@ impl SessionActor {
         // shares its wire model slug with a different catalog entry. Re-resolving
         // by cfg.model here would restore that other entry's Lite/tool flags.
         // Model/settings switches replace this snapshot together with the agent.
-        let active_sampling = self.rebuild_spec.active_sampling_config();
         let use_responses_lite = active_sampling.uses_responses_lite();
         let experimental_supported_tools = active_sampling.experimental_supported_tools.clone();
         let stream_tool_calls = crate::agent::config::resolve_stream_tool_calls_inject(
@@ -1250,10 +1255,7 @@ impl SessionActor {
                 None
             },
             supports_backend_search: self.supports_backend_search.get(),
-            supports_standalone_web_search: self
-                .rebuild_spec
-                .active_sampling_config()
-                .supports_standalone_web_search,
+            supports_standalone_web_search: active_sampling.supports_standalone_web_search,
             codex_multi_agent_v2,
             codex_model,
             use_responses_lite,
