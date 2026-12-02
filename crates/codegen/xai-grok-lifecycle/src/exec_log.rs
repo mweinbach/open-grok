@@ -99,6 +99,16 @@ impl ExecLog {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn is_finished(&self) -> bool {
+        self.is_finished.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn has_open_sink(&self) -> bool {
+        self.sink.lock().await.is_some()
+    }
+
     pub(crate) async fn append(&self, bytes: &[u8]) {
         let mut guard = self.sink.lock().await;
         if self.is_finished.load(Ordering::Acquire) {

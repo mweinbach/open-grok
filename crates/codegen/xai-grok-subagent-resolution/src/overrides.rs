@@ -74,11 +74,23 @@ pub fn resolve_effective_overrides(
         .clone()
         .or_else(|| role.and_then(|r| r.reasoning_effort.clone()));
 
-    // ── Capability mode resolution ───────────────────────────────
+    // ── Capability mode resolution (fail-closed on invalid config) ──
+    let mut config_errors = Vec::new();
     let role_capability_mode = role.and_then(|r| {
-        r.default_capability_mode
-            .as_deref()
-            .and_then(parse_enum_from_str::<SubagentCapabilityMode>)
+        let raw = r.default_capability_mode.as_deref()?;
+        match parse_enum_from_str::<SubagentCapabilityMode>(raw) {
+            Some(mode) => Some(mode),
+            None => {
+                tracing::warn!(
+                    value = raw,
+                    "Invalid role default_capability_mode; failing closed to read-only"
+                );
+                config_errors.push(format!(
+                    "invalid role default_capability_mode \"{raw}\" (expected one of: read-only, read-write, execute, all)"
+                ));
+                Some(SubagentCapabilityMode::ReadOnly)
+            }
+        }
     });
     let capability_mode =
         intersect_capability_modes(overrides.capability_mode, role_capability_mode);
@@ -129,15 +141,46 @@ pub fn resolve_effective_overrides(
         }
     });
 
-    // ── Isolation resolution ─────────────────────────────────────
+    // ── Isolation resolution (fail-closed on invalid config) ─────
+    let parsed_role_isolation = role.and_then(|r| {
+        let raw = r.default_isolation.as_deref()?;
+        match parse_enum_from_str::<SubagentIsolationMode>(raw) {
+            Some(mode) => Some(mode),
+            None => {
+                tracing::warn!(
+                    value = raw,
+                    "Invalid role default_isolation; failing closed to worktree"
+                );
+                config_errors.push(format!(
+                    "invalid role default_isolation \"{raw}\" (expected one of: none, worktree)"
+                ));
+                Some(SubagentIsolationMode::Worktree)
+            }
+        }
+    });
+    let parsed_persona_isolation = resolved_persona.and_then(|p| {
+        let raw = p.default_isolation.as_deref()?;
+        match parse_enum_from_str::<SubagentIsolationMode>(raw) {
+            Some(mode) => Some(mode),
+            None => {
+                tracing::warn!(
+                    value = raw,
+                    "Invalid persona default_isolation; failing closed to worktree"
+                );
+                config_errors.push(format!(
+                    "invalid persona default_isolation \"{raw}\" (expected one of: none, worktree)"
+                ));
+                Some(SubagentIsolationMode::Worktree)
+            }
+        }
+    });
     let isolation = overrides
         .isolation
-        .or_else(|| {
-            role.and_then(|r| r.default_isolation.as_deref())
-                .or_else(|| resolved_persona.and_then(|p| p.default_isolation.as_deref()))
-                .and_then(parse_enum_from_str::<SubagentIsolationMode>)
-        })
+        .or(parsed_role_isolation)
+        .or(parsed_persona_isolation)
         .unwrap_or(SubagentIsolationMode::None);
+
+    let config_error = (!config_errors.is_empty()).then(|| config_errors.join("; "));
 
     EffectiveRuntimeConfig {
         model,
@@ -149,6 +192,7 @@ pub fn resolve_effective_overrides(
         role_prompt_warning,
         role_name,
         persona_error,
+        config_error,
         isolation,
     }
 }
@@ -344,15 +388,84 @@ mod tests {
     }
 
     #[test]
-    fn invalid_role_capability_mode_falls_through() {
+    fn invalid_role_capability_mode_fails_closed_to_read_only_with_error() {
         let overrides = make_overrides(None, None, None, None, None);
+        let role = SubagentRole {
+            default_capability_mode: Some("readonly-invalid".into()),
+            ..Default::default()
+        };
+        let result =
+            resolve_effective_overrides(&overrides, Some(&role), &empty_personas(), None, None);
+        assert_eq!(
+            result.capability_mode,
+            Some(SubagentCapabilityMode::ReadOnly)
+        );
+        assert!(
+            result
+                .config_error
+                .as_deref()
+                .is_some_and(|e| e.contains("default_capability_mode")),
+            "expected config_error for invalid default_capability_mode, got {:?}",
+            result.config_error
+        );
+    }
+
+    #[test]
+    fn invalid_role_capability_mode_clamps_explicit_all_to_read_only() {
+        let overrides = make_overrides(None, None, Some(SubagentCapabilityMode::All), None, None);
         let role = SubagentRole {
             default_capability_mode: Some("bogus".into()),
             ..Default::default()
         };
         let result =
             resolve_effective_overrides(&overrides, Some(&role), &empty_personas(), None, None);
-        assert!(result.capability_mode.is_none());
+        assert_eq!(
+            result.capability_mode,
+            Some(SubagentCapabilityMode::ReadOnly)
+        );
+        assert!(result.config_error.is_some());
+    }
+
+    #[test]
+    fn invalid_role_isolation_fails_closed_to_worktree_with_error() {
+        let overrides = make_overrides(None, None, None, None, None);
+        let role = SubagentRole {
+            default_isolation: Some("git-worktree".into()),
+            ..Default::default()
+        };
+        let result =
+            resolve_effective_overrides(&overrides, Some(&role), &empty_personas(), None, None);
+        assert_eq!(result.isolation, SubagentIsolationMode::Worktree);
+        assert!(
+            result
+                .config_error
+                .as_deref()
+                .is_some_and(|e| e.contains("default_isolation")),
+            "expected config_error for invalid default_isolation, got {:?}",
+            result.config_error
+        );
+    }
+
+    #[test]
+    fn invalid_persona_isolation_fails_closed_to_worktree_with_error() {
+        let overrides = make_overrides(None, Some("p"), None, None, None);
+        let mut personas = HashMap::new();
+        personas.insert(
+            "p".to_string(),
+            SubagentPersona {
+                instructions: Some("test".into()),
+                default_isolation: Some("sandbox".into()),
+                ..Default::default()
+            },
+        );
+        let result = resolve_effective_overrides(&overrides, None, &personas, None, None);
+        assert_eq!(result.isolation, SubagentIsolationMode::Worktree);
+        assert!(
+            result
+                .config_error
+                .as_deref()
+                .is_some_and(|e| e.contains("default_isolation"))
+        );
     }
 
     // ── Reasoning effort precedence ──────────────────────────────

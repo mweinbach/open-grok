@@ -86,6 +86,12 @@ impl ManagedMcpState {
         self.gateway_tool_cache = GatewayToolCatalogCache::NotFetched;
         self.gateway_tool_fetch_notify.notify_waiters();
     }
+
+    pub fn invalidate_gateway_tool_cache(&mut self) {
+        self.gateway_tool_epoch = self.gateway_tool_epoch.wrapping_add(1);
+        self.gateway_tool_cache = GatewayToolCatalogCache::NotFetched;
+        self.gateway_tool_fetch_notify.notify_waiters();
+    }
 }
 
 pub type ManagedMcpStateHandle = Arc<tokio::sync::Mutex<ManagedMcpState>>;
@@ -301,10 +307,50 @@ pub async fn fetch_gateway_tool_catalog(
 }
 
 /// Invalidate only the gateway tool catalog so the next gateway-aware caller
-/// refetches `/v1/mcp/tools/list`.
+/// refetches `/v1/mcp/tools/list`. Bumps the fetch epoch and wakes any waiters
+/// parked on an in-flight fetch so they never strand or accept stale results.
 pub async fn invalidate_gateway_tool_cache(handle: &ManagedMcpStateHandle) {
-    let mut state = handle.lock().await;
-    state.gateway_tool_cache = GatewayToolCatalogCache::NotFetched;
+    handle.lock().await.invalidate_gateway_tool_cache();
+}
+
+/// RAII guard that rolls back `GatewayToolCatalogCache::Fetching(epoch)` to
+/// `NotFetched` and notifies waiters if the fetch future is dropped/cancelled
+/// before completing.
+struct GatewayFetchGuard {
+    handle: ManagedMcpStateHandle,
+    epoch: u64,
+    completed: bool,
+}
+
+impl GatewayFetchGuard {
+    fn new(handle: ManagedMcpStateHandle, epoch: u64) -> Self {
+        Self {
+            handle,
+            epoch,
+            completed: false,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.completed = true;
+    }
+}
+
+impl Drop for GatewayFetchGuard {
+    fn drop(&mut self) {
+        if self.completed {
+            return;
+        }
+        if let Ok(mut state) = self.handle.try_lock() {
+            state.fail_gateway_tool_fetch(self.epoch);
+        } else if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            let handle = self.handle.clone();
+            let epoch = self.epoch;
+            rt.spawn(async move {
+                handle.lock().await.fail_gateway_tool_fetch(epoch);
+            });
+        }
+    }
 }
 
 /// Fetch-or-wait for the managed MCP gateway tool catalog.
@@ -312,7 +358,7 @@ pub async fn invalidate_gateway_tool_cache(handle: &ManagedMcpStateHandle) {
 /// Returns `Some(catalog)` for either a cached catalog or a successful fresh
 /// fetch, including a genuine empty catalog. Returns `None` when gateway tools
 /// are disabled by the caller, auth is unavailable, or the fetch failed. Failed
-/// fetches roll back to `NotFetched`, so a later caller can retry.
+/// or cancelled fetches roll back to `NotFetched`, so a later caller can retry.
 pub async fn get_or_fetch_gateway_tool_catalog(
     handle: &ManagedMcpStateHandle,
     proxy_url: &str,
@@ -342,6 +388,8 @@ pub async fn get_or_fetch_gateway_tool_catalog(
         }
     };
 
+    let mut fetch_guard = GatewayFetchGuard::new(handle.clone(), fetch_epoch);
+
     let result = match auth_key {
         Some(key) => fetch_gateway_tool_catalog(proxy_url, key).await,
         None => Err(ManagedMcpFetchError::NoAuth),
@@ -353,6 +401,7 @@ pub async fn get_or_fetch_gateway_tool_catalog(
                 .lock()
                 .await
                 .complete_gateway_tool_fetch(fetch_epoch, catalog.clone());
+            fetch_guard.disarm();
             committed.then_some(catalog)
         }
         Err(e) => {
@@ -361,6 +410,7 @@ pub async fn get_or_fetch_gateway_tool_catalog(
                 "Managed MCP gateway tool fetch failed; leaving cache unpopulated for retry"
             );
             handle.lock().await.fail_gateway_tool_fetch(fetch_epoch);
+            fetch_guard.disarm();
             None
         }
     }
@@ -701,5 +751,114 @@ mod tests {
         );
         assert_eq!(2, calls.load(std::sync::atomic::Ordering::SeqCst));
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn cancelled_gateway_tool_fetch_resets_state_and_wakes_waiters() {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let first_entered = Arc::new(tokio::sync::Notify::new());
+        let first_gate = Arc::new(tokio::sync::Notify::new());
+
+        let app_calls = calls.clone();
+        let app_entered = first_entered.clone();
+        let app_gate = first_gate.clone();
+        let app = axum::Router::new().route(
+            "/mcp/tools/list",
+            axum::routing::get(move || {
+                let n = app_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let entered = app_entered.clone();
+                let gate = app_gate.clone();
+                async move {
+                    if n == 0 {
+                        entered.notify_waiters();
+                        gate.notified().await;
+                    }
+                    axum::Json(serde_json::json!({
+                        "tools": [],
+                        "total_tools": 0,
+                        "connectors_needing_reauth": []
+                    }))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let handle = ManagedMcpStateHandle::default();
+        handle.lock().await.enable_gateway_tools();
+
+        let h1 = handle.clone();
+        let u1 = base_url.clone();
+        let first = tokio::spawn(async move {
+            get_or_fetch_gateway_tool_catalog(&h1, &u1, Some("token")).await
+        });
+
+        first_entered.notified().await;
+
+        let h2 = handle.clone();
+        let u2 = base_url.clone();
+        let waiter = tokio::spawn(async move {
+            get_or_fetch_gateway_tool_catalog(&h2, &u2, Some("token")).await
+        });
+        tokio::task::yield_now().await;
+
+        // Abort the first fetch while it is suspended on HTTP I/O.
+        first.abort();
+        let _ = first.await;
+
+        // Waiter must wake, retry the fetch, and complete rather than deadlock.
+        let catalog = tokio::time::timeout(std::time::Duration::from_secs(2), waiter)
+            .await
+            .expect("waiter must not deadlock after fetcher cancellation")
+            .expect("waiter task should not panic");
+        assert!(catalog.is_some());
+        assert_eq!(2, calls.load(std::sync::atomic::Ordering::SeqCst));
+
+        first_gate.notify_waiters();
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn invalidate_gateway_tool_cache_bumps_epoch_and_wakes_waiters() {
+        let handle = ManagedMcpStateHandle::default();
+        let (old_epoch, registered) = {
+            let mut state = handle.lock().await;
+            state.enable_gateway_tools();
+            let epoch = state.start_gateway_tool_fetch().unwrap();
+            (
+                epoch,
+                state.gateway_tool_fetch_notify.clone().notified_owned(),
+            )
+        };
+
+        invalidate_gateway_tool_cache(&handle).await;
+
+        tokio::time::timeout(std::time::Duration::from_secs(1), registered)
+            .await
+            .expect("invalidation must wake waiters parked on Fetching");
+
+        let mut state = handle.lock().await;
+        assert_ne!(state.gateway_tool_epoch, old_epoch);
+        assert!(matches!(
+            state.gateway_tool_cache,
+            GatewayToolCatalogCache::NotFetched
+        ));
+        let committed = state.complete_gateway_tool_fetch(
+            old_epoch,
+            GatewayToolCatalog {
+                tools: vec![],
+                total_tools: 0,
+                connectors_needing_reauth: vec![],
+            },
+        );
+        assert!(
+            !committed,
+            "stale fetch from pre-invalidation epoch must not commit"
+        );
+        assert!(matches!(
+            state.gateway_tool_cache,
+            GatewayToolCatalogCache::NotFetched
+        ));
     }
 }

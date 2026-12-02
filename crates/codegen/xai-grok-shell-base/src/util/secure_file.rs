@@ -23,18 +23,67 @@
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 #[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
-/// Creates or opens a file with secure permissions (owner read/write only).
+static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn reject_existing_symlink(path: &Path) -> io::Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("refusing to follow symlink at {}", path.display()),
+        )),
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+fn create_unique_secure_temp(parent: &Path, target: &Path) -> io::Result<(PathBuf, File)> {
+    let base_name = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("secure");
+    let pid = std::process::id();
+
+    for _ in 0..64 {
+        let seq = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let tmp_name = format!(".{base_name}.tmp.{pid}.{seq}");
+        let tmp_path = parent.join(tmp_name);
+
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        }
+
+        match options.open(&tmp_path) {
+            Ok(file) => return Ok((tmp_path, file)),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "failed to allocate unique temporary file for secure write",
+    ))
+}
+
+/// Atomically writes `contents` to `path` with owner-only permissions.
 ///
-/// On Unix, this sets mode 0o600. On Windows, this restricts the file's ACL
-/// to grant access only to the current user.
+/// Refuses symlinks at `path`, writes into a fresh `0o600` (or Windows
+/// owner-ACL) temporary file in the same directory so secret bytes are never
+/// written to a loosely-permissioned file, syncs to disk, and renames into
+/// place.
 ///
 /// # Arguments
-/// * `path` - The path to the file to create/open
+/// * `path` - The path to the file to create/replace
 /// * `contents` - The data to write to the file
 ///
 /// # Returns
@@ -48,47 +97,102 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 /// write_secure_file("/path/to/auth.json", token.as_bytes())?;
 /// ```
 pub fn write_secure_file(path: &Path, contents: &[u8]) -> io::Result<()> {
-    // Ensure parent directory exists
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
+    // Refuse to follow or clobber a symlink target.
+    reject_existing_symlink(path)?;
+
+    // Ensure parent directory exists.
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => {
+            std::fs::create_dir_all(p)?;
+            p
+        }
+        _ => Path::new("."),
+    };
+
+    // Create a fresh owner-only temporary file in the same directory so secret
+    // bytes are never written to an existing loosely-permissioned inode.
+    let (tmp_path, mut tmp_file) = create_unique_secure_temp(parent, path)?;
+
+    let write_res = (|| -> io::Result<()> {
+        #[cfg(unix)]
+        {
+            let perms = std::fs::Permissions::from_mode(0o600);
+            tmp_file.set_permissions(perms)?;
+        }
+        #[cfg(windows)]
+        {
+            set_windows_secure_permissions(&tmp_path)?;
+        }
+        tmp_file.write_all(contents)?;
+        tmp_file.flush()?;
+        tmp_file.sync_all()?;
+        Ok(())
+    })();
+
+    drop(tmp_file);
+
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e);
     }
 
-    // Create the file with secure permissions
-    let mut file = open_secure_file(path)?;
-    file.write_all(contents)?;
-    file.flush()?;
+    // Re-check symlink immediately before publishing; even if a race occurred,
+    // POSIX rename replaces the link entry itself rather than writing through it.
+    if let Err(e) = reject_existing_symlink(path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e);
+    }
 
-    // Re-assert owner-only bits: `OpenOptions::mode` only applies on create,
-    // so an existing world-readable file would otherwise keep open perms.
-    ensure_owner_only_permissions(path)?;
+    if let Err(e) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e);
+    }
 
     Ok(())
 }
 
-/// Opens a file for writing with secure permissions set during creation (Unix)
-/// or prepares it for permission setting after creation (Windows).
+/// Opens a file for writing with secure permissions enforced before returning
+/// and without following symlinks on Unix (`O_NOFOLLOW`).
 ///
-/// Callers that write secret material should also call
-/// [`ensure_owner_only_permissions`] after the write (or use
-/// [`write_secure_file`]), because `mode(0o600)` only applies when the file
-/// is newly created — not when truncating an existing path.
+/// Prefer [`write_secure_file`] when writing complete secret payloads so that
+/// replacement is atomic and never mutates a pre-existing loose inode in place.
 pub fn open_secure_file(path: &Path) -> io::Result<File> {
+    reject_existing_symlink(path)?;
+
     let mut options = OpenOptions::new();
     options.truncate(true).write(true).create(true);
 
     #[cfg(unix)]
     {
-        // Set file mode to 0o600 (owner read/write only) during creation
-        options.mode(0o600);
+        // Set file mode to 0o600 during creation and refuse symlinks.
+        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
     }
 
-    options.open(path)
+    let file = options.open(path)?;
+
+    // Enforce owner-only permissions on the opened descriptor before returning
+    // (on Unix `OpenOptions::mode` is ignored when opening an existing file).
+    #[cfg(unix)]
+    {
+        let mode = file.metadata()?.permissions().mode();
+        if mode & 0o777 != 0o600 {
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        }
+    }
+    #[cfg(windows)]
+    {
+        set_windows_secure_permissions(path)?;
+    }
+
+    Ok(file)
 }
 
 /// Ensure `path` is owner-read/write only (Unix `0o600` / Windows user ACL).
 ///
-/// Best-effort on missing files (`NotFound` is ignored). Other errors
-/// propagate so callers can fail closed when tightening a secret store.
+/// Best-effort on missing files (`NotFound` is ignored). Refuses symlinks so
+/// callers never tighten permissions on an attacker-controlled symlink target.
+/// Other errors propagate so callers can fail closed when tightening a secret
+/// store.
 ///
 /// Use on **load** of credential files so a hand-copied or restored
 /// world-readable `auth.json` is tightened before the process continues.
@@ -103,17 +207,24 @@ pub fn ensure_owner_only_permissions(path: &Path) -> io::Result<()> {
 fn ensure_owner_only_permissions_inner(path: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {
-        let metadata = std::fs::metadata(path)?;
+        // Open with O_NOFOLLOW so symlinks are refused atomically and tighten
+        // via fchmod (`File::set_permissions`) to eliminate path-swap TOCTOU.
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(path)?;
+        let metadata = file.metadata()?;
         let mode = metadata.permissions().mode();
         if mode & 0o777 != 0o600 {
             let mut perms = metadata.permissions();
             perms.set_mode(0o600);
-            std::fs::set_permissions(path, perms)?;
+            file.set_permissions(perms)?;
         }
         Ok(())
     }
     #[cfg(windows)]
     {
+        reject_existing_symlink(path)?;
         set_windows_secure_permissions(path)
     }
     #[cfg(not(any(unix, windows)))]
@@ -292,18 +403,66 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn write_secure_file_tightens_existing_world_readable_file() {
+        use std::os::unix::fs::MetadataExt;
+
         let temp_dir = tempfile::tempdir().unwrap();
         let file_path = temp_dir.path().join("existing.txt");
         fs::write(&file_path, b"old").unwrap();
         let mut loose = fs::metadata(&file_path).unwrap().permissions();
         loose.set_mode(0o666);
         fs::set_permissions(&file_path, loose).unwrap();
+        let old_ino = fs::metadata(&file_path).unwrap().ino();
 
         write_secure_file(&file_path, b"new secret").unwrap();
-        assert_eq!(
-            fs::metadata(&file_path).unwrap().permissions().mode() & 0o777,
-            0o600
+        let new_meta = fs::metadata(&file_path).unwrap();
+        assert_eq!(new_meta.permissions().mode() & 0o777, 0o600);
+        assert_ne!(
+            new_meta.ino(),
+            old_ino,
+            "atomic temp+rename must replace the loosely-permissioned inode rather than writing secret bytes into it"
         );
         assert_eq!(fs::read_to_string(&file_path).unwrap(), "new secret");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_secure_file_refuses_symlink() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let target = temp_dir.path().join("target.txt");
+        let link = temp_dir.path().join("link.txt");
+        fs::write(&target, b"original").unwrap();
+        let mut loose = fs::metadata(&target).unwrap().permissions();
+        loose.set_mode(0o644);
+        fs::set_permissions(&target, loose).unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        let err = write_secure_file(&link, b"secret").unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(fs::read_to_string(&target).unwrap(), "original");
+        assert_eq!(
+            fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_secure_file_and_ensure_owner_only_refuse_symlink() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let target = temp_dir.path().join("target.txt");
+        let link = temp_dir.path().join("link.txt");
+        fs::write(&target, b"original").unwrap();
+        let mut loose = fs::metadata(&target).unwrap().permissions();
+        loose.set_mode(0o644);
+        fs::set_permissions(&target, loose).unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        assert!(open_secure_file(&link).is_err());
+        assert!(ensure_owner_only_permissions(&link).is_err());
+        assert_eq!(fs::read_to_string(&target).unwrap(), "original");
+        assert_eq!(
+            fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
     }
 }

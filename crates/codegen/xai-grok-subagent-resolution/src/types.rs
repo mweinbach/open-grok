@@ -41,6 +41,9 @@ pub struct EffectiveRuntimeConfig {
     /// Error from persona resolution (file unreadable, not found, empty).
     /// Unlike role prompts, persona errors are fatal: spawn is aborted.
     pub persona_error: Option<String>,
+    /// Validation error from invalid role/persona capability or isolation settings.
+    /// Fail-closed: callers should abort the spawn when this is `Some`.
+    pub config_error: Option<String>,
     /// Isolation mode for the child execution environment.
     pub isolation: xai_tool_types::SubagentIsolationMode,
 }

@@ -137,6 +137,23 @@ impl LifecycleBroker {
         let has_exec = table
             .iter()
             .any(|entry| matches!(entry.kind, HandlerKind::Exec(_)));
+        // RAII guard ensures `finish_trigger()` runs even if this future is
+        // cancelled mid-`fan_out` (e.g., when an HTTP client disconnects).
+        struct ExecLogTriggerGuard<'a> {
+            exec_log: &'a ExecLog,
+            active: bool,
+        }
+        impl Drop for ExecLogTriggerGuard<'_> {
+            fn drop(&mut self) {
+                if self.active {
+                    self.exec_log.finish_trigger();
+                }
+            }
+        }
+        let exec_log_guard = ExecLogTriggerGuard {
+            exec_log: &self.inner.exec_log,
+            active: has_exec,
+        };
         if has_exec {
             self.inner.exec_log.start_trigger(deadline).await;
         }
@@ -145,9 +162,7 @@ impl LifecycleBroker {
             processes: self.inner.processes.clone(),
         };
         let handlers = fan_out(table, &event, &ctx).await;
-        if has_exec {
-            self.inner.exec_log.finish_trigger();
-        }
+        drop(exec_log_guard);
         let report = TriggerReport {
             verdict: verdict(&handlers),
             elapsed: received.elapsed(),
@@ -185,5 +200,100 @@ impl LifecycleBroker {
 
     pub(crate) fn registry(&self) -> &HandlerRegistry {
         &self.inner.registry
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::event::{Disk, HandlerFuture, HandlerOutcome};
+    use crate::exec_spec::ExecSpec;
+    use crate::token::ReasonToken;
+    use crate::wire::{HandlerSpecWire, WIRE_VERSION};
+
+    struct BlockingBuiltin {
+        entered: Arc<tokio::sync::Notify>,
+    }
+
+    impl PreStopHandler for BlockingBuiltin {
+        fn pre_stop<'a>(&'a self, _event: &'a PreStopEvent) -> HandlerFuture<'a> {
+            Box::pin(async move {
+                self.entered.notify_waiters();
+                std::future::pending::<()>().await;
+                HandlerOutcome::Ok
+            })
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn trigger_cancellation_closes_exec_log_sink() {
+        let dir = crate::test_support::private_tempdir();
+        let broker = LifecycleBroker::with_boot_id(
+            LifecycleConfig {
+                image_dir: dir.path().join("images"),
+                state_dir: None,
+                exec_log: dir.path().join("exec.log"),
+            },
+            None,
+        );
+        let entered = Arc::new(tokio::sync::Notify::new());
+        broker
+            .register_builtin(
+                HandlerName::try_from("blocker").unwrap(),
+                Arc::new(BlockingBuiltin {
+                    entered: entered.clone(),
+                }),
+            )
+            .unwrap();
+        broker
+            .registry()
+            .put(
+                HandlerName::try_from("exec-handler").unwrap(),
+                ExecSpec::from_wire(HandlerSpecWire {
+                    v: WIRE_VERSION,
+                    argv: vec!["/bin/true".into()],
+                    timeout_ms: None,
+                })
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        let broker_for_task = broker.clone();
+        let trigger_task = tokio::spawn(async move {
+            broker_for_task
+                .trigger(
+                    TriggerRequest {
+                        reason: ReasonToken::try_from("test_cancel").unwrap(),
+                        disk: Disk::Kept,
+                        budget: Duration::from_secs(30),
+                    },
+                    Instant::now(),
+                )
+                .await
+        });
+
+        entered.notified().await;
+        assert!(
+            !broker.inner.exec_log.is_finished(),
+            "exec log should be active during fan_out"
+        );
+        assert!(
+            broker.inner.exec_log.has_open_sink().await,
+            "exec log sink should be open during fan_out"
+        );
+
+        trigger_task.abort();
+        let _ = trigger_task.await;
+
+        assert!(
+            broker.inner.exec_log.is_finished(),
+            "dropping Broker::trigger must call finish_trigger()"
+        );
+        assert!(
+            !broker.inner.exec_log.has_open_sink().await,
+            "dropping Broker::trigger must close the ExecLog sink"
+        );
     }
 }
