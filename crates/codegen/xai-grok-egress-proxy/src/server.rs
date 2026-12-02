@@ -10,6 +10,9 @@ use crate::metrics::ProxyOutcome;
 use crate::request::{ParsedRequest, read_head};
 use crate::{ProxyIo, ProxyState, ShutdownMode};
 
+const OVERLOAD_WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+const MAX_CONCURRENT_OVERLOAD_RESPONSES: usize = 64;
+
 pub(crate) async fn serve(
     listener: TcpListener,
     state: Arc<ProxyState>,
@@ -17,6 +20,7 @@ pub(crate) async fn serve(
     mut shutdown: mpsc::Receiver<ShutdownMode>,
 ) {
     let semaphore = Arc::new(Semaphore::new(state.options.max_connections));
+    let overload_semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_OVERLOAD_RESPONSES));
     let mut tasks = JoinSet::new();
     #[cfg(test)]
     observe_tasks(&tasks, &task_observer);
@@ -29,13 +33,14 @@ pub(crate) async fn serve(
                 observe_tasks(&tasks, &task_observer);
             }
             accepted = listener.accept() => {
-                let Ok((mut stream, peer)) = accepted else { break ShutdownMode::Abort };
+                let Ok((stream, peer)) = accepted else { break ShutdownMode::Abort };
                 if !peer.ip().is_loopback() {
                     continue;
                 }
-                let Some(permit) = admit_connection(&semaphore, &state, &mut stream).await else {
+                let Some(permit) = admit_connection(&semaphore, &overload_semaphore, &state, stream) else {
                     continue;
                 };
+                let (permit, mut stream) = permit;
                 let state = state.clone();
                 tasks.spawn(async move {
                     let _permit = permit;
@@ -49,8 +54,9 @@ pub(crate) async fn serve(
     drop(listener);
     // Fail closed before anything is waited for: every parked connection answers itself with a
     // deny, and the decider withdraws what it raised for them, so a drain never waits out a hold
-    state.stopping.send_replace(true);
-    state.decider.stopping();
+    if !state.stopping.send_replace(true) {
+        state.decider.stopping();
+    }
     if matches!(mode, ShutdownMode::Abort) {
         tasks.shutdown().await;
         #[cfg(test)]
@@ -63,17 +69,29 @@ pub(crate) async fn serve(
     }
 }
 
-async fn admit_connection<S: ProxyIo>(
+fn admit_connection<S: ProxyIo + Send + 'static>(
     semaphore: &Arc<Semaphore>,
+    overload_semaphore: &Arc<Semaphore>,
     state: &ProxyState,
-    stream: &mut S,
-) -> Option<OwnedSemaphorePermit> {
+    mut stream: S,
+) -> Option<(OwnedSemaphorePermit, S)> {
     match semaphore.clone().try_acquire_owned() {
-        Ok(permit) => Some(permit),
+        Ok(permit) => Some((permit, stream)),
         Err(_) => {
             state.metrics.record(ProxyOutcome::Overloaded);
-            // The client may already be gone; there is nothing further to do with the failure.
-            let _ = write_error(stream, &ProxyError::Overloaded).await;
+            // Never await write_error inline on the accept loop: a stalled local
+            // client would block all subsequent accepts. Spawn with a bounded
+            // timeout and concurrency cap instead.
+            if let Ok(overload_permit) = overload_semaphore.clone().try_acquire_owned() {
+                tokio::spawn(async move {
+                    let _permit = overload_permit;
+                    let _ = tokio::time::timeout(
+                        OVERLOAD_WRITE_TIMEOUT,
+                        write_error(&mut stream, &ProxyError::Overloaded),
+                    )
+                    .await;
+                });
+            }
             None
         }
     }

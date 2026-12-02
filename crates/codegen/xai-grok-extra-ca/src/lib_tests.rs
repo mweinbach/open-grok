@@ -14,8 +14,36 @@ fn extra_bundle_precedence_and_explicit_disable() {
         select_bundle(Some("".into()), Some("system.pem".into())),
         None
     );
+    assert_eq!(
+        select_bundle(Some("   ".into()), Some("system.pem".into())),
+        None
+    );
     assert_eq!(select_bundle(None, Some("".into())), None);
+    assert_eq!(select_bundle(None, Some(" \t ".into())), None);
     assert_eq!(select_bundle(None, None), None);
+}
+
+#[test]
+fn empty_or_disabled_env_preserves_native_roots() {
+    assert!(should_load_native_certs(None, None));
+    assert!(should_load_native_certs(None, Some("".into())));
+    assert!(should_load_native_certs(None, Some("   ".into())));
+    assert!(should_load_native_certs(
+        Some("".into()),
+        Some("/etc/ssl/cert.pem".into())
+    ));
+    assert!(should_load_native_certs(
+        Some("   ".into()),
+        Some("/etc/ssl/cert.pem".into())
+    ));
+    assert!(should_load_native_certs(
+        Some("/extra/ca.pem".into()),
+        Some("/etc/ssl/cert.pem".into())
+    ));
+    assert!(!should_load_native_certs(
+        None,
+        Some("/etc/ssl/cert.pem".into())
+    ));
 }
 
 #[test]

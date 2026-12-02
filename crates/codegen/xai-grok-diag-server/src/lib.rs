@@ -347,7 +347,7 @@ async fn logs(State(ctx): State<DiagContext>, Query(query): Query<LogsQuery>) ->
     match tokio::task::spawn_blocking(move || tail_file(&path, tail)).await {
         Ok(Ok(bytes)) => (
             [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
-            String::from_utf8_lossy(&bytes).into_owned(),
+            redact_log_secrets(&String::from_utf8_lossy(&bytes)),
         )
             .into_response(),
         Ok(Err(e)) if e.kind() == io::ErrorKind::NotFound => StatusCode::NOT_FOUND.into_response(),
@@ -361,6 +361,241 @@ async fn logs(State(ctx): State<DiagContext>, Query(query): Query<LogsQuery>) ->
             (StatusCode::INTERNAL_SERVER_ERROR, "failed to read log").into_response()
         }
     }
+}
+
+const REDACTED_SECRET: &str = "[REDACTED_SECRET]";
+
+fn is_token_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')
+}
+
+fn is_bearer_token_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')
+}
+
+fn is_word_boundary_before(bytes: &[u8], idx: usize) -> bool {
+    idx == 0 || !(bytes[idx - 1].is_ascii_alphanumeric() || bytes[idx - 1] == b'_')
+}
+
+fn redact_pem_blocks(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(begin) = rest.find("-----BEGIN ") {
+        let after_begin = &rest[begin..];
+        let Some(header_end) = after_begin.find("PRIVATE KEY-----") else {
+            out.push_str(&rest[..begin + 11]);
+            rest = &rest[begin + 11..];
+            continue;
+        };
+        let header_slice = &after_begin[..header_end];
+        if !header_slice["-----BEGIN ".len()..]
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b == b' ')
+        {
+            out.push_str(&rest[..begin + 11]);
+            rest = &rest[begin + 11..];
+            continue;
+        }
+        let body_start = begin + header_end + "PRIVATE KEY-----".len();
+        if let Some(end_rel) = rest[body_start..].find("-----END ")
+            && let Some(end_tail) = rest[body_start + end_rel..].find("PRIVATE KEY-----")
+        {
+            out.push_str(&rest[..begin]);
+            out.push_str(REDACTED_SECRET);
+            rest = &rest[body_start + end_rel + end_tail + "PRIVATE KEY-----".len()..];
+        } else {
+            out.push_str(&rest[..begin + 11]);
+            rest = &rest[begin + 11..];
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Scrub secret-shaped tokens (API keys, Bearer tokens, JWTs, PEM blocks, and
+/// key/token/secret/password assignments) before serving `/logs`.
+fn redact_log_secrets(input: &str) -> String {
+    let pem_scrubbed = redact_pem_blocks(input);
+    let bytes = pem_scrubbed.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(len);
+    let mut i = 0;
+
+    while i < len {
+        // Bearer <token> (case-insensitive)
+        if is_word_boundary_before(bytes, i)
+            && i + 7 <= len
+            && bytes[i..i + 6].eq_ignore_ascii_case(b"bearer")
+            && bytes[i + 6].is_ascii_whitespace()
+        {
+            let mut j = i + 6;
+            while j < len
+                && bytes[j].is_ascii_whitespace()
+                && bytes[j] != b'\n'
+                && bytes[j] != b'\r'
+            {
+                j += 1;
+            }
+            let tok_start = j;
+            while j < len && is_bearer_token_char(bytes[j]) {
+                j += 1;
+            }
+            if j - tok_start >= 16 {
+                out.push_str("Bearer ");
+                out.push_str(REDACTED_SECRET);
+                i = j;
+                continue;
+            }
+        }
+
+        // Prefixed vendor keys/tokens: sk-, sk_, xai-, AKIA, ASIA, ghp_/gho_/ghu_/ghs_/ghr_,
+        // github_pat_, glpat-, xox[abp]-, xapp-, AIza, eyJ (JWT)
+        if is_word_boundary_before(bytes, i) {
+            let tail = &bytes[i..];
+            let matched_len = if tail.starts_with(b"sk-")
+                || tail.starts_with(b"sk_")
+                || tail.starts_with(b"xai-")
+            {
+                let prefix_len = if tail.starts_with(b"xai-") { 4 } else { 3 };
+                let mut j = i + prefix_len;
+                while j < len && is_token_char(bytes[j]) {
+                    j += 1;
+                }
+                (j - (i + prefix_len) >= 20).then_some(j - i)
+            } else if tail.starts_with(b"AKIA") || tail.starts_with(b"ASIA") {
+                if i + 20 <= len
+                    && bytes[i + 4..i + 20]
+                        .iter()
+                        .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+                    && (i + 20 == len || !is_token_char(bytes[i + 20]))
+                {
+                    Some(20)
+                } else {
+                    None
+                }
+            } else if tail.starts_with(b"github_pat_") {
+                let mut j = i + 11;
+                while j < len && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
+                    j += 1;
+                }
+                (j - (i + 11) >= 20).then_some(j - i)
+            } else if tail.len() >= 4
+                && tail[0] == b'g'
+                && tail[1] == b'h'
+                && matches!(tail[2], b'p' | b'o' | b'u' | b's' | b'r')
+                && tail[3] == b'_'
+            {
+                let mut j = i + 4;
+                while j < len && bytes[j].is_ascii_alphanumeric() {
+                    j += 1;
+                }
+                (j - (i + 4) >= 20).then_some(j - i)
+            } else if tail.starts_with(b"glpat-")
+                || tail.starts_with(b"xapp-")
+                || (tail.len() >= 5
+                    && tail.starts_with(b"xox")
+                    && matches!(tail[3], b'a' | b'b' | b'p')
+                    && tail[4] == b'-')
+            {
+                let prefix_len = if tail.starts_with(b"glpat-") { 6 } else { 5 };
+                let mut j = i + prefix_len;
+                while j < len && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'-') {
+                    j += 1;
+                }
+                (j - (i + prefix_len) >= 10).then_some(j - i)
+            } else if tail.starts_with(b"AIza") {
+                let mut j = i + 4;
+                while j < len && is_token_char(bytes[j]) {
+                    j += 1;
+                }
+                (j - (i + 4) >= 35).then_some(j - i)
+            } else if tail.starts_with(b"eyJ") {
+                let mut j = i;
+                while j < len && is_bearer_token_char(bytes[j]) {
+                    j += 1;
+                }
+                let candidate = &pem_scrubbed[i..j];
+                let mut parts = candidate.split('.');
+                let is_jwt = matches!(
+                    (parts.next(), parts.next(), parts.next(), parts.next()),
+                    (Some(a), Some(b), Some(c), None) if a.len() >= 11 && b.len() >= 8 && c.len() >= 8
+                );
+                is_jwt.then_some(j - i)
+            } else {
+                None
+            };
+
+            if let Some(mlen) = matched_len {
+                out.push_str(REDACTED_SECRET);
+                i += mlen;
+                continue;
+            }
+
+            // Key/secret assignments: api_key=..., token: "...", password=..., etc.
+            let assign_keys: &[&[u8]] = &[
+                b"client_secret",
+                b"client-secret",
+                b"refresh_token",
+                b"refresh-token",
+                b"access_token",
+                b"access-token",
+                b"id_token",
+                b"id-token",
+                b"api_key",
+                b"api-key",
+                b"apikey",
+                b"password",
+                b"secret",
+                b"token",
+            ];
+            if let Some(key) = assign_keys.iter().find(|k| {
+                let kl = k.len();
+                i + kl < len
+                    && bytes[i..i + kl].eq_ignore_ascii_case(k)
+                    && !(bytes[i + kl].is_ascii_alphanumeric() || bytes[i + kl] == b'_')
+            }) {
+                let mut j = i + key.len();
+                while j < len
+                    && bytes[j].is_ascii_whitespace()
+                    && bytes[j] != b'\n'
+                    && bytes[j] != b'\r'
+                {
+                    j += 1;
+                }
+                if j < len && (bytes[j] == b'=' || bytes[j] == b':') {
+                    j += 1;
+                    while j < len
+                        && bytes[j].is_ascii_whitespace()
+                        && bytes[j] != b'\n'
+                        && bytes[j] != b'\r'
+                    {
+                        j += 1;
+                    }
+                    if j < len && (bytes[j] == b'"' || bytes[j] == b'\'') {
+                        j += 1;
+                    }
+                    let val_start = j;
+                    while j < len
+                        && !bytes[j].is_ascii_whitespace()
+                        && !matches!(bytes[j], b'"' | b'\'' | b',' | b'&')
+                    {
+                        j += 1;
+                    }
+                    if j - val_start >= 8 {
+                        out.push_str(&pem_scrubbed[i..val_start]);
+                        out.push_str(REDACTED_SECRET);
+                        i = j;
+                        continue;
+                    }
+                }
+            }
+        }
+
+        let ch = pem_scrubbed[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
 }
 
 /// Read at most the last `max` bytes of `path`.
@@ -447,17 +682,7 @@ pub async fn serve_with(
     match listener {
         #[cfg(unix)]
         DiagListener::Unix(path) => {
-            let _ = fs::remove_file(&path);
-            let listener =
-                UnixListener::bind(&path).map_err(|e| anyhow!("bind {}: {e}", path.display()))?;
-            use std::os::unix::fs::PermissionsExt as _;
-            if let Err(e) = fs::set_permissions(&path, fs::Permissions::from_mode(0o600)) {
-                tracing::warn!(
-                    path = %path.display(),
-                    error = %e,
-                    "failed to restrict diagnostics socket permissions"
-                );
-            }
+            let listener = bind_owner_only_unix_socket(&path)?;
             let task = tokio::spawn(async move {
                 if let Err(e) = axum::serve(listener, app).await {
                     tracing::warn!(error = %e, "diagnostics server exited");
@@ -486,6 +711,98 @@ pub async fn serve_with(
             })
         }
     }
+}
+
+/// Bind a Unix domain socket with owner-only (`0o600`) permissions, creating
+/// any missing parent directory with `0o700`, avoiding a world-accessible bind
+/// window when possible, and failing closed (removing the socket) if
+/// permissions cannot be restricted.
+#[cfg(unix)]
+fn bind_owner_only_unix_socket(path: &Path) -> anyhow::Result<UnixListener> {
+    use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty())
+        && !parent.exists()
+    {
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .recursive(true)
+            .create(parent)
+            .map_err(|e| anyhow!("create socket parent {}: {e}", parent.display()))?;
+    }
+
+    // Prefer binding inside a fresh `0o700` staging directory, setting `0o600`
+    // before the socket is ever visible at `path`, then atomically renaming it
+    // into place so no peer can connect during a pre-chmod window.
+    let staged_attempt = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(|parent| {
+            let tag = format!(
+                ".diag-bind-{}-{}",
+                std::process::id(),
+                SEQ.fetch_add(1, Ordering::Relaxed)
+            );
+            let stage_dir = parent.join(tag);
+            let stage_sock = stage_dir.join("s");
+            (stage_dir, stage_sock)
+        })
+        // Stay comfortably within sun_path limits (104 bytes macOS, 108 Linux).
+        .filter(|(_, sock)| sock.as_os_str().len() <= 96);
+
+    let listener = if let Some((stage_dir, stage_sock)) = staged_attempt {
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&stage_dir)
+            .map_err(|e| anyhow!("create staging dir {}: {e}", stage_dir.display()))?;
+        let bound = (|| -> anyhow::Result<UnixListener> {
+            let listener = UnixListener::bind(&stage_sock)
+                .map_err(|e| anyhow!("bind {}: {e}", path.display()))?;
+            fs::set_permissions(&stage_sock, fs::Permissions::from_mode(0o600)).map_err(|e| {
+                let _ = fs::remove_file(&stage_sock);
+                anyhow!(
+                    "failed to restrict diagnostics socket permissions {}: {e}",
+                    path.display()
+                )
+            })?;
+            fs::rename(&stage_sock, path).map_err(|e| {
+                let _ = fs::remove_file(&stage_sock);
+                anyhow!("publish diagnostics socket {}: {e}", path.display())
+            })?;
+            Ok(listener)
+        })();
+        let _ = fs::remove_dir(&stage_dir);
+        bound?
+    } else {
+        let _ = fs::remove_file(path);
+        let listener =
+            UnixListener::bind(path).map_err(|e| anyhow!("bind {}: {e}", path.display()))?;
+        if let Err(e) = fs::set_permissions(path, fs::Permissions::from_mode(0o600)) {
+            let _ = fs::remove_file(path);
+            return Err(anyhow!(
+                "failed to restrict diagnostics socket permissions {}: {e}",
+                path.display()
+            ));
+        }
+        listener
+    };
+
+    let meta = fs::symlink_metadata(path).map_err(|e| {
+        let _ = fs::remove_file(path);
+        anyhow!("stat diagnostics socket {}: {e}", path.display())
+    })?;
+    let uid = unsafe { libc::geteuid() };
+    if !meta.file_type().is_socket() || meta.uid() != uid || meta.mode() & 0o077 != 0 {
+        let _ = fs::remove_file(path);
+        return Err(anyhow!(
+            "diagnostics socket {} is not an owner-only socket",
+            path.display()
+        ));
+    }
+    Ok(listener)
 }
 
 /// Create or validate one private directory under an existing trusted parent.
@@ -1309,5 +1626,63 @@ mod tests {
         let port = serve_with_log(Some(dir.path().join("never-created.log"))).await;
         let (status, _, _) = get_text(port, "/logs").await;
         assert_eq!(status, 404);
+    }
+
+    #[tokio::test]
+    async fn logs_redacts_secrets_from_tail() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let log = dir.path().join("ws.log");
+        let xai_key = "xai-1234567890abcdefghij123456";
+        let sk_key = "sk-proj1234567890abcdefghij1234";
+        let bearer = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3OCJ9.signature123456";
+        fs::write(
+            &log,
+            format!("key={xai_key}\nopenai={sk_key}\nAuthorization: Bearer {bearer}\napi_key=supersecretvalue123\n"),
+        )
+        .expect("write log");
+        let port = serve_with_log(Some(log)).await;
+
+        let (status, _, body) = get_text(port, "/logs?tail_bytes=4096").await;
+        assert_eq!(status, 200);
+        assert!(!body.contains(xai_key), "xai key leaked: {body}");
+        assert!(!body.contains(sk_key), "sk key leaked: {body}");
+        assert!(!body.contains(bearer), "bearer token leaked: {body}");
+        assert!(
+            !body.contains("supersecretvalue123"),
+            "api_key assignment leaked: {body}"
+        );
+        assert!(body.contains(REDACTED_SECRET), "expected redaction marker");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unix_socket_creates_0700_parent_dir_and_0600_socket() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let nested_parent = dir.path().join("diag-nested");
+        let sock = nested_parent.join("ws.sock");
+
+        let handle = DiagHandle::new(Some("nonce-nested".to_owned()));
+        let _bound = serve(DiagListener::Unix(sock.clone()), handle, None)
+            .await
+            .expect("bind in nested dir");
+        assert_eq!(
+            fs::metadata(&nested_parent)
+                .expect("parent meta")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700,
+            "missing parent dir must be created 0o700"
+        );
+        assert_eq!(
+            fs::metadata(&sock)
+                .expect("socket meta")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600,
+            "socket must be 0o600"
+        );
     }
 }

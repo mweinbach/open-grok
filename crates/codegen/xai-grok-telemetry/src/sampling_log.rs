@@ -40,11 +40,7 @@ where
         crate::unified_log::trim_file(&path);
     }
 
-    let file = match std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&path)
-    {
+    let file = match crate::unified_log::open_owner_only_append_log(&path) {
         Ok(f) => f,
         Err(e) => {
             tracing::warn!("failed to open sampling log: {e}");

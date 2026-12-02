@@ -261,6 +261,25 @@ fn open_writer() -> Option<LogWriter> {
 /// Split from [`open_writer`] so a writer re-points at **its own** path when
 /// healing a stale handle rather than re-resolving `$GROK_HOME` — which also
 /// makes the healing path testable against a temp directory.
+/// Open a local telemetry/diagnostic log file for append with owner-only
+/// (`0o600`) permissions on Unix, tightening preexisting looser permissions.
+pub(crate) fn open_owner_only_append_log(path: &std::path::Path) -> std::io::Result<fs::File> {
+    let mut opts = OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let file = opts.open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
+    }
+    Ok(file)
+}
+
 fn open_writer_at(path: PathBuf) -> Option<LogWriter> {
     if let Some(parent) = path.parent()
         && let Err(e) = fs::create_dir_all(parent)
@@ -273,7 +292,7 @@ fn open_writer_at(path: PathBuf) -> Option<LogWriter> {
         trim_file(&path);
     }
 
-    match OpenOptions::new().create(true).append(true).open(&path) {
+    match open_owner_only_append_log(&path) {
         Ok(file) => Some(LogWriter {
             file,
             identity: path_identity(&path),
@@ -1034,5 +1053,28 @@ mod tests {
         assert_eq!(parsed.entries.len(), 2);
         assert_eq!(parsed.entries[0].msg, "first");
         assert_eq!(parsed.entries[1].msg, "second");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_owner_only_append_log_enforces_0600_on_new_and_existing_files() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let fresh = dir.path().join("fresh.log");
+        drop(open_owner_only_append_log(&fresh).unwrap());
+        assert_eq!(
+            fs::metadata(&fresh).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        let existing = dir.path().join("loose.log");
+        fs::write(&existing, "hi\n").unwrap();
+        fs::set_permissions(&existing, fs::Permissions::from_mode(0o644)).unwrap();
+        drop(open_owner_only_append_log(&existing).unwrap());
+        assert_eq!(
+            fs::metadata(&existing).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
     }
 }

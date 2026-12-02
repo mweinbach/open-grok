@@ -260,6 +260,15 @@ async fn a_drain_answers_a_parked_connection_with_a_deny_and_tells_the_decider_o
 }
 
 #[tokio::test]
+async fn dropping_handle_notifies_decider_stopping_once() {
+    let ask = AskFixture::start(vec![Script::Ask], |_| {}).await;
+    let decider = ask.decider.clone();
+    assert_eq!(0, decider.stops.load(std::sync::atomic::Ordering::SeqCst));
+    drop(ask.fixture.handle);
+    assert_eq!(1, decider.stops.load(std::sync::atomic::Ordering::SeqCst));
+}
+
+#[tokio::test]
 async fn dropped_ask_sender_is_a_deny() {
     let mut ask = AskFixture::start(vec![Script::Ask], |_| {}).await;
     let stream = open_held_connect(ask.fixture.addr(), &ask.fixture.auth()).await;

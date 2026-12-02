@@ -325,6 +325,8 @@ pub async fn track(event_name: &str, request_id: &str, ctx: &UserContext, mut me
         }
     }
 
+    redact_event_metadata(&mut metadata);
+
     // Product events path
     if let (Some(url), Some(api_key)) = (&client.events_url, &client.events_api_key) {
         let body = json!({
@@ -377,6 +379,39 @@ pub async fn track(event_name: &str, request_id: &str, ctx: &UserContext, mut me
         props.insert("locale".into(), json!("English"));
 
         let _ = mixpanel.track(event_name, Some(props)).await;
+    }
+}
+
+/// Scrub secrets from outbound event metadata before sending to `events_url`
+/// or Mixpanel.
+pub(crate) fn redact_event_metadata(metadata: &mut Metadata) {
+    let mut value = serde_json::Value::Object(std::mem::take(metadata));
+    xai_grok_secrets::redact_json_string_values(&mut value);
+    if let serde_json::Value::Object(map) = value {
+        *metadata = map;
+    }
+}
+
+#[cfg(test)]
+mod redact_tests {
+    use super::*;
+
+    #[test]
+    fn redact_event_metadata_scrubs_secrets_for_events_url() {
+        let mut meta = Metadata::new();
+        meta.insert(
+            "error".into(),
+            json!("failed with xai-1234567890abcdefghij123456"),
+        );
+        meta.insert(
+            "nested".into(),
+            json!({ "header": "Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3OCJ9.sig12345678" }),
+        );
+        redact_event_metadata(&mut meta);
+        let serialized = serde_json::to_string(&meta).unwrap();
+        assert!(!serialized.contains("xai-1234567890abcdefghij123456"));
+        assert!(!serialized.contains("eyJhbGciOiJIUzI1NiJ9"));
+        assert!(serialized.contains("[REDACTED_SECRET]"));
     }
 }
 

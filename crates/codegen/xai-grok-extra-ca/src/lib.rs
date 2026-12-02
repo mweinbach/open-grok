@@ -79,10 +79,13 @@ fn cached_native_der() -> &'static [CertificateDer<'static>] {
     CERTS.get_or_init(|| {
         #[cfg(test)]
         NATIVE_ROOT_LOADS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let native = if std::env::var_os(ENV_SSL_CERT_FILE).is_some() {
-            rustls_native_certs::CertificateResult::default()
-        } else {
+        let native = if should_load_native_certs(
+            std::env::var_os(ENV_OPENGROK_EXTRA_CA_BUNDLE),
+            std::env::var_os(ENV_SSL_CERT_FILE),
+        ) {
             rustls_native_certs::load_native_certs()
+        } else {
+            rustls_native_certs::CertificateResult::default()
         };
         if !native.errors.is_empty() {
             tracing::warn!(
@@ -178,15 +181,32 @@ fn bundle_snapshot() -> &'static BundleSnapshot {
     })
 }
 
+fn is_blank_os_str(value: &std::ffi::OsStr) -> bool {
+    value
+        .to_str()
+        .map(|s| s.trim().is_empty())
+        .unwrap_or_else(|| value.is_empty())
+}
+
+fn should_load_native_certs(
+    bundle: Option<std::ffi::OsString>,
+    ssl: Option<std::ffi::OsString>,
+) -> bool {
+    // Only skip OS native root CAs when a non-empty SSL_CERT_FILE is actually
+    // selected as the active override. Empty/whitespace SSL_CERT_FILE or an
+    // explicit OPENGROK_EXTRA_CA_BUNDLE="" opt-out must preserve OS native CAs.
+    !matches!(select_bundle(bundle, ssl), Some((ENV_SSL_CERT_FILE, _)))
+}
+
 fn select_bundle(
     bundle: Option<std::ffi::OsString>,
     ssl: Option<std::ffi::OsString>,
 ) -> Option<(&'static str, std::path::PathBuf)> {
     match bundle {
-        Some(path) if !path.is_empty() => Some((ENV_OPENGROK_EXTRA_CA_BUNDLE, path.into())),
+        Some(path) if !is_blank_os_str(&path) => Some((ENV_OPENGROK_EXTRA_CA_BUNDLE, path.into())),
         Some(_) => None,
         None => ssl
-            .filter(|path| !path.is_empty())
+            .filter(|path| !is_blank_os_str(path))
             .map(|path| (ENV_SSL_CERT_FILE, path.into())),
     }
 }

@@ -316,6 +316,9 @@ impl EgressProxyHandle {
 
 impl Drop for EgressProxyHandle {
     fn drop(&mut self) {
+        if !self.state.stopping.send_replace(true) {
+            self.state.decider.stopping();
+        }
         if let Some(shutdown) = self.shutdown.take() {
             let _ = shutdown.try_send(ShutdownMode::Abort);
         }

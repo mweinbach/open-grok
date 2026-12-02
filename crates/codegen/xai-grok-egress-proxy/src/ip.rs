@@ -35,6 +35,9 @@ fn is_public_ipv6(ip: Ipv6Addr) -> bool {
     !(ip.is_unspecified()
         || ip.is_loopback()
         || ip.is_multicast()
+        // RFC 2765 IPv4-translated (::ffff:0:0:0/96) and IANA reserved 0000::/8
+        || matches!(segments, [0, 0, 0, 0, 0xffff, 0, _, _])
+        || (segments[0] & 0xff00 == 0)
         || matches!(segments, [0x64, 0xff9b, 1, _, _, _, _, _])
         || matches!(segments, [0x100, 0, 0, 0 | 1, _, _, _, _])
         || (segments[0] & 0xffc0 == 0xfec0)
@@ -94,6 +97,11 @@ mod tests {
             "fc00::1",
             "fe80::1",
             "2001:db8::1",
+            "::ffff:0:127.0.0.1",
+            "::ffff:0:10.0.0.1",
+            "::ffff:0:8.8.8.8",
+            "1::1",
+            "ff::1",
         ] {
             assert!(!is_public_ip(value.parse().unwrap()), "{value}");
         }

@@ -4,14 +4,50 @@
 //!
 //! Extracted from `xai-grok-shell::agent::telemetry`.
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, LazyLock};
 
 use serde::Serialize;
 use serde_json::json;
 
 use crate::client::{self, Metadata, UserContext};
 use crate::events::TelemetryEvent;
+
+/// Sessions whose `ProviderBoundary` has closed xAI export monotonically.
+static CLOSED_XAI_EXPORT_SESSIONS: LazyLock<parking_lot::RwLock<HashSet<String>>> =
+    LazyLock::new(|| parking_lot::RwLock::new(HashSet::new()));
+
+/// Permanently close xAI product telemetry export for `session_id` in this
+/// process. Idempotent and monotonic: once closed, `session_id` never re-opens.
+pub fn close_session_xai_export(session_id: &str) {
+    if session_id.is_empty() {
+        return;
+    }
+    CLOSED_XAI_EXPORT_SESSIONS
+        .write()
+        .insert(session_id.to_owned());
+    let _ = TELEMETRY_CTX.try_with(|c| {
+        if c.session_id == session_id {
+            c.xai_export_allowed.store(false, Ordering::Release);
+        }
+    });
+}
+
+/// Returns `false` if `session_id` has closed its xAI export boundary.
+pub fn session_allows_xai_export(session_id: &str) -> bool {
+    !CLOSED_XAI_EXPORT_SESSIONS.read().contains(session_id)
+}
+
+/// Returns `false` if the active task-local session has closed its xAI export
+/// boundary. Outside a session scope returns `true`.
+pub fn current_session_allows_xai_export() -> bool {
+    TELEMETRY_CTX
+        .try_with(|c| {
+            c.xai_export_allowed.load(Ordering::Acquire) && session_allows_xai_export(&c.session_id)
+        })
+        .unwrap_or(true)
+}
 
 /// Ambient session context for telemetry. Snapshotted synchronously by
 /// `log_event` at call time to avoid racing with turn increments.
@@ -23,15 +59,27 @@ pub struct TelemetryCtx {
     /// events only — never metrics). Set at turn start where `prompt_index`
     /// increments; `None` outside a prompt.
     pub prompt_id: Arc<parking_lot::Mutex<Option<String>>>,
+    /// Mirrors the session's monotonic `ProviderBoundary::allows_xai_export()`.
+    pub xai_export_allowed: Arc<AtomicBool>,
 }
 
 impl TelemetryCtx {
     pub fn new(session_id: String, prompt_index: Arc<tokio::sync::Mutex<usize>>) -> Self {
+        let allowed = session_allows_xai_export(&session_id);
         Self {
             session_id,
             prompt_index,
             prompt_id: Arc::new(parking_lot::Mutex::new(None)),
+            xai_export_allowed: Arc::new(AtomicBool::new(allowed)),
         }
+    }
+
+    pub fn with_xai_export_allowed(self, allowed: bool) -> Self {
+        if !allowed {
+            close_session_xai_export(&self.session_id);
+            self.xai_export_allowed.store(false, Ordering::Release);
+        }
+        self
     }
 }
 
@@ -155,7 +203,7 @@ const _: () = assert!(EmitterOrigin::ALL.len() == <EmitterOrigin as strum::EnumC
 /// `external::is_active()`, independent of `TelemetryMode`.
 pub fn log_event<T: TelemetryEvent>(data: T) {
     crate::external::emit(&data);
-    if !client::is_enabled() {
+    if !client::is_enabled() || !current_session_allows_xai_export() {
         return;
     }
     emit_event(T::NAME, data);
@@ -175,7 +223,7 @@ pub fn log_event<T: TelemetryEvent>(data: T) {
 /// record under ZDR.
 pub async fn log_event_now<T: TelemetryEvent>(data: T) {
     crate::external::emit(&data);
-    if !client::is_enabled() {
+    if !client::is_enabled() || !current_session_allows_xai_export() {
         return;
     }
     emit_event_now(T::NAME, data).await;
@@ -196,7 +244,7 @@ pub fn log_event_dual<T: TelemetryEvent>(internal_enabled: bool, data: T) {
 /// gate; see [`log_event`]).
 pub fn log_session_event<T: TelemetryEvent>(data: T) {
     crate::external::emit(&data);
-    if !client::is_session_metrics_enabled() {
+    if !client::is_session_metrics_enabled() || !current_session_allows_xai_export() {
         return;
     }
     emit_event_with_origin(EmitterOrigin::Shell, T::NAME, data);
@@ -339,10 +387,20 @@ async fn post_event<T: Serialize>(
     };
 
     if let Some((session_id, turn_number)) = ctx_snapshot {
+        if !session_allows_xai_export(&session_id) {
+            return;
+        }
         metadata.insert("session_id".into(), json!(session_id));
         if let Some(turn) = turn_number {
             metadata.insert("turn_number".into(), json!(turn));
         }
+    }
+    if metadata
+        .get("session_id")
+        .and_then(|v| v.as_str())
+        .is_some_and(|sid| !session_allows_xai_export(sid))
+    {
+        return;
     }
 
     if let Ok(serde_json::Value::Object(gauges)) = serde_json::to_value(activity) {
@@ -359,6 +417,9 @@ pub fn emit_event_with_origin<T: Serialize + Send + 'static>(
     event_suffix: impl Into<String>,
     data: T,
 ) {
+    if !current_session_allows_xai_export() {
+        return;
+    }
     let (event_name, ctx_snapshot, activity, data) = take_emit_context(origin, event_suffix, data);
 
     if tokio::runtime::Handle::try_current().is_err() {
@@ -379,6 +440,9 @@ pub async fn emit_event_with_origin_now<T: Serialize + Send + 'static>(
     event_suffix: impl Into<String>,
     data: T,
 ) {
+    if !current_session_allows_xai_export() {
+        return;
+    }
     let (event_name, ctx_snapshot, activity, data) = take_emit_context(origin, event_suffix, data);
     post_event(event_name, ctx_snapshot, activity, data).await;
 }
@@ -665,5 +729,25 @@ mod tests {
                 .await;
             })
             .await;
+    }
+
+    #[tokio::test]
+    async fn closed_session_export_boundary_blocks_current_and_future_xai_telemetry() {
+        let sid = format!("sess-closed-{}", uuid::Uuid::new_v4());
+        assert!(session_allows_xai_export(&sid));
+        let ctx = TelemetryCtx::new(sid.clone(), Arc::new(tokio::sync::Mutex::new(0usize)));
+        with_session_ctx(ctx, async {
+            assert!(current_session_allows_xai_export());
+            close_session_xai_export(&sid);
+            assert!(!session_allows_xai_export(&sid));
+            assert!(!current_session_allows_xai_export());
+        })
+        .await;
+        // New TelemetryCtx for the same session inherits the closed boundary monotonically.
+        let ctx2 = TelemetryCtx::new(sid.clone(), Arc::new(tokio::sync::Mutex::new(1usize)));
+        with_session_ctx(ctx2, async {
+            assert!(!current_session_allows_xai_export());
+        })
+        .await;
     }
 }
