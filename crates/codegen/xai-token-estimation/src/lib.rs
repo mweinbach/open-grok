@@ -54,13 +54,16 @@ pub fn usage_percentage_u8(used: u64, total: u64) -> u8 {
 /// Differs from [`usage_percentage_u8`] in two ways: no `f64` round-trip,
 /// and the result is **truncated** (not rounded).
 ///
-/// Returns `u8` because the result is bounded to `100`. Saturates on
-/// overflow via `saturating_mul`.
+/// Returns `0` when `total == 0`, and `u8` bounded to `100` otherwise.
+/// Uses `u128` intermediate arithmetic so large `u64` inputs never overflow.
+/// For all `total > 0`, `used: u64`, and `p: u8`,
+/// `exceeds_threshold(used, total, p) == (usage_percentage_truncated_u8(used, total) >= p)`.
 #[inline]
 pub fn usage_percentage_truncated_u8(used: u64, total: u64) -> u8 {
-    used.saturating_mul(100)
-        .checked_div(total)
-        .map_or(0, |pct| pct.min(100) as u8)
+    if total == 0 {
+        return 0;
+    }
+    ((u128::from(used) * 100) / u128::from(total)).min(100) as u8
 }
 
 /// `total - used`, saturating at zero. The "free" portion of the context
@@ -70,21 +73,26 @@ pub fn free_tokens(total: u64, used: u64) -> u64 {
     total.saturating_sub(used)
 }
 
-/// True when `used >= context_window * threshold_percent / 100`. Returns
-/// `false` for `context_window == 0` so callers do not have to special-case
-/// missing windows. Computed in integer arithmetic to match the existing
-/// auto-compact gate semantics.
+/// True when `context_window > 0`, `threshold_percent <= 100`, and
+/// `used >= context_window * threshold_percent / 100` (equivalently,
+/// `usage_percentage_truncated_u8(used, context_window) >= threshold_percent`).
+///
+/// Returns `false` for `context_window == 0` (even when `threshold_percent == 0`)
+/// so callers do not have to special-case missing windows, and `false` for
+/// `threshold_percent > 100` to match the `[0, 100]` clamped percentage domain.
+/// Uses `u128` arithmetic to avoid `u64` multiplication overflow.
 #[inline]
 pub fn exceeds_threshold(used: u64, context_window: u64, threshold_percent: u8) -> bool {
-    if context_window == 0 {
+    if context_window == 0 || threshold_percent > 100 {
         return false;
     }
-    used.saturating_mul(100) >= context_window.saturating_mul(threshold_percent as u64)
+    u128::from(used) * 100 >= u128::from(context_window) * u128::from(threshold_percent)
 }
 
-/// True when `used * 100 >= context_window * threshold_percent - headroom * 100`,
+/// True when `context_window > 0`, `threshold_percent <= 100`, and
+/// `used * 100 >= context_window * threshold_percent - headroom * 100`,
 /// the scaled form of [`exceeds_threshold`] minus a token headroom.
-/// Returns `false` for `context_window == 0`.
+/// Returns `false` for `context_window == 0` or `threshold_percent > 100`.
 #[inline]
 pub fn exceeds_threshold_with_headroom(
     used: u64,
@@ -92,13 +100,12 @@ pub fn exceeds_threshold_with_headroom(
     threshold_percent: u8,
     headroom: u64,
 ) -> bool {
-    if context_window == 0 {
+    if context_window == 0 || threshold_percent > 100 {
         return false;
     }
-    used.saturating_mul(100)
-        >= context_window
-            .saturating_mul(threshold_percent as u64)
-            .saturating_sub(headroom.saturating_mul(100))
+    u128::from(used) * 100
+        >= (u128::from(context_window) * u128::from(threshold_percent))
+            .saturating_sub(u128::from(headroom) * 100)
 }
 
 #[cfg(test)]
@@ -249,5 +256,59 @@ mod tests {
         // 100K * 85% = 85_000 (8_500_000 scaled). Headroom 1M tokens scales to
         // 100_000_000 — saturating sub yields 0, so any used fires.
         assert!(exceeds_threshold_with_headroom(0, 100_000, 85, 1_000_000));
+    }
+
+    #[test]
+    fn inv_stor_01_threshold_and_truncated_pct_agree_without_overflow() {
+        // Overflow edge: ~1% of u64::MAX must NOT falsely trigger 100% threshold.
+        let one_pct_plus_one = u64::MAX / 100 + 1;
+        assert_eq!(usage_percentage_truncated_u8(one_pct_plus_one, u64::MAX), 1);
+        assert!(!exceeds_threshold(one_pct_plus_one, u64::MAX, 100));
+        assert!(exceeds_threshold(one_pct_plus_one, u64::MAX, 1));
+        assert!(!exceeds_threshold(one_pct_plus_one, u64::MAX, 2));
+        assert!(!exceeds_threshold_with_headroom(
+            one_pct_plus_one,
+            u64::MAX,
+            100,
+            0
+        ));
+
+        // Threshold > 100 matches clamped [0, 100] percentage domain.
+        assert_eq!(usage_percentage_truncated_u8(200, 100), 100);
+        assert!(!exceeds_threshold(200, 100, 150));
+        assert!(!exceeds_threshold_with_headroom(200, 100, 150, 0));
+
+        // Zero context_window fails closed even when threshold_percent == 0.
+        assert!(!exceeds_threshold(0, 0, 0));
+        assert!(!exceeds_threshold_with_headroom(0, 0, 0, 0));
+
+        // Exact equivalence for all positive context windows and all u8 percentages.
+        for cw in [1_u64, 3, 7, 100, 200, 128_001, u64::MAX / 2, u64::MAX] {
+            for used in [
+                0_u64,
+                1,
+                cw / 100,
+                (cw / 100).saturating_add(1),
+                cw / 2,
+                cw.saturating_sub(1),
+                cw,
+                cw.saturating_add(1),
+                u64::MAX,
+            ] {
+                let pct = usage_percentage_truncated_u8(used, cw);
+                for p in [0_u8, 1, 2, 42, 50, 85, 99, 100, 101, 150, 255] {
+                    assert_eq!(
+                        exceeds_threshold(used, cw, p),
+                        pct >= p,
+                        "mismatch at used={used} cw={cw} p={p} pct={pct}",
+                    );
+                    assert_eq!(
+                        exceeds_threshold_with_headroom(used, cw, p, 0),
+                        exceeds_threshold(used, cw, p),
+                        "headroom=0 mismatch at used={used} cw={cw} p={p}",
+                    );
+                }
+            }
+        }
     }
 }
