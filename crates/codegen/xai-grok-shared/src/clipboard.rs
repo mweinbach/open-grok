@@ -786,65 +786,72 @@ mod platform {
         Ok(output.stdout)
     }
 
-    fn attachments_probe_temp_paths() -> (std::path::PathBuf, std::path::PathBuf, std::path::PathBuf)
-    {
-        let temp_dir = std::env::temp_dir();
-        (
-            temp_dir.join("grok-clipboard-probe.png"),
-            temp_dir.join("grok-clipboard-probe.tiff"),
-            temp_dir.join("grok-clipboard-probe.jpg"),
-        )
+    /// Per-invocation private temp directory for `osascript` clipboard image
+    /// probes. Eliminates cross-process filename collisions and `TMPDIR`
+    /// symlink races, and cleans up all probe files automatically on drop.
+    pub(super) struct ProbeTempDir {
+        _dir: tempfile::TempDir,
+        pub(super) png: std::path::PathBuf,
+        pub(super) tiff: std::path::PathBuf,
+        pub(super) jpg: std::path::PathBuf,
+    }
+
+    impl ProbeTempDir {
+        pub(super) fn new() -> anyhow::Result<Self> {
+            let mut builder = tempfile::Builder::new();
+            builder.prefix("grok-clipboard-probe-");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                builder.permissions(std::fs::Permissions::from_mode(0o700));
+            }
+            let dir = builder
+                .tempdir()
+                .map_err(|e| anyhow::anyhow!("failed to create clipboard probe tempdir: {e}"))?;
+            let png = dir.path().join("probe.png");
+            let tiff = dir.path().join("probe.tiff");
+            let jpg = dir.path().join("probe.jpg");
+            Ok(Self {
+                _dir: dir,
+                png,
+                tiff,
+                jpg,
+            })
+        }
     }
 
     fn read_clipboard_image_from_class(
         class: &str,
-        path_png: &std::path::Path,
-        path_tiff: &std::path::Path,
-        path_jpg: &std::path::Path,
+        probe: &ProbeTempDir,
     ) -> anyhow::Result<Option<ImageData>> {
         let (temp_path, mime) = match class {
-            "PNGf" => (path_png, "image/png"),
-            "TIFF" => (path_tiff, "image/tiff"),
-            "JPEG" => (path_jpg, "image/jpeg"),
+            "PNGf" => (&probe.png, "image/png"),
+            "TIFF" => (&probe.tiff, "image/tiff"),
+            "JPEG" => (&probe.jpg, "image/jpeg"),
             _ => return Ok(None),
         };
 
         let data = match std::fs::read(temp_path) {
             Ok(bytes) if !bytes.is_empty() => bytes,
-            Ok(_) => {
-                let _ = std::fs::remove_file(temp_path);
-                return Ok(None);
-            }
+            Ok(_) => return Ok(None),
             Err(e) => {
-                let _ = std::fs::remove_file(temp_path);
                 return Err(anyhow::anyhow!("failed to read clipboard temp file: {e}"));
             }
         };
 
-        let _ = std::fs::remove_file(temp_path);
         Ok(Some(ImageData {
             data,
             mime_type: mime.to_owned(),
         }))
     }
 
-    fn remove_attachment_probe_temps(
-        path_png: &std::path::Path,
-        path_tiff: &std::path::Path,
-        path_jpg: &std::path::Path,
-    ) {
-        let _ = std::fs::remove_file(path_png);
-        let _ = std::fs::remove_file(path_tiff);
-        let _ = std::fs::remove_file(path_jpg);
-    }
-
-    fn attachments_osascript(
-        path_png: &std::path::Path,
-        path_tiff: &std::path::Path,
-        path_jpg: &std::path::Path,
-    ) -> String {
+    pub(super) fn attachments_osascript() -> String {
         format!(
-            "set furlOut to \"none\"\n\
+            "on run argv\n\
+             set pngPath to item 1 of argv\n\
+             set tiffPath to item 2 of argv\n\
+             set jpgPath to item 3 of argv\n\
+             set furlOut to \"none\"\n\
              try\n\
              set urlList to the clipboard as list\n\
              set out to \"\"\n\
@@ -874,7 +881,7 @@ mod platform {
              if furlOut is \"none\" then\n\
              try\n\
              set imgData to the clipboard as \u{00AB}class PNGf\u{00BB}\n\
-             set filePath to POSIX file \"{png}\" as text\n\
+             set filePath to POSIX file pngPath as text\n\
              set fRef to open for access file filePath with write permission\n\
              set eof of fRef to 0\n\
              write imgData to fRef\n\
@@ -883,7 +890,7 @@ mod platform {
              on error\n\
              try\n\
              set imgData to the clipboard as \u{00AB}class TIFF\u{00BB}\n\
-             set filePath to POSIX file \"{tiff}\" as text\n\
+             set filePath to POSIX file tiffPath as text\n\
              set fRef to open for access file filePath with write permission\n\
              set eof of fRef to 0\n\
              write imgData to fRef\n\
@@ -892,7 +899,7 @@ mod platform {
              on error\n\
              try\n\
              set imgData to the clipboard as \u{00AB}class JPEG\u{00BB}\n\
-             set filePath to POSIX file \"{jpg}\" as text\n\
+             set filePath to POSIX file jpgPath as text\n\
              set fRef to open for access file filePath with write permission\n\
              set eof of fRef to 0\n\
              write imgData to fRef\n\
@@ -903,35 +910,67 @@ mod platform {
              end try\n\
              end try\n\
              end if\n\
-             return \"{furl_marker}\" & linefeed & furlOut & linefeed & \"{image_marker}\" & linefeed & \"IMAGE:\" & imageOut",
-            png = path_png.display(),
-            tiff = path_tiff.display(),
-            jpg = path_jpg.display(),
+             return \"{furl_marker}\" & linefeed & furlOut & linefeed & \"{image_marker}\" & linefeed & \"IMAGE:\" & imageOut\n\
+             end run",
             furl_marker = FURL_MARKER,
             image_marker = IMAGE_MARKER,
         )
     }
 
-    fn run_attachments_osascript() -> anyhow::Result<String> {
-        let (path_png, path_tiff, path_jpg) = attachments_probe_temp_paths();
-        remove_attachment_probe_temps(&path_png, &path_tiff, &path_jpg);
+    pub(super) fn image_only_osascript() -> &'static str {
+        "on run argv\n\
+         set pngPath to item 1 of argv\n\
+         set tiffPath to item 2 of argv\n\
+         set jpgPath to item 3 of argv\n\
+         try\n\
+         set imgData to the clipboard as \u{00AB}class PNGf\u{00BB}\n\
+         set filePath to POSIX file pngPath as text\n\
+         set fRef to open for access file filePath with write permission\n\
+         set eof of fRef to 0\n\
+         write imgData to fRef\n\
+         close access fRef\n\
+         return \"PNGf\"\n\
+         on error\n\
+         try\n\
+         set imgData to the clipboard as \u{00AB}class TIFF\u{00BB}\n\
+         set filePath to POSIX file tiffPath as text\n\
+         set fRef to open for access file filePath with write permission\n\
+         set eof of fRef to 0\n\
+         write imgData to fRef\n\
+         close access fRef\n\
+         return \"TIFF\"\n\
+         on error\n\
+         try\n\
+         set imgData to the clipboard as \u{00AB}class JPEG\u{00BB}\n\
+         set filePath to POSIX file jpgPath as text\n\
+         set fRef to open for access file filePath with write permission\n\
+         set eof of fRef to 0\n\
+         write imgData to fRef\n\
+         close access fRef\n\
+         return \"JPEG\"\n\
+         on error\n\
+         return \"none\"\n\
+         end try\n\
+         end try\n\
+         end try\n\
+         end run"
+    }
 
-        let script = attachments_osascript(&path_png, &path_tiff, &path_jpg);
+    fn run_attachments_osascript(probe: &ProbeTempDir) -> anyhow::Result<String> {
+        let script = attachments_osascript();
 
         let mut cmd = Command::new("osascript");
         cmd.arg("-e")
             .arg(&script)
+            .arg("--")
+            .arg(&probe.png)
+            .arg(&probe.tiff)
+            .arg(&probe.jpg)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         xai_grok_tools::util::detach_std_command(&mut cmd);
-        let stdout = match checked_command_stdout("osascript", cmd.output()) {
-            Ok(stdout) => stdout,
-            Err(error) => {
-                remove_attachment_probe_temps(&path_png, &path_tiff, &path_jpg);
-                return Err(error);
-            }
-        };
+        let stdout = checked_command_stdout("osascript", cmd.output())?;
         Ok(String::from_utf8_lossy(&stdout).into_owned())
     }
 
@@ -950,25 +989,19 @@ mod platform {
                 image: Some(image),
             });
         }
-        let raw = run_attachments_osascript()?;
+        let probe = ProbeTempDir::new()?;
+        let raw = run_attachments_osascript(&probe)?;
         if raw.trim().is_empty() {
             return Ok(ClipboardAttachments::default());
         }
 
-        let (path_png, path_tiff, path_jpg) = attachments_probe_temp_paths();
         let (file_urls, image_class) = parse_attachments_output(&raw);
         let image = if file_urls.is_some() {
-            remove_attachment_probe_temps(&path_png, &path_tiff, &path_jpg);
             None
         } else {
             match image_class {
-                Some(class) => {
-                    read_clipboard_image_from_class(class, &path_png, &path_tiff, &path_jpg)?
-                }
-                None => {
-                    remove_attachment_probe_temps(&path_png, &path_tiff, &path_jpg);
-                    None
-                }
+                Some(class) => read_clipboard_image_from_class(class, &probe)?,
+                None => None,
             }
         };
         Ok(ClipboardAttachments { file_urls, image })
@@ -1047,69 +1080,30 @@ mod platform {
             return Ok(Some(image));
         }
 
-        let (path_png, path_tiff, path_jpg) = attachments_probe_temp_paths();
-        remove_attachment_probe_temps(&path_png, &path_tiff, &path_jpg);
+        let probe = ProbeTempDir::new()?;
 
         // Image-only AppleScript (ImageOnly paste route). Unicode guillemets
         // (\u{AB}/\u{BB}) are required for `«class …»` in `osascript -e`.
-        let script = format!(
-            "try\n\
-             set imgData to the clipboard as \u{00AB}class PNGf\u{00BB}\n\
-             set filePath to POSIX file \"{png}\" as text\n\
-             set fRef to open for access file filePath with write permission\n\
-             set eof of fRef to 0\n\
-             write imgData to fRef\n\
-             close access fRef\n\
-             return \"PNGf\"\n\
-             on error\n\
-             try\n\
-             set imgData to the clipboard as \u{00AB}class TIFF\u{00BB}\n\
-             set filePath to POSIX file \"{tiff}\" as text\n\
-             set fRef to open for access file filePath with write permission\n\
-             set eof of fRef to 0\n\
-             write imgData to fRef\n\
-             close access fRef\n\
-             return \"TIFF\"\n\
-             on error\n\
-             try\n\
-             set imgData to the clipboard as \u{00AB}class JPEG\u{00BB}\n\
-             set filePath to POSIX file \"{jpg}\" as text\n\
-             set fRef to open for access file filePath with write permission\n\
-             set eof of fRef to 0\n\
-             write imgData to fRef\n\
-             close access fRef\n\
-             return \"JPEG\"\n\
-             on error\n\
-             return \"none\"\n\
-             end try\n\
-             end try\n\
-             end try",
-            png = path_png.display(),
-            tiff = path_tiff.display(),
-            jpg = path_jpg.display(),
-        );
+        let script = image_only_osascript();
 
         let mut cmd = Command::new("osascript");
         cmd.arg("-e")
-            .arg(&script)
+            .arg(script)
+            .arg("--")
+            .arg(&probe.png)
+            .arg(&probe.tiff)
+            .arg(&probe.jpg)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
         xai_grok_tools::util::detach_std_command(&mut cmd);
-        let stdout = match checked_command_stdout("osascript", cmd.output()) {
-            Ok(stdout) => stdout,
-            Err(error) => {
-                remove_attachment_probe_temps(&path_png, &path_tiff, &path_jpg);
-                return Err(error);
-            }
-        };
+        let stdout = checked_command_stdout("osascript", cmd.output())?;
         let class = String::from_utf8_lossy(&stdout);
         let class = class.trim();
         if class == "none" {
-            remove_attachment_probe_temps(&path_png, &path_tiff, &path_jpg);
             return Ok(None);
         }
-        read_clipboard_image_from_class(class, &path_png, &path_tiff, &path_jpg)
+        read_clipboard_image_from_class(class, &probe)
     }
 
     /// Read file URLs from the macOS pasteboard via `osascript`.
@@ -1149,10 +1143,23 @@ mod platform {
         }
     }
 
+    pub(super) fn set_image_file_osascript(class: &str) -> String {
+        format!(
+            "on run argv\n\
+             set targetPath to item 1 of argv\n\
+             set the clipboard to (read (POSIX file targetPath) as \u{00AB}class {class}\u{00BB})\n\
+             end run"
+        )
+    }
+
     /// Copy an image file to the macOS clipboard via `osascript`.
     ///
     /// Detects the pasteboard class from the file extension (PNG, JPEG, TIFF).
     /// Falls back to PNG if the extension is unrecognized.
+    ///
+    /// Passes `path` via `on run argv` (`-- <path>`) instead of string
+    /// interpolation so paths containing `\"`, `\`, or AppleScript syntax can
+    /// never break out of a string literal.
     pub fn set_image_file(path: &std::path::Path) -> anyhow::Result<()> {
         let class = match path
             .extension()
@@ -1164,13 +1171,12 @@ mod platform {
             Some("tiff" | "tif") => "TIFF",
             _ => "PNGf",
         };
-        let path_str = path.display().to_string().replace('"', "\\\"");
-        let script = format!(
-            "set the clipboard to (read (POSIX file \"{path_str}\") as \u{00AB}class {class}\u{00BB})"
-        );
+        let script = set_image_file_osascript(class);
         let mut cmd = Command::new("osascript");
         cmd.arg("-e")
             .arg(&script)
+            .arg("--")
+            .arg(path)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
@@ -3241,7 +3247,10 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     mod macos_helpers {
-        use super::super::platform::extension_for_class;
+        use super::super::platform::{
+            ProbeTempDir, attachments_osascript, extension_for_class, image_only_osascript,
+            set_image_file_osascript,
+        };
 
         #[test]
         fn extension_mapping() {
@@ -3249,6 +3258,99 @@ mod tests {
             assert_eq!(extension_for_class("TIFF"), "tiff");
             assert_eq!(extension_for_class("JPEG"), "jpg");
             assert_eq!(extension_for_class("unknown"), "bin");
+        }
+
+        #[test]
+        fn probe_temp_dirs_are_unique_private_and_cleaned_up_on_drop() {
+            let a = ProbeTempDir::new().expect("probe dir a");
+            let b = ProbeTempDir::new().expect("probe dir b");
+            assert_ne!(a.png, b.png);
+            assert_ne!(a.tiff, b.tiff);
+            assert_ne!(a.jpg, b.jpg);
+
+            let parent_a = a.png.parent().expect("parent").to_path_buf();
+            assert!(parent_a.exists());
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = std::fs::metadata(&parent_a).unwrap().permissions().mode() & 0o777;
+                assert_eq!(mode, 0o700, "probe tempdir must be owner-only 0o700");
+            }
+            drop(a);
+            assert!(
+                !parent_a.exists(),
+                "probe tempdir must be removed automatically on drop"
+            );
+        }
+
+        #[test]
+        fn osascript_templates_use_argv_not_path_interpolation() {
+            let set_script = set_image_file_osascript("PNGf");
+            assert!(set_script.starts_with("on run argv\n"));
+            assert!(set_script.contains("item 1 of argv"));
+            assert!(!set_script.contains("POSIX file \""));
+
+            let attach_script = attachments_osascript();
+            assert!(attach_script.starts_with("on run argv\n"));
+            assert!(attach_script.contains("item 1 of argv"));
+            assert!(attach_script.contains("item 2 of argv"));
+            assert!(attach_script.contains("item 3 of argv"));
+            assert!(!attach_script.contains("grok-clipboard-probe."));
+            assert!(!attach_script.contains("POSIX file \""));
+
+            let img_script = image_only_osascript();
+            assert!(img_script.starts_with("on run argv\n"));
+            assert!(img_script.contains("item 1 of argv"));
+            assert!(!img_script.contains("grok-clipboard-probe."));
+            assert!(!img_script.contains("POSIX file \""));
+        }
+
+        #[test]
+        fn set_image_file_argv_prevents_applescript_injection() {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let marker = dir.path().join("injected-marker");
+            // Filename with `\"` that previously broke out of AppleScript string
+            // quoting when `"` was escaped without escaping `\` first.
+            let evil_name = format!(
+                "img\\\" & (do shell script \"touch '{}'\") & \".png",
+                marker.display()
+            );
+            // Note: `/` cannot appear in a single filename component, so test
+            // injection via relative command in CWD or plain `echo`/syntax.
+            let _ = evil_name;
+            let safe_evil_name = "img\\\" & (do shell script \"exit 42\") & \".png";
+            let evil_path = dir.path().join(safe_evil_name);
+            // Minimal valid 1x1 PNG bytes.
+            const PNG: &[u8] = &[
+                0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+                0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00,
+                0x00, 0x1F, 0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x44, 0x41, 0x54, 0x78,
+                0x9C, 0x63, 0x00, 0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00,
+                0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+            ];
+            std::fs::write(&evil_path, PNG).expect("write evil png");
+
+            // Execute a read-only variant of the exact argv pattern against the
+            // evil filename so we do not clobber the user's real clipboard.
+            let out = std::process::Command::new("osascript")
+                .arg("-e")
+                .arg(
+                    "on run argv\n\
+                     set targetPath to item 1 of argv\n\
+                     set rawBytes to (read (POSIX file targetPath) as \u{00AB}class PNGf\u{00BB})\n\
+                     return \"ok\"\n\
+                     end run",
+                )
+                .arg("--")
+                .arg(&evil_path)
+                .output()
+                .expect("run osascript");
+            assert!(
+                out.status.success(),
+                "osascript failed on quoted/backslash filename: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "ok");
         }
     }
 

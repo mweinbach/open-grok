@@ -147,15 +147,11 @@ pub const ALLOWED_IMAGE_EXTENSIONS: &[&str] =
 /// bundles.
 ///
 /// **Platform contract.** Each needle uses forward-slash separators
-/// and is matched case-sensitively against the canonical path. The
-/// enforcement site
-/// ([`load_canonical_placeholder_image`]) normalises `\` → `/` before
-/// the substring check, so Windows paths are covered. macOS HFS+
-/// volumes (case-insensitive by default) and case-sensitive APFS both
-/// hit the case-sensitive match — every entry in this list is a
-/// system-emitted name and is case-stable in practice. If a future
-/// entry depends on user-typed casing, add a `to_ascii_lowercase` step
-/// at both sites.
+/// and is matched **case-insensitively** (ASCII) against both the
+/// lexically normalized and canonical paths, after normalising `\` → `/`.
+/// This covers case-insensitive filesystems (macOS APFS/HFS+, Windows
+/// NTFS) where `.SSH` or `.AWS` resolves to the same directory as
+/// `.ssh` / `.aws`.
 pub const DENY_PATH_CONTAINS: &[&str] = &[
     ".photoslibrary/",
     ".musiclibrary/",
@@ -167,6 +163,77 @@ pub const DENY_PATH_CONTAINS: &[&str] = &[
     "/.aws/",
     "/.gnupg/",
 ];
+
+fn normalize_lexical(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(p) => out.push(p.as_os_str()),
+            Component::RootDir => out.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(out.components().next_back(), Some(Component::Normal(_))) {
+                    out.pop();
+                }
+            }
+            Component::Normal(s) => out.push(s),
+        }
+    }
+    out
+}
+
+fn matches_deny_list(path: &Path) -> bool {
+    let normalized = path
+        .to_string_lossy()
+        .replace('\\', "/")
+        .to_ascii_lowercase();
+    DENY_PATH_CONTAINS
+        .iter()
+        .any(|needle| normalized.contains(&needle.to_ascii_lowercase()))
+}
+
+fn is_lexically_within_allowed_prefixes(raw: &Path, allowed_prefixes: &[PathBuf]) -> bool {
+    if allowed_prefixes.is_empty() || raw.as_os_str().is_empty() {
+        return false;
+    }
+    let abs = if raw.is_absolute() {
+        raw.to_path_buf()
+    } else if let Ok(cwd) = std::env::current_dir() {
+        cwd.join(raw)
+    } else {
+        return false;
+    };
+    let norm = normalize_lexical(&abs);
+    if matches_deny_list(&norm) {
+        return false;
+    }
+    if allowed_prefixes.iter().any(|p| norm.starts_with(p)) {
+        return true;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        // On macOS, `/var`, `/tmp`, and `/etc` are symlinks to `/private/*`.
+        // Allow canonical `/private/...` prefixes to match lexical `/var/...`
+        // or `/tmp/...` paths (such as `tempfile::tempdir()`) without probing
+        // the filesystem.
+        if let Ok(rel) = norm.strip_prefix("/") {
+            if matches!(
+                rel.components().next(),
+                Some(std::path::Component::Normal(first))
+                    if first == "var" || first == "tmp" || first == "etc"
+            ) {
+                let private_norm = Path::new("/private").join(rel);
+                if !matches_deny_list(&private_norm)
+                    && allowed_prefixes.iter().any(|p| private_norm.starts_with(p))
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
 
 /// Compiled regex matching the TUI placeholder format
 /// `[Image #<digits>: <path>]`.
@@ -433,8 +500,15 @@ pub fn load_placeholder_image_with_cap(
     allowed_prefixes: &[PathBuf],
     max_bytes: usize,
 ) -> Result<LoadedPlaceholderImage, PlaceholderLoadError> {
-    let canonical = dunce::canonicalize(Path::new(path_str))
-        .map_err(|_| PlaceholderLoadError::CanonicalizeFailed)?;
+    let raw = Path::new(path_str);
+    // Lexical allowlist + deny-list check BEFORE touching the filesystem so
+    // non-existent paths outside the allowlist return `OutsideAllowedPrefixes`
+    // rather than leaking existence via `CanonicalizeFailed`.
+    if !is_lexically_within_allowed_prefixes(raw, allowed_prefixes) {
+        return Err(PlaceholderLoadError::OutsideAllowedPrefixes);
+    }
+    let canonical =
+        dunce::canonicalize(raw).map_err(|_| PlaceholderLoadError::CanonicalizeFailed)?;
     load_canonical_placeholder_image(&canonical, allowed_prefixes, max_bytes)
 }
 
@@ -454,14 +528,9 @@ pub fn load_canonical_placeholder_image(
     }
     // Deny-list pass: even inside an allowed prefix, certain subtrees
     // (macOS bundle internals, `.Trash`, secret stores) are off-limits.
-    // Normalise `\` → `/` so Windows paths hit the same forward-slash
-    // needles as Unix paths — see the `DENY_PATH_CONTAINS` doc-comment
-    // for the platform contract.
-    let canonical_str = canonical.to_string_lossy().replace('\\', "/");
-    if DENY_PATH_CONTAINS
-        .iter()
-        .any(|needle| canonical_str.contains(needle))
-    {
+    // Normalise `\` → `/` and ASCII-lowercase so case-insensitive
+    // filesystems (APFS/NTFS) and Windows paths hit every needle.
+    if matches_deny_list(canonical) {
         return Err(PlaceholderLoadError::OutsideAllowedPrefixes);
     }
 
@@ -609,7 +678,7 @@ pub fn recover_orphan_placeholders_with_prefixes_and_caps(
     // Pre-compute canonical paths of the already-attached images so the
     // dedup is robust against non-canonical `file://` URIs from the
     // TUI side as well as percent-encoded URIs from non-TUI clients.
-    let attached_canonical: std::collections::HashSet<PathBuf> = raw_images
+    let mut attached_canonical: std::collections::HashSet<PathBuf> = raw_images
         .iter()
         .filter_map(|img| img.uri.as_deref().and_then(canonical_from_file_uri))
         .collect();
@@ -617,7 +686,16 @@ pub fn recover_orphan_placeholders_with_prefixes_and_caps(
     let mut recovered: usize = 0;
     let mut aggregate_bytes: usize = 0;
     for ph in placeholders {
-        let canonical = match dunce::canonicalize(Path::new(&ph.path)) {
+        let raw_path = Path::new(&ph.path);
+        if !is_lexically_within_allowed_prefixes(raw_path, allowed_prefixes) {
+            tracing::warn!(
+                path = ?ph.path,
+                error = %PlaceholderLoadError::OutsideAllowedPrefixes,
+                "placeholder_images: orphan placeholder failed to load",
+            );
+            continue;
+        }
+        let canonical = match dunce::canonicalize(raw_path) {
             Ok(c) => c,
             Err(_) => {
                 tracing::warn!(
@@ -653,6 +731,7 @@ pub fn recover_orphan_placeholders_with_prefixes_and_caps(
                         // too) and avoiding position-based collisions.
                         .meta(display_number_meta(ph.display_number)),
                 );
+                attached_canonical.insert(canonical);
                 recovered += 1;
             }
             Err(e) => {
@@ -1459,6 +1538,68 @@ mod tests {
         // the bytes against the on-disk PNG.
         assert_eq!(loaded.mime_type, "image/png");
         assert_eq!(loaded.data, PNG_BYTES);
+    }
+
+    #[test]
+    fn load_placeholder_image_outside_allowlist_nonexistent_avoids_existence_oracle() {
+        let allowed = tempfile::tempdir().unwrap();
+        let allowed_canon = dunce::canonicalize(allowed.path()).unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let existing = write_png(outside.path(), "exists.png");
+        let nonexistent = outside.path().join("does-not-exist-anywhere.png");
+
+        let err_exists = load_placeholder_image(
+            existing.to_str().unwrap(),
+            std::slice::from_ref(&allowed_canon),
+        )
+        .unwrap_err();
+        let err_missing = load_placeholder_image(
+            nonexistent.to_str().unwrap(),
+            std::slice::from_ref(&allowed_canon),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err_exists, PlaceholderLoadError::OutsideAllowedPrefixes),
+            "existing outside path must return OutsideAllowedPrefixes, got: {err_exists:?}"
+        );
+        assert!(
+            matches!(err_missing, PlaceholderLoadError::OutsideAllowedPrefixes),
+            "nonexistent outside path must also return OutsideAllowedPrefixes (no oracle), got: {err_missing:?}"
+        );
+    }
+
+    #[test]
+    fn load_placeholder_image_rejects_deny_list_case_insensitively() {
+        let root = tempfile::tempdir().unwrap();
+        for upper in [".SSH", ".AWS", ".Gnupg", ".TRASH"] {
+            let sub = root.path().join(upper);
+            std::fs::create_dir_all(&sub).unwrap();
+            let png = write_png(&sub, "key.png");
+            let allowed = vec![dunce::canonicalize(root.path()).unwrap()];
+            let err = load_placeholder_image(png.to_str().unwrap(), &allowed).unwrap_err();
+            assert!(
+                matches!(err, PlaceholderLoadError::OutsideAllowedPrefixes),
+                "uppercase deny dir {upper:?} must be rejected, got: {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn recover_orphan_placeholders_deduplicates_repeated_orphan_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_png(dir.path(), "repeat.png");
+        let canon = dunce::canonicalize(&path).unwrap();
+        let query = format!(
+            "[Image #1: {}] [Image #2: {}] [Image #3: {}]",
+            canon.display(),
+            canon.display(),
+            canon.display()
+        );
+        let mut raw: Vec<agent_client_protocol::ImageContent> = Vec::new();
+        let allowed = vec![dunce::canonicalize(dir.path()).unwrap()];
+        let n = recover_orphan_placeholders_with_prefixes(&query, &mut raw, &allowed);
+        assert_eq!(n, 1, "repeated orphan path must be recovered only once");
+        assert_eq!(raw.len(), 1);
     }
 
     #[test]
