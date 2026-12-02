@@ -121,8 +121,9 @@ pub fn render_preview_overlay(
     let lines: Vec<&str> = content.lines().collect();
     let total = lines.len();
 
-    // Don't render if content is empty or area is too small
-    if total == 0 || area.height < config.min_height || area.width < config.min_width {
+    // Don't render if content is empty or area is too small (accounting for bottom_gap)
+    let avail_height = area.height.saturating_sub(config.bottom_gap);
+    if total == 0 || avail_height < config.min_height || area.width < config.min_width {
         return None;
     }
 
@@ -135,13 +136,21 @@ pub fn render_preview_overlay(
     };
 
     // Box dimensions: border(1) + content + border(1)
-    let box_height = (content_lines as u16 + 2).min(area.height);
+    let box_height = u16::try_from(content_lines)
+        .unwrap_or(u16::MAX)
+        .saturating_add(2)
+        .min(avail_height);
     let box_width = ((area.width as f32) * config.width_ratio) as u16;
+    if box_height < 2 || box_width < 2 {
+        return None;
+    }
 
-    // Anchor at bottom of area
-    let anchor_bottom = area.y + area.height - config.bottom_gap;
-    let box_x = area.x + (area.width.saturating_sub(box_width)) / 2;
-    let box_y = anchor_bottom.saturating_sub(box_height);
+    // Anchor at bottom of area (respecting bottom_gap)
+    let anchor_bottom = area.y.saturating_add(avail_height);
+    let box_x = area
+        .x
+        .saturating_add(area.width.saturating_sub(box_width) / 2);
+    let box_y = anchor_bottom.saturating_sub(box_height).max(area.y);
 
     let box_area = Rect {
         x: box_x,
@@ -588,6 +597,31 @@ mod tests {
             assert_eq!(buf[(x, y)].symbol(), "─", "col {x}");
         }
         assert_corners(&buf, rect);
+    }
+
+    #[test]
+    fn test_bottom_gap_exceeding_height_returns_none_without_underflow() {
+        let area = Rect::new(0, 0, 40, 5);
+        let mut buf = Buffer::empty(area);
+        let config = PreviewConfig {
+            min_height: 5,
+            bottom_gap: 6,
+            ..Default::default()
+        };
+        assert_eq!(
+            render_preview_overlay(&mut buf, area, "line1\nline2", test_style(), config),
+            None
+        );
+
+        let config_zero_min = PreviewConfig {
+            min_height: 0,
+            bottom_gap: 6,
+            ..Default::default()
+        };
+        assert_eq!(
+            render_preview_overlay(&mut buf, area, "line1", test_style(), config_zero_min),
+            None
+        );
     }
 
     /// Helper: convert buffer to string for assertions.

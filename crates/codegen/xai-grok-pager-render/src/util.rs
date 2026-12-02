@@ -173,28 +173,28 @@ pub fn decode_html_entities(s: &str) -> std::borrow::Cow<'_, str> {
 
 pub fn parse_schedule_interval_secs(human: &str) -> Option<u64> {
     let s = human.trim_start();
-    if !s.starts_with("every ") {
-        return None;
-    }
-    let rest = s[6..].trim_start();
+    let rest = s.strip_prefix("every ")?.trim_start();
     let (num_str, unit) = if let Some(sp) = rest.find(char::is_whitespace) {
-        (&rest[..sp], &rest[sp + 1..])
-    } else if rest.len() >= 2 {
-        let (d, u) = rest.split_at(rest.len() - 1);
-        (d, u)
+        let ws_len = rest[sp..].chars().next()?.len_utf8();
+        (&rest[..sp], &rest[sp + ws_len..])
     } else {
-        return None;
+        let last = rest.chars().next_back()?;
+        let split_at = rest.len() - last.len_utf8();
+        if split_at == 0 {
+            return None;
+        }
+        rest.split_at(split_at)
     };
     let n: u64 = num_str.parse().ok()?;
     let unit = unit.trim();
-    let secs_per = match unit {
+    let secs_per: u64 = match unit {
         "s" | "second" | "seconds" => 1,
         "m" | "minute" | "minutes" => 60,
         "h" | "hour" | "hours" => 3600,
         "d" | "day" | "days" => 86400,
         _ => return None,
     };
-    Some(n * secs_per)
+    n.checked_mul(secs_per)
 }
 
 pub fn unix_now() -> i64 {
@@ -514,5 +514,19 @@ mod tests {
             Some(home) => unsafe { std::env::set_var("HOME", home) },
             None => unsafe { std::env::remove_var("HOME") },
         }
+    }
+
+    #[test]
+    fn parse_schedule_interval_secs_handles_multibyte_utf8_and_overflow() {
+        assert_eq!(parse_schedule_interval_secs("every 5\u{00A0}m"), Some(300));
+        assert_eq!(parse_schedule_interval_secs("every 5分"), None);
+        assert_eq!(parse_schedule_interval_secs("every 分"), None);
+        assert_eq!(
+            parse_schedule_interval_secs("every 999999999999999999d"),
+            None
+        );
+        assert_eq!(parse_schedule_interval_secs("every 5m"), Some(300));
+        assert_eq!(parse_schedule_interval_secs("every 2 hours"), Some(7200));
+        assert_eq!(parse_schedule_interval_secs("every 1 day"), Some(86_400));
     }
 }

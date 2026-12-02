@@ -48,7 +48,8 @@ fn theme_kind_from_u8(byte: u8) -> ThemeKind {
         x if x == ThemeKind::TokyoNight as u8 => ThemeKind::TokyoNight,
         x if x == ThemeKind::RosePineMoon as u8 => ThemeKind::RosePineMoon,
         x if x == ThemeKind::OscuraMidnight as u8 => ThemeKind::OscuraMidnight,
-        x if x == ThemeKind::Auto as u8 => ThemeKind::Auto,
+        // `ThemeKind::Auto` must never be stored in `CURRENT`; fall back to a
+        // concrete theme if a corrupted byte is ever observed.
         _ => ThemeKind::GrokNight,
     }
 }
@@ -86,7 +87,8 @@ pub fn current_kind() -> ThemeKind {
         // disk read is idempotent and `store` is atomic. Worst case
         // both threads call `load_from_disk` once.
         if let Some(kind) = load_from_disk() {
-            CURRENT.store(kind as u8, Ordering::Relaxed);
+            let resolved = resolve_for_cache(kind);
+            CURRENT.store(resolved as u8, Ordering::Relaxed);
         }
         LOADED.store(true, Ordering::Release);
     }
@@ -98,9 +100,22 @@ pub fn current_kind() -> ThemeKind {
 /// Used by the dispatcher (after `Action::SetTheme` is processed) and
 /// by the live-preview path during the picker. Disk-write happens via
 /// `Effect::PersistSetting`, NOT here.
+///
+/// `ThemeKind::Auto` is never stored unresolved in `CURRENT`: passing `Auto`
+/// enables auto-mode and resolves it to a concrete theme immediately.
 pub fn set(kind: ThemeKind) {
-    CURRENT.store(kind as u8, Ordering::Relaxed);
+    let resolved = resolve_for_cache(kind);
+    CURRENT.store(resolved as u8, Ordering::Relaxed);
     LOADED.store(true, Ordering::Release);
+}
+
+fn resolve_for_cache(kind: ThemeKind) -> ThemeKind {
+    if kind.is_auto() {
+        set_auto_mode(true);
+        resolve_auto()
+    } else {
+        kind
+    }
 }
 
 // -- Terminal-native lock (minimal mode) --------------------------------------
@@ -234,7 +249,13 @@ fn resolve_from_config(config_theme: Option<ThemeKind>, osc11_fallback: bool) ->
 fn resolve_from_appearance(appearance: Option<system_appearance::SystemAppearance>) -> ThemeKind {
     let config = auto_theme_config();
     appearance
-        .map(|a| system_appearance::to_theme_kind(a, config.dark_theme, config.light_theme))
+        .map(|a| {
+            system_appearance::to_theme_kind(
+                a,
+                config.dark_theme.filter(|k| !k.is_auto()),
+                config.light_theme.filter(|k| !k.is_auto()),
+            )
+        })
         .unwrap_or(ThemeKind::GrokNight)
 }
 
@@ -882,6 +903,22 @@ mod tests {
                 LOADED.load(Ordering::Acquire),
                 "current_kind must NOT flip LOADED back to false"
             );
+        });
+    }
+
+    #[test]
+    fn set_auto_resolves_concrete_theme_and_never_stores_auto() {
+        with_test_env(|| {
+            system_appearance::set_mock(Some(system_appearance::SystemAppearance::Light));
+            set(ThemeKind::Auto);
+            assert!(is_auto_mode());
+            assert_eq!(current_kind(), ThemeKind::GrokDay);
+            assert_ne!(CURRENT.load(Ordering::Relaxed), ThemeKind::Auto as u8);
+
+            system_appearance::set_mock(Some(system_appearance::SystemAppearance::Dark));
+            set(ThemeKind::Auto);
+            assert_eq!(current_kind(), ThemeKind::GrokNight);
+            assert_ne!(CURRENT.load(Ordering::Relaxed), ThemeKind::Auto as u8);
         });
     }
 }

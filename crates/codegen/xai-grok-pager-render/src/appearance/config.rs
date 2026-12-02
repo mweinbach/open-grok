@@ -1705,6 +1705,9 @@ fn parse_color_string(s: &str) -> Result<Color, String> {
 
 fn parse_hex_color(hex: &str) -> Result<Color, String> {
     let hex = hex.trim_start_matches('#');
+    if !hex.is_ascii() {
+        return Err(format!("invalid hex color: #{hex}"));
+    }
     let (r, g, b) = match hex.len() {
         3 => {
             let r = u8::from_str_radix(&hex[0..1], 16).map_err(|e| e.to_string())? * 17;
@@ -2516,5 +2519,28 @@ gutter_bg = true
         let template = RawAppearanceConfig::to_toml_with_comments();
         assert!(!template.contains("body_dim_italic"));
         assert!(!template.contains("collapsed_expand_hint"));
+    }
+
+    #[test]
+    fn parse_hex_color_rejects_multibyte_utf8_without_panicking() {
+        assert!(parse_hex_color("#€").is_err());
+        assert!(parse_hex_color("#€€").is_err());
+        assert!(parse_color_string("#€").is_err());
+        assert!(parse_color_string("#€€").is_err());
+        assert_eq!(
+            parse_hex_color("#abc").unwrap(),
+            Color::Rgb(0xaa, 0xbb, 0xcc)
+        );
+        assert_eq!(
+            parse_hex_color("#123456").unwrap(),
+            Color::Rgb(0x12, 0x34, 0x56)
+        );
+        #[derive(serde::Deserialize)]
+        struct Wrapper {
+            #[allow(dead_code)]
+            color: OptionalColor,
+        }
+        assert!(toml::from_str::<Wrapper>("color = \"#€\"").is_err());
+        assert!(toml::from_str::<Wrapper>("color = \"#€€\"").is_err());
     }
 }
