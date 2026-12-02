@@ -120,3 +120,36 @@ fn format_mcp_image_expose_raw_block_has_no_data_prefix() {
     let out = format_mcp_image("image/jpeg", "ZZZZ", true);
     assert_eq!(1, out.matches("data:image/").count());
 }
+
+#[test]
+fn call_result_enforces_byte_cap_on_utf8_boundary() {
+    use super::{MAX_MCP_CALL_RESULT_BYTES, mcp_output_from_call_result_with_cap};
+
+    // Multi-byte UTF-8 text blocks exceeding a small cap must truncate cleanly on char boundary.
+    let result = CallToolResult::success(vec![
+        ContentBlock::text("é".repeat(50)),
+        ContentBlock::text("should not be appended"),
+    ]);
+    let out = mcp_output_from_call_result_with_cap("t".into(), "s".into(), result, false, 15);
+    let text = match out.output() {
+        MCPOutputDetails::OkayOutput(t) => t,
+        MCPOutputDetails::Error(e) => panic!("unexpected error: {e}"),
+    };
+    assert!(
+        text.starts_with(&"é".repeat(7)),
+        "expected clean char-boundary prefix, got: {text:?}"
+    );
+    assert!(
+        text.contains("truncated at 15 bytes"),
+        "expected truncation marker, got: {text:?}"
+    );
+    assert!(!text.contains("should not be appended"));
+
+    // Default cap bounds oversized call results end-to-end.
+    let huge = CallToolResult::success(vec![ContentBlock::text(
+        "x".repeat(MAX_MCP_CALL_RESULT_BYTES + 1024),
+    )]);
+    let text = okay_text(huge);
+    assert!(text.len() < MAX_MCP_CALL_RESULT_BYTES + 256);
+    assert!(text.contains("truncated at"));
+}

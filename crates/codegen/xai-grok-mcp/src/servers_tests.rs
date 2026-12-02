@@ -5547,3 +5547,65 @@ async fn cancelled_handshake_restores_after_a_contended_state_lock() {
     .await
     .expect("cancelled attempt eventually restores state");
 }
+
+#[test]
+fn sanitize_descriptor_segment_rejects_dot_and_dotdot_and_separators() {
+    for bad in [".", "..", "...", "", "/", "\\", "../escape", "a/b\\c"] {
+        let seg = sanitize_descriptor_segment(bad);
+        assert!(!seg.is_empty(), "segment for {bad:?} must not be empty");
+        assert_ne!(seg, ".", "segment for {bad:?} must not be '.'");
+        assert_ne!(seg, "..", "segment for {bad:?} must not be '..'");
+        assert!(
+            !seg.contains('/') && !seg.contains('\\'),
+            "segment for {bad:?} must not contain separators: {seg:?}"
+        );
+        let mut comps = std::path::Path::new(&seg).components();
+        assert!(
+            matches!(comps.next(), Some(std::path::Component::Normal(_))) && comps.next().is_none(),
+            "segment for {bad:?} must be a single normal path component: {seg:?}"
+        );
+    }
+    assert_eq!(sanitize_descriptor_segment("keep-1.2_x"), "keep-1.2_x");
+}
+
+#[test]
+fn list_tools_paginator_stops_on_cycle_page_cap_and_tool_cap() {
+    // Repeated cursor cycle detection.
+    let mut paginator = ListToolsPaginator::default();
+    assert_eq!(
+        paginator.advance(5, Some("page-2".to_string()), "srv"),
+        Some("page-2".to_string())
+    );
+    assert_eq!(
+        paginator.advance(5, Some("page-2".to_string()), "srv"),
+        None,
+        "repeated cursor must stop pagination"
+    );
+
+    // Empty cursor stops immediately.
+    let mut paginator = ListToolsPaginator::default();
+    assert_eq!(paginator.advance(1, Some(String::new()), "srv"), None);
+
+    // Page count cap stops at MAX_MCP_LIST_TOOLS_PAGES.
+    let mut paginator = ListToolsPaginator::default();
+    for i in 1..MAX_MCP_LIST_TOOLS_PAGES {
+        assert_eq!(
+            paginator.advance(1, Some(format!("c-{i}")), "srv"),
+            Some(format!("c-{i}"))
+        );
+    }
+    assert_eq!(
+        paginator.advance(1, Some("overflow".to_string()), "srv"),
+        None,
+        "page cap must halt pagination"
+    );
+
+    // Tool count cap stops at MAX_MCP_LIST_TOOLS_COUNT.
+    let mut paginator = ListToolsPaginator::default();
+    assert_eq!(
+        paginator.advance(MAX_MCP_LIST_TOOLS_COUNT, Some("next".to_string()), "srv"),
+        None,
+        "tool cap must halt pagination"
+    );
+    assert_eq!(paginator.remaining_tool_budget(), 0);
+}

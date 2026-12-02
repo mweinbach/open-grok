@@ -13,7 +13,7 @@
 //! Owning the descriptor I/O here keeps `acp_session.rs` thin.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use crate::session::mcp_servers::{McpClient, sanitize_descriptor_segment};
@@ -26,10 +26,40 @@ pub(crate) struct GatewayToolDescriptor {
     pub(crate) json_schema: serde_json::Value,
 }
 
+/// Verify `child` is a direct single-segment normal child of `root` and, if it
+/// already exists on disk, is not a symlink escaping `root`.
+fn is_safe_contained_child(root: &Path, child: &Path) -> bool {
+    if child.parent() != Some(root) {
+        return false;
+    }
+    let Ok(rel) = child.strip_prefix(root) else {
+        return false;
+    };
+    let mut comps = rel.components();
+    let Some(Component::Normal(name)) = comps.next() else {
+        return false;
+    };
+    if comps.next().is_some() || name.is_empty() || name == "." || name == ".." {
+        return false;
+    }
+    if let Ok(meta) = std::fs::symlink_metadata(child)
+        && meta.file_type().is_symlink()
+    {
+        return false;
+    }
+    true
+}
+
 /// Per-server descriptor folder: `<mcps_root>/<sanitized server name>`. Uses the
 /// sanitizer shared with `xai-grok-mcp` so the advertised folder matches disk.
 pub(crate) fn server_descriptor_dir(mcps_root: &Path, server_name: &str) -> PathBuf {
-    mcps_root.join(sanitize_descriptor_segment(server_name))
+    let segment = sanitize_descriptor_segment(server_name);
+    let candidate = mcps_root.join(&segment);
+    if is_safe_contained_child(mcps_root, &candidate) {
+        candidate
+    } else {
+        mcps_root.join("_")
+    }
 }
 
 /// Upsert the on-disk tool descriptors for the given connected clients.
@@ -44,6 +74,15 @@ pub(crate) async fn materialize_descriptors_for_clients(
 ) {
     for (name, client) in clients {
         let server_dir = server_descriptor_dir(mcps_root, &name);
+        if !is_safe_contained_child(mcps_root, &server_dir) {
+            tracing::warn!(
+                server = %name,
+                path = %server_dir.display(),
+                root = %mcps_root.display(),
+                "refusing to materialize MCP descriptors outside mcps_root",
+            );
+            continue;
+        }
         if let Err(e) = client.materialize_descriptors(&server_dir).await {
             tracing::warn!(
                 server = %name,
@@ -91,6 +130,15 @@ pub(crate) async fn materialize_descriptors_for_gateway_tools(
     if let Err(e) = tokio::task::spawn_blocking(move || {
         for connector_id in connectors {
             let server_dir = server_descriptor_dir(&mcps_root, &connector_id);
+            if !is_safe_contained_child(&mcps_root, &server_dir) {
+                tracing::warn!(
+                    connector = %connector_id,
+                    path = %server_dir.display(),
+                    root = %mcps_root.display(),
+                    "refusing to mutate managed gateway descriptor dir outside mcps_root",
+                );
+                continue;
+            }
             let tools_dir = server_dir.join("tools");
             let files = files_by_connector.remove(&connector_id).unwrap_or_default();
             let admitted: BTreeSet<String> = files.iter().map(|(name, _)| name.clone()).collect();
@@ -111,6 +159,9 @@ pub(crate) async fn materialize_descriptors_for_gateway_tools(
             }
 
             if files.is_empty() {
+                if !is_safe_contained_child(&mcps_root, &server_dir) {
+                    continue;
+                }
                 if let Err(e) = std::fs::remove_dir_all(&server_dir)
                     && e.kind() != std::io::ErrorKind::NotFound
                 {
@@ -136,6 +187,14 @@ pub(crate) async fn materialize_descriptors_for_gateway_tools(
 
             for (file_name, bytes) in files {
                 let path = tools_dir.join(&file_name);
+                if !is_safe_contained_child(&tools_dir, &path) {
+                    tracing::warn!(
+                        connector = %connector_id,
+                        path = %path.display(),
+                        "refusing to write managed gateway tool descriptor outside tools dir",
+                    );
+                    continue;
+                }
                 let write_result =
                     tempfile::NamedTempFile::new_in(&tools_dir).and_then(|mut tmp| {
                         std::io::Write::write_all(&mut tmp, &bytes)?;
@@ -413,5 +472,39 @@ mod tests {
         )
         .await;
         assert!(!temp.path().join("linear").exists());
+    }
+
+    #[tokio::test]
+    async fn dotdot_connector_cannot_escape_or_delete_parent_dir() {
+        let parent = tempfile::tempdir().unwrap();
+        let sentinel = parent.path().join("session_sentinel.json");
+        std::fs::write(&sentinel, "{}").unwrap();
+        let mcps_root = parent.path().join("mcps");
+        std::fs::create_dir_all(&mcps_root).unwrap();
+
+        for bad in [".", "..", "...", "../sibling", ""] {
+            let dir = server_descriptor_dir(&mcps_root, bad);
+            assert!(
+                is_safe_contained_child(&mcps_root, &dir),
+                "server_descriptor_dir({bad:?}) escaped mcps_root: {}",
+                dir.display()
+            );
+        }
+
+        // Regression for INV-SEC-16: connector_id == ".." with empty files must
+        // never delete parent session dir.
+        materialize_descriptors_for_gateway_tools(
+            &mcps_root,
+            Vec::new(),
+            vec!["..".into(), ".".into()],
+            HashSet::new(),
+        )
+        .await;
+
+        assert!(
+            sentinel.exists(),
+            "parent session sentinel must survive connector '..' cleanup"
+        );
+        assert!(mcps_root.exists(), "mcps_root must survive cleanup");
     }
 }

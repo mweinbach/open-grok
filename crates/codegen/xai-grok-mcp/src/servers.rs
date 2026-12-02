@@ -163,9 +163,83 @@ impl McpIcon {
     }
 }
 
+/// Maximum number of `tools/list` pagination pages fetched from a single MCP server.
+pub const MAX_MCP_LIST_TOOLS_PAGES: usize = 64;
+
+/// Maximum total tools accepted across all `tools/list` pages from a single MCP server.
+pub const MAX_MCP_LIST_TOOLS_COUNT: usize = 4_096;
+
+/// Bounded pagination state for `tools/list` loops against untrusted MCP servers.
+/// Enforces maximum page count, maximum total tool count, and repeated-cursor cycle detection.
+#[derive(Debug, Default)]
+pub(crate) struct ListToolsPaginator {
+    pages: usize,
+    total_tools: usize,
+    seen_cursors: std::collections::HashSet<String>,
+}
+
+impl ListToolsPaginator {
+    pub(crate) fn remaining_tool_budget(&self) -> usize {
+        MAX_MCP_LIST_TOOLS_COUNT.saturating_sub(self.total_tools)
+    }
+
+    /// Record a fetched page and determine whether pagination should continue
+    /// with `next_cursor`. Returns `None` when pagination must stop (no cursor,
+    /// empty/repeated cursor, page limit reached, or tool limit reached).
+    pub(crate) fn advance(
+        &mut self,
+        accepted_tools: usize,
+        next_cursor: Option<String>,
+        server_name: &str,
+    ) -> Option<String> {
+        self.pages += 1;
+        self.total_tools = self.total_tools.saturating_add(accepted_tools);
+
+        let next = next_cursor?;
+        if next.is_empty() {
+            tracing::warn!(
+                server = %server_name,
+                pages = self.pages,
+                "stopping MCP tools/list pagination on empty next_cursor"
+            );
+            return None;
+        }
+        if self.total_tools >= MAX_MCP_LIST_TOOLS_COUNT {
+            tracing::warn!(
+                server = %server_name,
+                total_tools = self.total_tools,
+                limit = MAX_MCP_LIST_TOOLS_COUNT,
+                "stopping MCP tools/list pagination at tool count cap"
+            );
+            return None;
+        }
+        if self.pages >= MAX_MCP_LIST_TOOLS_PAGES {
+            tracing::warn!(
+                server = %server_name,
+                pages = self.pages,
+                limit = MAX_MCP_LIST_TOOLS_PAGES,
+                "stopping MCP tools/list pagination at page cap"
+            );
+            return None;
+        }
+        if !self.seen_cursors.insert(next.clone()) {
+            tracing::warn!(
+                server = %server_name,
+                pages = self.pages,
+                "stopping MCP tools/list pagination on repeated cursor cycle"
+            );
+            return None;
+        }
+        Some(next)
+    }
+}
+
 /// Sanitize an MCP server or tool name into a single safe path segment
 /// (e.g. `"user-Hugging Face"` becomes `user-Hugging_Face`). Shared so the
 /// per-server folder advertised in the prompt matches the tool files on disk.
+///
+/// Never returns empty, `"."`, `".."`, any all-dot segment, or any string
+/// containing path separators.
 pub fn sanitize_descriptor_segment(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
@@ -176,7 +250,10 @@ pub fn sanitize_descriptor_segment(s: &str) -> String {
         }
     }
     if out.is_empty() {
-        out.push('_');
+        return "_".to_string();
+    }
+    if out.bytes().all(|b| b == b'.') {
+        return "_".repeat(out.len());
     }
     out
 }
@@ -5305,13 +5382,17 @@ impl McpClient {
         // `std::fs` (this runs on every MCP tool-set change, not just startup).
         let mut files: Vec<(String, Vec<u8>)> = Vec::new();
         let mut cursor: Option<String> = None;
+        let mut paginator = ListToolsPaginator::default();
         loop {
             let result = mcp_service
                 .list_tools(Some(
                     PaginatedRequestParams::default().with_cursor(cursor.clone()),
                 ))
                 .await?;
-            for tool in result.tools {
+            let budget = paginator.remaining_tool_budget();
+            let mut accepted = 0usize;
+            for tool in result.tools.into_iter().take(budget) {
+                accepted += 1;
                 let descriptor = serde_json::json!({
                     "name": tool.name.as_ref(),
                     "description": tool.description.as_deref(),
@@ -5329,7 +5410,7 @@ impl McpClient {
                     ),
                 }
             }
-            match result.next_cursor {
+            match paginator.advance(accepted, result.next_cursor, &self.server_name) {
                 Some(next) => cursor = Some(next),
                 None => break,
             }
@@ -5351,6 +5432,14 @@ impl McpClient {
             let mut written = 0usize;
             for (file_name, bytes) in files {
                 let path = tools_dir.join(&file_name);
+                if path.parent() != Some(tools_dir.as_path()) {
+                    tracing::warn!(
+                        file_name = %file_name,
+                        path = %path.display(),
+                        "refusing to write MCP tool descriptor outside tools dir",
+                    );
+                    continue;
+                }
                 let write_result =
                     tempfile::NamedTempFile::new_in(&tools_dir).and_then(|mut tmp| {
                         std::io::Write::write_all(&mut tmp, &bytes)?;
@@ -5423,6 +5512,7 @@ impl McpClient {
 
         let mut all_tools = Vec::new();
         let mut cursor: Option<String> = None;
+        let mut paginator = ListToolsPaginator::default();
 
         let _list_tools_timer = xai_grok_telemetry::instrumentation::timer("mcp_list_tools");
         loop {
@@ -5432,9 +5522,11 @@ impl McpClient {
                 ))
                 .await?;
 
-            all_tools.extend(list_tools_result.tools);
+            let budget = paginator.remaining_tool_budget();
+            let accepted = list_tools_result.tools.len().min(budget);
+            all_tools.extend(list_tools_result.tools.into_iter().take(budget));
 
-            match list_tools_result.next_cursor {
+            match paginator.advance(accepted, list_tools_result.next_cursor, &self.server_name) {
                 Some(next) => cursor = Some(next),
                 None => break,
             }
