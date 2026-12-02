@@ -254,10 +254,11 @@ struct GitHubLatestRelease {
 /// not depend on an installed/authenticated `gh` CLI.
 #[doc(hidden)]
 pub async fn fetch_open_grok_release_version_from_api(api_url: &str) -> Result<String> {
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(15))
-        .user_agent("open-grok-updater")
-        .build()?;
+    let client = crate::auto_update::build_updater_http_client(
+        api_url,
+        Duration::from_secs(15),
+        Some("open-grok-updater"),
+    )?;
     let response = client.get(api_url).send().await?;
     if !response.status().is_success() {
         let status = response.status();
@@ -336,9 +337,8 @@ pub async fn fetch_gcs_version_from_base(channel: &str, base_url: &str) -> Resul
 
 async fn fetch_gcs_channel_pointer(channel: &str, base_url: &str) -> Result<String> {
     let url = format!("{}/{}", base_url, channel);
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(15))
-        .build()?;
+    let client =
+        crate::auto_update::build_updater_http_client(&url, Duration::from_secs(15), None)?;
 
     let max_retries: u32 = 3;
     let mut last_err = None;
@@ -515,10 +515,10 @@ pub fn installed_on_disk_version() -> Option<String> {
         std::fs::metadata(&app).ok()?;
         let name = target.file_name()?.to_str()?;
         version_from_versioned_binary_name(name, "open-grok").or_else(|| {
-            std::env::var_os(xai_grok_version::TEST_VERSION_ENV)
-                .is_some()
-                .then(|| version_from_versioned_binary_name(name, "grok"))
-                .flatten()
+            (xai_grok_version::allows_test_version_override()
+                && std::env::var_os(xai_grok_version::TEST_VERSION_ENV).is_some())
+            .then(|| version_from_versioned_binary_name(name, "grok"))
+            .flatten()
         })
     }
     #[cfg(not(unix))]

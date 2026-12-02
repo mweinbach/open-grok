@@ -180,6 +180,16 @@ pub enum RequirementsError {
         #[source]
         source: VersionOverrideError,
     },
+    #[error(
+        "requirements at {} cannot be validated under fail_closed because installed version '{version}' is not valid semver: {source}",
+        path.display()
+    )]
+    InvalidInstalledVersion {
+        path: PathBuf,
+        version: String,
+        #[source]
+        source: semver::Error,
+    },
 }
 
 /// `Ok(())` unless the layer opts into fail_closed AND has invalid
@@ -199,15 +209,39 @@ pub(crate) fn validate_requirements_layer(path: &Path) -> Result<(), Requirement
 /// (file or MDM). Reads `fail_closed` before applying overrides so a broken patch
 /// can't disable enforcement mid-load. `source` is the provenance label in the error.
 fn validate_requirements_value(
+    v: toml::Value,
+    source: &RequirementsSource,
+) -> Result<(), RequirementsError> {
+    validate_requirements_value_for_version(
+        v,
+        source,
+        &xai_grok_version::installed(),
+        xai_grok_version::installed_semver(),
+    )
+}
+
+fn validate_requirements_value_for_version(
     mut v: toml::Value,
     source: &RequirementsSource,
+    installed_raw: &str,
+    installed: Result<semver::Version, semver::Error>,
 ) -> Result<(), RequirementsError> {
     if v.as_table().is_none_or(|t| t.is_empty()) {
         return Ok(());
     }
     let fail_closed = resolve_fail_closed_mode(&v);
-    let Ok(version) = xai_grok_version::installed_semver() else {
-        return Ok(());
+    let version = match installed {
+        Ok(version) => version,
+        Err(err) => {
+            if fail_closed {
+                return Err(RequirementsError::InvalidInstalledVersion {
+                    path: PathBuf::from(source.label().as_ref()),
+                    version: installed_raw.to_string(),
+                    source: err,
+                });
+            }
+            return Ok(());
+        }
     };
     if let Err(e) = apply_version_overrides(&mut v, &version)
         && fail_closed
@@ -472,5 +506,23 @@ minimum_version = "not-a-version"
         let soft: toml::Value =
             toml::from_str("[[version_overrides]]\nminimum_version = \"not-a-version\"\n").unwrap();
         assert!(validate_requirements_value(soft, &RequirementsSource::Mdm).is_ok());
+    }
+
+    #[test]
+    fn fail_closed_rejects_unparseable_installed_version() {
+        let reqs: toml::Value = toml::from_str(
+            "fail_closed = true\n[[version_overrides]]\nminimum_version = \"1.0.0\"\n[version_overrides.features]\ntelemetry = false\n",
+        )
+        .unwrap();
+        let res = validate_requirements_value_for_version(
+            reqs,
+            &RequirementsSource::Mdm,
+            "not-semver",
+            semver::Version::parse("not-semver"),
+        );
+        assert!(matches!(
+            res,
+            Err(RequirementsError::InvalidInstalledVersion { .. })
+        ));
     }
 }

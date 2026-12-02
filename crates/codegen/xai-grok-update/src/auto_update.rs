@@ -445,7 +445,14 @@ fn disk_version_for_installer(installer: &str) -> Option<String> {
 fn env_installer() -> Option<&'static str> {
     // Legacy installer overrides exist solely for this crate's compatibility
     // tests. Shipping Open Grok processes never honor an xAI/npm updater lane.
-    if !cfg!(test) && std::env::var_os(xai_grok_version::TEST_VERSION_ENV).is_none() {
+    let allow = cfg!(test)
+        || (xai_grok_version::allows_test_version_override()
+            && std::env::var_os(xai_grok_version::TEST_VERSION_ENV).is_some());
+    env_installer_for(allow)
+}
+
+fn env_installer_for(allow_legacy_override: bool) -> Option<&'static str> {
+    if !allow_legacy_override {
         return None;
     }
     if let Ok(v) = std::env::var("GROK_INSTALLER") {
@@ -1294,6 +1301,91 @@ fn parallel_chunk_count(size: u64) -> u64 {
     (size_mb / 16).clamp(1, 8)
 }
 
+fn is_loopback_host(host: &str) -> bool {
+    matches!(
+        host.to_ascii_lowercase().as_str(),
+        "127.0.0.1" | "localhost" | "::1" | "[::1]"
+    )
+}
+
+fn allowed_redirect_hosts(initial: &url::Url) -> Vec<String> {
+    let mut hosts = Vec::new();
+    if let Some(host) = initial.host_str() {
+        let lower = host.to_ascii_lowercase();
+        hosts.push(lower.clone());
+        if matches!(lower.as_str(), "github.com" | "api.github.com") {
+            for pinned in [
+                "github.com",
+                "api.github.com",
+                "objects.githubusercontent.com",
+                "release-assets.githubusercontent.com",
+                "github-releases.githubusercontent.com",
+            ] {
+                if !hosts.iter().any(|h| h == pinned) {
+                    hosts.push(pinned.to_string());
+                }
+            }
+        }
+    }
+    hosts
+}
+
+pub(crate) fn validate_updater_url(initial_url: &str) -> Result<(url::Url, bool)> {
+    let initial = url::Url::parse(initial_url)
+        .with_context(|| format!("invalid updater URL: '{initial_url}'"))?;
+    let allow_http_loopback = initial.scheme() == "http"
+        && initial.host_str().is_some_and(is_loopback_host)
+        && (cfg!(test) || xai_grok_version::allows_test_version_override());
+    if !allow_http_loopback && initial.scheme() != "https" {
+        anyhow::bail!("refusing non-HTTPS updater URL: {initial_url}");
+    }
+    Ok((initial, allow_http_loopback))
+}
+
+/// Build an updater HTTP client that enforces HTTPS-only transport, refuses
+/// HTTPS→HTTP redirect downgrades, and restricts redirects to pinned hosts.
+pub(crate) fn build_updater_http_client(
+    initial_url: &str,
+    timeout: Duration,
+    user_agent: Option<&str>,
+) -> Result<reqwest::Client> {
+    let (initial, allow_http_loopback) = validate_updater_url(initial_url)?;
+    let initial_scheme_https = initial.scheme() == "https";
+    let allowed_hosts = allowed_redirect_hosts(&initial);
+    let redirect_policy = reqwest::redirect::Policy::custom(move |attempt| {
+        if attempt.previous().len() >= 10 {
+            return attempt.error("too many redirects while downloading update");
+        }
+        let next_scheme = attempt.url().scheme();
+        let had_https = initial_scheme_https
+            || attempt
+                .previous()
+                .iter()
+                .any(|prev| prev.scheme() == "https");
+        if (had_https || !allow_http_loopback) && next_scheme != "https" {
+            return attempt.error("refusing HTTPS-to-HTTP redirect downgrade during update");
+        }
+        let next_host = attempt
+            .url()
+            .host_str()
+            .map(|h| h.to_ascii_lowercase())
+            .unwrap_or_default();
+        if !allowed_hosts.iter().any(|allowed| allowed == &next_host) {
+            return attempt.error(format!(
+                "refusing untrusted updater redirect host '{next_host}'"
+            ));
+        }
+        attempt.follow()
+    });
+    let mut builder = reqwest::Client::builder()
+        .timeout(timeout)
+        .redirect(redirect_policy);
+    if let Some(ua) = user_agent {
+        builder = builder.user_agent(ua);
+    }
+    Ok(builder.build()?)
+}
+
 /// Try a parallel byte-range download to `dest`. Returns Err if the server
 /// doesn't advertise a Content-Length, the file is too small to be worth
 /// splitting, the range request is rejected, or any chunk transfer fails.
@@ -1303,20 +1395,28 @@ async fn try_parallel_download(
     dest: &std::path::Path,
     with_progress: bool,
 ) -> Result<()> {
-    let client = reqwest::Client::builder()
-        .timeout(DOWNLOAD_REQUEST_TIMEOUT)
-        .build()?;
+    let client = build_updater_http_client(url, DOWNLOAD_REQUEST_TIMEOUT, None)?;
 
     let head = client.head(url).send().await?;
     if !head.status().is_success() {
         anyhow::bail!("HEAD failed: HTTP {}", head.status());
     }
     let size = head
-        .content_length()
+        .headers()
+        .get(reqwest::header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .or_else(|| head.content_length().filter(|&n| n > 0))
         .ok_or_else(|| anyhow::anyhow!("response missing Content-Length"))?;
     if size < PARALLEL_DOWNLOAD_MIN_BYTES {
         anyhow::bail!("file too small for parallel download ({} bytes)", size);
     }
+    let expected_etag = head
+        .headers()
+        .get(reqwest::header::ETAG)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
 
     let n_chunks = parallel_chunk_count(size);
     if n_chunks < 2 {
@@ -1359,7 +1459,20 @@ async fn try_parallel_download(
         let tmp = tmp.clone();
         let client = client.clone();
         let pb = pb.clone();
-        async move { download_range(&client, &url, &tmp, start, end, pb.as_ref()).await }
+        let expected_etag = expected_etag.clone();
+        async move {
+            download_range(
+                &client,
+                &url,
+                &tmp,
+                start,
+                end,
+                size,
+                expected_etag.as_deref(),
+                pb.as_ref(),
+            )
+            .await
+        }
     });
     let result = futures::future::try_join_all(tasks).await;
 
@@ -1380,21 +1493,29 @@ async fn try_parallel_download(
 }
 
 /// Fetch bytes `[start, end]` (inclusive) of `url` and write them at `start`
-/// in `dest`. Errors if the server doesn't return `206 Partial Content`.
+/// in `dest`. Errors if the server doesn't return `206 Partial Content`, or if
+/// `ETag`, `Content-Range`, `Content-Length`, or streamed byte count mismatch.
 ///
 /// Streams from the network into a `Vec<u8>` (so progress ticks smoothly as
 /// bytes arrive), then issues a single `spawn_blocking` per chunk to do the
 /// open + seek + write_all in `std::fs`. This avoids the per-write hop into
 /// tokio's blocking pool that `tokio::fs::File::write_all` performs on every
 /// ~8 KiB Bytes item from `bytes_stream()`.
+#[allow(clippy::too_many_arguments)]
 async fn download_range(
     client: &reqwest::Client,
     url: &str,
     dest: &std::path::Path,
     start: u64,
     end: u64,
+    total_size: u64,
+    expected_etag: Option<&str>,
     progress: Option<&ProgressBar>,
 ) -> Result<()> {
+    let expected_len = end
+        .checked_sub(start)
+        .and_then(|d| d.checked_add(1))
+        .ok_or_else(|| anyhow::anyhow!("invalid byte range {start}-{end}"))?;
     let resp = client
         .get(url)
         .header("Range", format!("bytes={}-{}", start, end))
@@ -1403,14 +1524,53 @@ async fn download_range(
     if resp.status() != reqwest::StatusCode::PARTIAL_CONTENT {
         anyhow::bail!("range request rejected: HTTP {}", resp.status());
     }
-    let mut buf = Vec::with_capacity((end - start + 1) as usize);
+    if let Some(expected) = expected_etag {
+        let actual_etag = resp
+            .headers()
+            .get(reqwest::header::ETAG)
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim);
+        if actual_etag != Some(expected) {
+            anyhow::bail!(
+                "parallel chunk ETag mismatch (expected {expected}, got {:?})",
+                actual_etag
+            );
+        }
+    }
+    let expected_range = format!("bytes {start}-{end}/{total_size}");
+    let actual_range = resp
+        .headers()
+        .get(reqwest::header::CONTENT_RANGE)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim);
+    if actual_range != Some(expected_range.as_str()) {
+        anyhow::bail!(
+            "parallel chunk Content-Range mismatch (expected '{expected_range}', got {:?})",
+            actual_range
+        );
+    }
+    if let Some(cl) = resp.content_length()
+        && cl != expected_len
+    {
+        anyhow::bail!("parallel chunk Content-Length mismatch (expected {expected_len}, got {cl})");
+    }
+    let mut buf = Vec::with_capacity(expected_len as usize);
     let mut stream = resp.bytes_stream();
     while let Some(chunk) = stream.next().await {
         let chunk = chunk?;
+        if (buf.len() as u64).saturating_add(chunk.len() as u64) > expected_len {
+            anyhow::bail!("parallel chunk exceeded expected length {expected_len} bytes");
+        }
         if let Some(pb) = progress {
             pb.inc(chunk.len() as u64);
         }
         buf.extend_from_slice(&chunk);
+    }
+    if buf.len() as u64 != expected_len {
+        anyhow::bail!(
+            "parallel chunk truncated: expected {expected_len} bytes, got {}",
+            buf.len()
+        );
     }
     let dest = dest.to_owned();
     tokio::task::spawn_blocking(move || -> std::io::Result<()> {
@@ -1441,9 +1601,7 @@ pub async fn download_with_progress(url: &str, dest: &std::path::Path) -> Result
         }
     }
 
-    let client = reqwest::Client::builder()
-        .timeout(DOWNLOAD_REQUEST_TIMEOUT)
-        .build()?;
+    let client = build_updater_http_client(url, DOWNLOAD_REQUEST_TIMEOUT, None)?;
     let resp = client.get(url).send().await?;
 
     if !resp.status().is_success() {
@@ -1478,16 +1636,25 @@ pub async fn download_with_progress(url: &str, dest: &std::path::Path) -> Result
     let tmp = tmp_download_path(dest);
     let mut file = tokio::fs::File::create(&tmp).await?;
     let mut stream = resp.bytes_stream();
+    let mut written: u64 = 0;
 
     while let Some(chunk) = stream.next().await {
         let chunk = chunk?;
         file.write_all(&chunk).await?;
+        written = written.saturating_add(chunk.len() as u64);
         pb.inc(chunk.len() as u64);
     }
     file.flush().await?;
     drop(file);
 
     pb.finish_and_clear();
+
+    if let Some(expected_size) = total_size
+        && written != expected_size
+    {
+        let _ = tokio::fs::remove_file(&tmp).await;
+        anyhow::bail!("download length mismatch: expected {expected_size} bytes, got {written}");
+    }
 
     publish_downloaded_artifact(&tmp, dest).await?;
     Ok(())
@@ -1503,9 +1670,7 @@ pub async fn download_silent(url: &str, dest: &std::path::Path) -> Result<()> {
         }
     }
 
-    let client = reqwest::Client::builder()
-        .timeout(DOWNLOAD_REQUEST_TIMEOUT)
-        .build()?;
+    let client = build_updater_http_client(url, DOWNLOAD_REQUEST_TIMEOUT, None)?;
     let resp = client.get(url).send().await?;
 
     if !resp.status().is_success() {
@@ -1514,16 +1679,26 @@ pub async fn download_silent(url: &str, dest: &std::path::Path) -> Result<()> {
         anyhow::bail!("Download failed: HTTP {}", resp.status());
     }
 
+    let total_size = resp.content_length();
     let tmp = tmp_download_path(dest);
     let mut file = tokio::fs::File::create(&tmp).await?;
     let mut stream = resp.bytes_stream();
+    let mut written: u64 = 0;
 
     while let Some(chunk) = stream.next().await {
         let chunk = chunk?;
         file.write_all(&chunk).await?;
+        written = written.saturating_add(chunk.len() as u64);
     }
     file.flush().await?;
     drop(file);
+
+    if let Some(expected_size) = total_size
+        && written != expected_size
+    {
+        let _ = tokio::fs::remove_file(&tmp).await;
+        anyhow::bail!("download length mismatch: expected {expected_size} bytes, got {written}");
+    }
 
     publish_downloaded_artifact(&tmp, dest).await?;
     Ok(())
@@ -1559,31 +1734,70 @@ async fn remove_stale_pager(bin_dir: &std::path::Path) {
 
 /// Fetch a CLI object from GCS. On Windows the public bucket may use a `.exe`
 /// suffix; try that first, then the extensionless name used on macOS/Linux.
+/// Returns the resolved download URL and asset name for checksum verification.
 async fn download_cli_artifact_from_gcs(
     gcs_base_url: &str,
     object_name: &str,
     dest: &std::path::Path,
     with_progress: bool,
-) -> Result<()> {
+) -> Result<(String, String)> {
     let base = gcs_base_url.trim_end_matches('/');
     #[cfg(windows)]
     {
-        let with_exe = format!("{}/{}.exe", base, object_name);
+        let exe_name = format!("{object_name}.exe");
+        let with_exe = format!("{base}/{exe_name}");
         let r = if with_progress {
             download_with_progress(&with_exe, dest).await
         } else {
             download_silent(&with_exe, dest).await
         };
         match r {
-            Ok(()) => return Ok(()),
+            Ok(()) => return Ok((with_exe, exe_name)),
             Err(e) => tracing::debug!("{with_exe} not found, trying extensionless: {e}"),
         }
     }
     let url = format!("{}/{}", base, object_name);
     if with_progress {
-        download_with_progress(&url, dest).await
+        download_with_progress(&url, dest).await?;
     } else {
-        download_silent(&url, dest).await
+        download_silent(&url, dest).await?;
+    }
+    Ok((url, object_name.to_string()))
+}
+
+async fn verify_legacy_artifact_checksum(
+    artifact_url: &str,
+    expected_asset: &str,
+    binary_path: &std::path::Path,
+    require_checksum: bool,
+) -> Result<()> {
+    let checksum_url = format!("{artifact_url}.sha256");
+    let checksum_tmp = tmp_download_path(binary_path);
+    let fetch = download_silent(&checksum_url, &checksum_tmp).await;
+    match fetch {
+        Ok(()) => {
+            let contents = tokio::fs::read_to_string(&checksum_tmp).await;
+            let _ = tokio::fs::remove_file(&checksum_tmp).await;
+            let expected = parse_published_checksum(&contents?, expected_asset)?;
+            let actual = sha256_file(binary_path).await?;
+            if actual != expected {
+                let _ = tokio::fs::remove_file(binary_path).await;
+                anyhow::bail!(
+                    "SHA-256 verification failed for legacy artifact (expected {expected}, got {actual}); current version was not changed"
+                );
+            }
+            Ok(())
+        }
+        Err(err) => {
+            let _ = tokio::fs::remove_file(&checksum_tmp).await;
+            if require_checksum {
+                let _ = tokio::fs::remove_file(binary_path).await;
+                anyhow::bail!(
+                    "refusing unsigned legacy artifact without published SHA-256 checksum: {err}"
+                );
+            }
+            Ok(())
+        }
     }
 }
 
@@ -1796,7 +2010,20 @@ async fn download_verified_from_base(
     eprintln!("  Downloading grok v{} ({})...", version, platform);
 
     // Published already +x (see `publish_downloaded_artifact`).
-    download_cli_artifact_from_gcs(gcs_base_url, &binary_name, &binary_path, true).await?;
+    let (artifact_url, artifact_name) =
+        download_cli_artifact_from_gcs(gcs_base_url, &binary_name, &binary_path, true).await?;
+
+    // Shipping builds always require SHA-256 verification on legacy artifacts
+    // (fail closed if missing or mismatched). Even in test/dev builds, verify
+    // whenever a `.sha256` sidecar is published.
+    let require_checksum = !xai_grok_version::allows_test_version_override();
+    verify_legacy_artifact_checksum(
+        &artifact_url,
+        &artifact_name,
+        &binary_path,
+        require_checksum,
+    )
+    .await?;
 
     // Smoke-test: run the binary before activating it. A truncated or
     // corrupt download is caught here and never becomes the active grok.
@@ -5380,5 +5607,126 @@ mod tests {
             agent_old.exists(),
             "other executables' leftovers must be untouched"
         );
+    }
+
+    #[test]
+    fn env_installer_disabled_when_legacy_override_not_allowed() {
+        assert_eq!(env_installer_for(false), None);
+    }
+
+    #[test]
+    fn validate_updater_url_rejects_non_loopback_http() {
+        assert!(validate_updater_url("http://example.com/open-grok").is_err());
+        assert!(validate_updater_url("https://github.com/mweinbach/open-grok/releases").is_ok());
+        assert!(validate_updater_url("http://127.0.0.1:8080/open-grok").is_ok());
+    }
+
+    #[tokio::test]
+    async fn updater_client_rejects_untrusted_redirect_host() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/asset"))
+            .respond_with(
+                ResponseTemplate::new(302).insert_header("location", "http://evil.example/payload"),
+            )
+            .mount(&server)
+            .await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("bin");
+        let err = download_silent(&format!("{}/asset", server.uri()), &dest)
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("untrusted updater redirect host")
+                || format!("{err:#}").contains("redirect"),
+            "unexpected error: {err:#}"
+        );
+    }
+
+    #[tokio::test]
+    async fn parallel_download_rejects_etag_mismatch_and_truncated_chunk() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let total = 32 * 1024 * 1024_usize;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            for _ in 0..4 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    if req.starts_with("HEAD ") {
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {total}\r\nETag: \"v1\"\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n"
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    } else {
+                        let resp = format!(
+                            "HTTP/1.1 206 Partial Content\r\nETag: \"v2\"\r\nContent-Range: bytes 0-16777215/{total}\r\nContent-Length: 4\r\nConnection: close\r\n\r\nabcd"
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    }
+                });
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("bin");
+        let err = try_parallel_download(&format!("http://{addr}/big"), &dest, false)
+            .await
+            .unwrap_err();
+        server.abort();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("ETag mismatch")
+                || msg.contains("Content-Length mismatch")
+                || msg.contains("truncated"),
+            "expected chunk integrity failure, got: {msg}"
+        );
+    }
+
+    #[tokio::test]
+    async fn legacy_checksum_verification_fails_closed_when_required_or_mismatched() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("grok-1.0.0-test");
+        std::fs::write(&bin, b"payload").unwrap();
+
+        // Missing .sha256 fails closed when require_checksum == true.
+        let url = format!("{}/grok-1.0.0-test", server.uri());
+        let err = verify_legacy_artifact_checksum(&url, "grok-1.0.0-test", &bin, true)
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("refusing unsigned legacy artifact"));
+        assert!(!bin.exists());
+
+        // Mismatched .sha256 fails closed even when require_checksum == false.
+        std::fs::write(&bin, b"payload").unwrap();
+        Mock::given(method("GET"))
+            .and(path("/grok-1.0.0-test.sha256"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_string(format!("{}  grok-1.0.0-test\n", "0".repeat(64))),
+            )
+            .mount(&server)
+            .await;
+        let err = verify_legacy_artifact_checksum(&url, "grok-1.0.0-test", &bin, false)
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("SHA-256 verification failed"));
+        assert!(!bin.exists());
     }
 }

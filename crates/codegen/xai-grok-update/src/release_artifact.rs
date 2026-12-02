@@ -5,7 +5,7 @@ use anyhow::{Context, Result};
 
 use super::{
     download_silent, download_with_progress, parse_published_checksum, publish_downloaded_artifact,
-    sha256_file, tmp_download_path,
+    sha256_file, tmp_download_path, validate_updater_url,
 };
 
 const MAX_DECODED_BYTES: u64 = 512 * 1024 * 1024;
@@ -33,6 +33,7 @@ pub(super) async fn download_verified(
     destination: &Path,
     with_progress: bool,
 ) -> Result<()> {
+    validate_updater_url(base)?;
     for (suffix, codec) in [
         (".zst", Codec::Zstd),
         (".gz", Codec::Gzip),

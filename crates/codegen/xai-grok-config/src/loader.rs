@@ -782,7 +782,12 @@ pub fn apply_version_overrides_with_registered(value: &mut toml::Value) -> std::
     match xai_grok_version::installed_semver() {
         Ok(version) => apply_version_overrides(value, &version)
             .map_err(|error| std::io::Error::other(error.redacted())),
-        Err(_) => {
+        Err(error) => {
+            if !xai_grok_version::allows_test_version_override() {
+                return Err(std::io::Error::other(format!(
+                    "installed version is not valid semver: {error}"
+                )));
+            }
             if let Some(table) = value.as_table_mut() {
                 table.remove(version_overrides::VERSION_OVERRIDES_KEY);
             }

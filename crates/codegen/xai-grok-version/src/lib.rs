@@ -144,12 +144,36 @@ fn classify_build_kind(registered: Option<BuildKind>, debug_assertions: bool) ->
     })
 }
 
-/// [`TEST_VERSION_ENV`] override first, then [`version`]. Trimmed so
-/// non-semver-aware callers can pass the result straight into parsing.
+/// Whether [`TEST_VERSION_ENV`] overrides are allowed in this build.
+///
+/// Shipping/release builds (optimized or release-stamped) never honor
+/// `GROK_TEST_VERSION` so an unprivileged environment variable cannot spoof
+/// the running version, bypass version policy or `fail_closed` requirements,
+/// strip admin `[[version_overrides]]`, or unlock legacy updater lanes.
+pub fn allows_test_version_override() -> bool {
+    allows_test_version_override_for(cfg!(test), cfg!(debug_assertions), is_release_build())
+}
+
+fn allows_test_version_override_for(
+    is_unit_test: bool,
+    debug_assertions: bool,
+    release_build: bool,
+) -> bool {
+    is_unit_test || (debug_assertions && !release_build)
+}
+
+/// [`TEST_VERSION_ENV`] override (test/debug non-release builds only), then
+/// [`version`]. Trimmed so non-semver-aware callers can pass the result
+/// straight into parsing.
 pub fn installed() -> String {
-    std::env::var(TEST_VERSION_ENV)
-        .map(|v| v.trim().to_string())
-        .unwrap_or_else(|_| version().to_string())
+    installed_for(allows_test_version_override())
+}
+
+fn installed_for(allow_test_override: bool) -> String {
+    if allow_test_override && let Ok(v) = std::env::var(TEST_VERSION_ENV) {
+        return v.trim().to_string();
+    }
+    version().to_string()
 }
 
 pub fn installed_semver() -> Result<Version, semver::Error> {
@@ -277,5 +301,26 @@ mod tests {
             initialize_cell(&cell, BuildInfo::release("2.0.0", "2.0.0 (def5678)")),
             Err(BuildInfo::release("2.0.0", "2.0.0 (def5678)"))
         );
+    }
+
+    #[test]
+    fn release_builds_never_honor_test_version_env_override() {
+        assert!(!allows_test_version_override_for(false, false, true));
+        assert!(!allows_test_version_override_for(false, true, true));
+        assert!(!allows_test_version_override_for(false, false, false));
+        assert!(allows_test_version_override_for(false, true, false));
+        assert!(allows_test_version_override_for(true, false, true));
+
+        let prior = std::env::var_os(TEST_VERSION_ENV);
+        // SAFETY: test-local env mutation restored immediately below.
+        unsafe { std::env::set_var(TEST_VERSION_ENV, "dev-build-spoof") };
+        assert_eq!(installed_for(false), version());
+        assert_eq!(installed_for(true), "dev-build-spoof");
+        unsafe {
+            match prior {
+                Some(v) => std::env::set_var(TEST_VERSION_ENV, v),
+                None => std::env::remove_var(TEST_VERSION_ENV),
+            }
+        }
     }
 }
