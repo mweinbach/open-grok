@@ -10,6 +10,8 @@
 //! work continues to stream to the new connection.
 
 use std::cell::RefCell;
+use std::collections::VecDeque;
+use std::io;
 use std::net::SocketAddr;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -27,17 +29,18 @@ use axum::{
     routing::get,
 };
 use futures::{SinkExt, StreamExt};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, simplex};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader, simplex};
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
-use tokio::time::Duration;
+use tokio::time::{Duration, Instant};
 use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
+use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
 use agent_client_protocol as acp;
 use xai_acp_lib::{
     AcpAgentGatewayReceiver as GatewayReceiver, AcpAgentGatewaySender as GatewaySender,
-    AcpClientMessage, LineBufferedRead,
+    AcpClientMessage, LineBufferedRead, MAX_LINE_SIZE,
 };
 
 use crate::agent::config::{Config as AgentConfig, ModelEntry};
@@ -46,13 +49,237 @@ use crate::agent::mvp_agent::MvpAgent;
 
 use indexmap::IndexMap;
 
-/// Swappable destination for the relay task.
-///
-/// Points at the current ACP connection's gateway sender. When no client is
-/// connected, the value is `None` and outbound messages are silently dropped
-/// (matching the old behaviour where the gateway channel's receiver was simply
-/// gone).
-type RelayDest = Rc<RefCell<Option<mpsc::UnboundedSender<AcpClientMessage>>>>;
+/// Maximum parked reverse-RPC requests held during a brief client reconnect window.
+const MAX_PARKED_RPCS: usize = 64;
+/// How long reverse-RPC requests survive waiting for a client reconnect before failing cleanly.
+const RECONNECT_PARK_GRACE: Duration = Duration::from_secs(30);
+
+struct ActiveClient {
+    id: u64,
+    tx: mpsc::UnboundedSender<AcpClientMessage>,
+    disconnect: CancellationToken,
+}
+
+struct ParkedRpc {
+    msg: AcpClientMessage,
+    expires_at: Instant,
+}
+
+/// Single-client relay router with reconnect parking for reverse-RPCs.
+struct RelayRouter {
+    active: Option<ActiveClient>,
+    parked_rpcs: VecDeque<ParkedRpc>,
+    next_client_id: u64,
+}
+
+impl RelayRouter {
+    fn new() -> Self {
+        Self {
+            active: None,
+            parked_rpcs: VecDeque::new(),
+            next_client_id: 1,
+        }
+    }
+
+    /// Install a new active client, cleanly disconnecting any prior active client
+    /// first so outbound traffic is never silently hijacked across live clients.
+    /// Returns the monotonic connection id assigned to the new client.
+    fn install_client(
+        &mut self,
+        tx: mpsc::UnboundedSender<AcpClientMessage>,
+        disconnect: CancellationToken,
+    ) -> u64 {
+        if let Some(prev) = self.active.take() {
+            warn!(
+                prev_client_id = prev.id,
+                "Superseding active WebSocket client with newly connected client"
+            );
+            prev.disconnect.cancel();
+            drop(prev.tx);
+        }
+        let id = self.next_client_id;
+        self.next_client_id = self.next_client_id.saturating_add(1);
+        self.active = Some(ActiveClient { id, tx, disconnect });
+        self.flush_parked(Instant::now());
+        id
+    }
+
+    /// Clear the active client slot only if it still matches `client_id`.
+    fn clear_client(&mut self, client_id: u64) {
+        if self.active.as_ref().is_some_and(|c| c.id == client_id) {
+            self.active = None;
+        }
+    }
+
+    fn route_message(&mut self, msg: AcpClientMessage, now: Instant, park_grace: Duration) {
+        let undelivered = if let Some(active) = &self.active {
+            match active.tx.send(msg) {
+                Ok(()) => return,
+                Err(mpsc::error::SendError(returned)) => {
+                    active.disconnect.cancel();
+                    self.active = None;
+                    returned
+                }
+            }
+        } else {
+            msg
+        };
+
+        if is_reverse_rpc(&undelivered) {
+            self.prune_expired(now);
+            if self.parked_rpcs.len() >= MAX_PARKED_RPCS {
+                let _ = self.parked_rpcs.pop_front();
+                warn!("Parked reverse-RPC buffer full; dropping oldest pending request");
+            }
+            self.parked_rpcs.push_back(ParkedRpc {
+                msg: undelivered,
+                expires_at: now + park_grace,
+            });
+        }
+    }
+
+    fn flush_parked(&mut self, now: Instant) {
+        self.prune_expired(now);
+        while let Some(parked) = self.parked_rpcs.pop_front() {
+            let Some(active) = &self.active else {
+                self.parked_rpcs.push_front(parked);
+                break;
+            };
+            if let Err(mpsc::error::SendError(returned)) = active.tx.send(parked.msg) {
+                active.disconnect.cancel();
+                self.active = None;
+                self.parked_rpcs.push_front(ParkedRpc {
+                    msg: returned,
+                    expires_at: parked.expires_at,
+                });
+                break;
+            }
+        }
+    }
+
+    /// Drop any expired parked reverse-RPCs (so their oneshots fail cleanly) and
+    /// return the earliest remaining expiry deadline, if any.
+    fn prune_expired(&mut self, now: Instant) -> Option<Instant> {
+        while let Some(front) = self.parked_rpcs.front() {
+            if front.expires_at <= now {
+                let _ = self.parked_rpcs.pop_front();
+            } else {
+                break;
+            }
+        }
+        self.parked_rpcs.front().map(|p| p.expires_at)
+    }
+
+    fn next_expiry(&self) -> Option<Instant> {
+        self.parked_rpcs.front().map(|p| p.expires_at)
+    }
+}
+
+fn is_reverse_rpc(msg: &AcpClientMessage) -> bool {
+    !matches!(
+        msg,
+        AcpClientMessage::SessionNotification(_) | AcpClientMessage::ExtNotification(_)
+    )
+}
+
+type SharedRelayRouter = Rc<RefCell<RelayRouter>>;
+
+/// Validate and normalize an inbound WebSocket text/UTF-8 frame before writing
+/// into the internal NDJSON pipe. Rejects oversized frames and embedded newlines
+/// (preventing NDJSON frame-splitting injection).
+fn sanitize_ws_inbound_frame(
+    raw: &str,
+    max_line_size: usize,
+) -> Result<Option<String>, &'static str> {
+    let trimmed = raw.trim_end_matches(['\r', '\n']);
+    if trimmed == "ping" || trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.len() > max_line_size {
+        return Err("WebSocket frame exceeds maximum ACP line size");
+    }
+    if trimmed.contains(['\n', '\r']) {
+        return Err("WebSocket frame contains embedded newline");
+    }
+    Ok(Some(trimmed.to_string()))
+}
+
+/// Read a single `\n`-delimited line from a Tokio `AsyncBufRead`, capped at
+/// `max_line_size` bytes before extending the buffer.
+async fn read_line_capped_tokio<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    max_line_size: usize,
+) -> io::Result<usize> {
+    buf.clear();
+    loop {
+        let (consumed, done) = {
+            let available = reader.fill_buf().await?;
+            if available.is_empty() {
+                return Ok(buf.len());
+            }
+            match available.iter().position(|&b| b == b'\n') {
+                Some(pos) => {
+                    let take = pos + 1;
+                    if buf.len().saturating_add(take) > max_line_size {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!(
+                                "ACP message exceeds {max_line_size} byte limit ({} bytes read)",
+                                buf.len().saturating_add(take)
+                            ),
+                        ));
+                    }
+                    buf.extend_from_slice(&available[..take]);
+                    (take, true)
+                }
+                None => {
+                    if buf.len().saturating_add(available.len()) > max_line_size {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!(
+                                "ACP message exceeds {max_line_size} byte limit ({} bytes read)",
+                                buf.len().saturating_add(available.len())
+                            ),
+                        ));
+                    }
+                    buf.extend_from_slice(available);
+                    (available.len(), false)
+                }
+            }
+        };
+        reader.consume(consumed);
+        if done {
+            return Ok(buf.len());
+        }
+    }
+}
+
+async fn run_relay_router(
+    mut gw_rx: mpsc::UnboundedReceiver<AcpClientMessage>,
+    router: SharedRelayRouter,
+    park_grace: Duration,
+) {
+    loop {
+        let next_expiry = router.borrow().next_expiry();
+        tokio::select! {
+            maybe_msg = gw_rx.recv() => {
+                let Some(msg) = maybe_msg else {
+                    break;
+                };
+                router.borrow_mut().route_message(msg, Instant::now(), park_grace);
+            }
+            _ = async {
+                match next_expiry {
+                    Some(deadline) => tokio::time::sleep_until(deadline).await,
+                    None => std::future::pending::<()>().await,
+                }
+            } => {
+                router.borrow_mut().prune_expired(Instant::now());
+            }
+        }
+    }
+}
 
 const MAX_BUFFER_SIZE: usize = 8 * 1024 * 1024;
 const KEEPALIVE_INTERVAL_SECS: u64 = 15;
@@ -97,6 +324,7 @@ fn is_boot_gen(slot: &AgentSlot, boot_id: u64) -> bool {
 struct NewConnectionChannels {
     from_ws_rx: mpsc::UnboundedReceiver<String>,
     to_ws_tx: mpsc::UnboundedSender<String>,
+    disconnect: CancellationToken,
 }
 
 /// Query parameters for WebSocket connection.
@@ -360,6 +588,7 @@ async fn handle_connection(ws: WebSocket, state: Arc<ServerState>, peer_addr: So
     // Channels for bridging WS <-> Agent thread
     let (to_agent_tx, to_agent_rx) = mpsc::unbounded_channel::<String>();
     let (from_agent_tx, mut from_agent_rx) = mpsc::unbounded_channel::<String>();
+    let disconnect = CancellationToken::new();
 
     let attached = match ensure_persistent_agent(&state).await {
         Some(tx) => {
@@ -367,6 +596,7 @@ async fn handle_connection(ws: WebSocket, state: Arc<ServerState>, peer_addr: So
                 .send(NewConnectionChannels {
                     from_ws_rx: to_agent_rx,
                     to_ws_tx: from_agent_tx,
+                    disconnect: disconnect.clone(),
                 })
                 .is_ok();
             if !sent {
@@ -398,28 +628,43 @@ async fn handle_connection(ws: WebSocket, state: Arc<ServerState>, peer_addr: So
     }
 
     // Task: Read from WS, send to agent thread
-    let read_task = tokio::spawn(async move {
-        while let Some(msg) = ws_read.next().await {
+    let read_cancel = disconnect.clone();
+    let mut read_task = tokio::spawn(async move {
+        loop {
+            let maybe_msg = tokio::select! {
+                biased;
+                _ = read_cancel.cancelled() => break,
+                msg = ws_read.next() => msg,
+            };
+            let Some(msg) = maybe_msg else { break };
             match msg {
                 Ok(Message::Text(text)) => {
-                    let text_str: &str = text.as_ref();
-                    let trimmed = text_str.trim_end_matches(['\r', '\n']);
-                    // Skip browser keepalive pings (non-JSON text)
-                    if trimmed == "ping" || trimmed.is_empty() {
-                        continue;
-                    }
-                    if to_agent_tx.send(trimmed.to_string()).is_err() {
-                        break;
+                    match sanitize_ws_inbound_frame(text.as_ref(), MAX_LINE_SIZE) {
+                        Ok(Some(line)) => {
+                            if to_agent_tx.send(line).is_err() {
+                                break;
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(reason) => {
+                            warn!(peer = %peer_addr, reason, "Closing WS connection on invalid inbound text frame");
+                            break;
+                        }
                     }
                 }
                 Ok(Message::Binary(bin)) => {
                     if let Ok(s) = std::str::from_utf8(&bin) {
-                        let trimmed = s.trim_end_matches(['\r', '\n']);
-                        if trimmed == "ping" || trimmed.is_empty() {
-                            continue;
-                        }
-                        if to_agent_tx.send(trimmed.to_string()).is_err() {
-                            break;
+                        match sanitize_ws_inbound_frame(s, MAX_LINE_SIZE) {
+                            Ok(Some(line)) => {
+                                if to_agent_tx.send(line).is_err() {
+                                    break;
+                                }
+                            }
+                            Ok(None) => {}
+                            Err(reason) => {
+                                warn!(peer = %peer_addr, reason, "Closing WS connection on invalid inbound binary frame");
+                                break;
+                            }
                         }
                     }
                 }
@@ -442,11 +687,22 @@ async fn handle_connection(ws: WebSocket, state: Arc<ServerState>, peer_addr: So
     });
 
     // Task: Read from agent thread, send to WS (with keepalive)
-    let write_task = tokio::spawn(async move {
+    let write_cancel = disconnect.clone();
+    let mut write_task = tokio::spawn(async move {
         let mut keepalive = tokio::time::interval(Duration::from_secs(KEEPALIVE_INTERVAL_SECS));
 
         loop {
             tokio::select! {
+                biased;
+                _ = write_cancel.cancelled() => {
+                    let _ = ws_write
+                        .send(Message::Close(Some(CloseFrame {
+                            code: close_code::NORMAL,
+                            reason: "connection closed".into(),
+                        })))
+                        .await;
+                    break;
+                }
                 Some(msg) = from_agent_rx.recv() => {
                     if ws_write.send(Message::Text(msg.into())).await.is_err() {
                         break;
@@ -462,10 +718,19 @@ async fn handle_connection(ws: WebSocket, state: Arc<ServerState>, peer_addr: So
         }
     });
 
-    // Wait for either task to complete
+    // Wait for either task to complete, then explicitly cancel & abort the sibling
+    // so channels drop promptly and no zombie AgentSideConnection stays alive.
     tokio::select! {
-        _ = read_task => {}
-        _ = write_task => {}
+        _ = &mut read_task => {
+            disconnect.cancel();
+            write_task.abort();
+            let _ = write_task.await;
+        }
+        _ = &mut write_task => {
+            disconnect.cancel();
+            read_task.abort();
+            let _ = read_task.await;
+        }
     }
 
     info!("WebSocket connection ended for {}", peer_addr);
@@ -505,46 +770,39 @@ async fn run_persistent_agent(
     *keepalive = Some(Rc::clone(&agent));
     agent.models_manager.spawn_background_refresh();
 
-    let relay_dest: RelayDest = Rc::new(RefCell::new(None));
+    let router: SharedRelayRouter = Rc::new(RefCell::new(RelayRouter::new()));
 
     // Relay task: reads from the persistent gateway channel and forwards to
-    // whichever ACP connection is currently active.
-    let relay_dest_for_task = relay_dest.clone();
-    tokio::task::spawn_local(async move {
-        while let Some(msg) = gw_rx.recv().await {
-            let maybe_tx = relay_dest_for_task.borrow().clone();
-            if let Some(tx) = maybe_tx
-                && tx.send(msg).is_err()
-            {
-                // Connection's gateway receiver was dropped — clear it.
-                *relay_dest_for_task.borrow_mut() = None;
-            }
-            // If no connection, the message (and its response_tx) is dropped.
-            // The caller (session actor) gets a send error which is already
-            // handled with `let _ = ...`.
-        }
-    });
+    // whichever ACP connection is currently active, parking reverse-RPCs across
+    // brief reconnect windows.
+    let router_for_task = router.clone();
+    tokio::task::spawn_local(run_relay_router(
+        gw_rx,
+        router_for_task,
+        RECONNECT_PARK_GRACE,
+    ));
 
     // Accept new connections in a loop
     while let Some(channels) = connection_rx.recv().await {
         info!("Agent thread: setting up new ACP connection (reconnect)");
-        setup_acp_connection(agent.clone(), channels, relay_dest.clone());
+        setup_acp_connection(agent.clone(), channels, router.clone());
     }
 
     info!("Agent thread: connection channel closed, exiting");
 }
 
 /// Set up a new ACP connection for a WebSocket connection, reusing the existing
-/// MvpAgent. The relay destination is updated so that session actor notifications
-/// flow to the new client.
+/// MvpAgent. Supersedes any prior active client cleanly before routing outbound
+/// traffic and flushing parked reverse-RPCs to the new client.
 fn setup_acp_connection(
     agent: Rc<MvpAgent>,
     channels: NewConnectionChannels,
-    relay_dest: RelayDest,
+    router: SharedRelayRouter,
 ) {
     let NewConnectionChannels {
         mut from_ws_rx,
         to_ws_tx,
+        disconnect,
     } = channels;
 
     // Create new simplex IO streams for this ACP connection
@@ -558,8 +816,11 @@ fn setup_acp_connection(
     // The relay task will forward persistent-channel messages here.
     let (conn_gw_tx, conn_gw_rx) = tokio::sync::mpsc::unbounded_channel::<AcpClientMessage>();
 
-    // Point the relay at this new connection's channel
-    *relay_dest.borrow_mut() = Some(conn_gw_tx);
+    // Install this client (cleanly disconnecting any prior live client first)
+    // and flush any parked reverse-RPCs waiting for reconnect.
+    let client_id = router
+        .borrow_mut()
+        .install_client(conn_gw_tx, disconnect.clone());
 
     // Create new ACP connection reusing the same MvpAgent (via Rc clone).
     // `Agent` is implemented for `Rc<T: Agent>` so this works.
@@ -574,8 +835,24 @@ fn setup_acp_connection(
     );
 
     // Task: Forward WS messages → agent (incoming ACP bytes)
+    let read_disconnect = disconnect.clone();
     tokio::task::spawn_local(async move {
-        while let Some(msg) = from_ws_rx.recv().await {
+        loop {
+            let maybe_msg = tokio::select! {
+                biased;
+                _ = read_disconnect.cancelled() => break,
+                msg = from_ws_rx.recv() => msg,
+            };
+            let Some(msg) = maybe_msg else { break };
+            // Defense-in-depth against NDJSON framing injection or oversized messages.
+            if msg.len() > MAX_LINE_SIZE || msg.contains(['\n', '\r']) {
+                warn!(
+                    len = msg.len(),
+                    "Rejecting invalid WS frame in ACP forwarder"
+                );
+                read_disconnect.cancel();
+                break;
+            }
             // Log messages that lack both `id` and `method` — the ACP layer
             // only prints "received message with neither id nor method" without
             // the payload, making debugging impossible.
@@ -601,30 +878,47 @@ fn setup_acp_connection(
         // connection.
     });
 
-    // Task: Forward agent messages → WS (outgoing ACP bytes)
+    // Task: Forward agent messages → WS (outgoing ACP bytes), capped at MAX_LINE_SIZE.
+    let write_disconnect = disconnect.clone();
     tokio::task::spawn_local(async move {
         let mut reader = BufReader::new(agent_write_rx);
-        let mut line = String::new();
+        let mut line = Vec::new();
 
         loop {
-            line.clear();
-            match reader.read_line(&mut line).await {
+            let read_res = tokio::select! {
+                biased;
+                _ = write_disconnect.cancelled() => break,
+                res = read_line_capped_tokio(&mut reader, &mut line, MAX_LINE_SIZE) => res,
+            };
+            match read_res {
                 Ok(0) => break,
                 Ok(_) => {
-                    let msg = line.trim_end_matches(['\r', '\n']);
+                    let Ok(text) = std::str::from_utf8(&line) else {
+                        warn!("Non-UTF-8 outbound ACP line; closing WS bridge");
+                        write_disconnect.cancel();
+                        break;
+                    };
+                    let msg = text.trim_end_matches(['\r', '\n']);
                     if !msg.is_empty() && to_ws_tx.send(msg.to_string()).is_err() {
                         break;
                     }
                 }
-                Err(_) => break,
+                Err(err) => {
+                    warn!(%err, "Outbound ACP line read error; closing WS bridge");
+                    write_disconnect.cancel();
+                    break;
+                }
             }
         }
     });
 
     // Run the ACP IO handler — fire-and-forget since we don't block the
     // connection loop. It completes when the WS disconnects.
+    let router_on_end = router;
     tokio::task::spawn_local(async move {
         let _ = handle_io.await;
+        disconnect.cancel();
+        router_on_end.borrow_mut().clear_client(client_id);
         info!("ACP connection IO handler completed");
     });
 }
@@ -683,3 +977,169 @@ pub async fn run_agent_server(
 #[cfg(test)]
 #[path = "server_tests.rs"]
 mod server_tests;
+
+#[cfg(test)]
+mod ws_framing_and_relay_tests {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use std::time::Duration;
+
+    use agent_client_protocol as acp;
+    use tokio::io::BufReader;
+    use tokio::sync::{mpsc, oneshot};
+    use tokio::time::timeout;
+    use tokio_util::sync::CancellationToken;
+    use xai_acp_lib::{AcpArgs, AcpClientMessage};
+
+    use super::{RelayRouter, read_line_capped_tokio, run_relay_router, sanitize_ws_inbound_frame};
+
+    #[test]
+    fn sanitize_ws_inbound_frame_rejects_embedded_newlines_and_oversized_frames() {
+        assert_eq!(sanitize_ws_inbound_frame("ping\n", 1024), Ok(None));
+        assert_eq!(sanitize_ws_inbound_frame("\r\n", 1024), Ok(None));
+        assert_eq!(
+            sanitize_ws_inbound_frame("{\"jsonrpc\":\"2.0\",\"id\":1}\r\n", 1024),
+            Ok(Some("{\"jsonrpc\":\"2.0\",\"id\":1}".to_string()))
+        );
+        // NDJSON frame-splitting injection must be rejected.
+        assert!(
+            sanitize_ws_inbound_frame(
+                "{\"jsonrpc\":\"2.0\",\"id\":1}\n{\"jsonrpc\":\"2.0\",\"id\":2}",
+                1024
+            )
+            .is_err()
+        );
+        assert!(
+            sanitize_ws_inbound_frame(
+                "{\"jsonrpc\":\"2.0\",\"id\":1}\r{\"jsonrpc\":\"2.0\",\"id\":2}",
+                1024
+            )
+            .is_err()
+        );
+        // Oversized frame must be rejected.
+        assert!(sanitize_ws_inbound_frame(&"a".repeat(32), 16).is_err());
+    }
+
+    #[tokio::test]
+    async fn read_line_capped_tokio_rejects_oversized_line() {
+        let mut reader = BufReader::with_capacity(8, std::io::Cursor::new(b"short\n".as_slice()));
+        let mut buf = Vec::new();
+        let n = read_line_capped_tokio(&mut reader, &mut buf, 16)
+            .await
+            .unwrap();
+        assert_eq!(n, 6);
+        assert_eq!(buf, b"short\n");
+
+        let oversized = vec![b'x'; 32];
+        let mut reader = BufReader::with_capacity(8, std::io::Cursor::new(oversized.as_slice()));
+        let err = read_line_capped_tokio(&mut reader, &mut buf, 16)
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    }
+
+    #[tokio::test]
+    async fn relay_router_supersedes_prior_client_and_parks_reverse_rpcs_across_reconnect() {
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async {
+                let router = Rc::new(RefCell::new(RelayRouter::new()));
+                let (gw_tx, gw_rx) = mpsc::unbounded_channel();
+                tokio::task::spawn_local(run_relay_router(
+                    gw_rx,
+                    router.clone(),
+                    Duration::from_millis(200),
+                ));
+
+                // 1. Install Client 1, then Client 2: Client 1 must be cleanly cancelled.
+                let (c1_tx, mut c1_rx) = mpsc::unbounded_channel();
+                let c1_cancel = CancellationToken::new();
+                let c1_id = router.borrow_mut().install_client(c1_tx, c1_cancel.clone());
+
+                let (c2_tx, _c2_rx) = mpsc::unbounded_channel();
+                let c2_cancel = CancellationToken::new();
+                let c2_id = router.borrow_mut().install_client(c2_tx, c2_cancel.clone());
+
+                assert!(
+                    c1_cancel.is_cancelled(),
+                    "superseding client must cancel prior client's disconnect token"
+                );
+                assert!(
+                    c1_rx.recv().await.is_none(),
+                    "prior client's outbound channel must be closed"
+                );
+                // Stale disconnect for c1 must NOT clear c2.
+                router.borrow_mut().clear_client(c1_id);
+                assert!(!c2_cancel.is_cancelled());
+
+                // 2. Disconnect c2, send a reverse-RPC (ExtMethod) during reconnect gap.
+                router.borrow_mut().clear_client(c2_id);
+                let (resp_tx, mut resp_rx) = oneshot::channel();
+                let req = acp::ExtRequest::new(
+                    "x.ai/exit_plan_mode",
+                    serde_json::value::RawValue::from_string("{}".to_string())
+                        .unwrap()
+                        .into(),
+                );
+                gw_tx
+                    .send(AcpClientMessage::ExtMethod(AcpArgs {
+                        request: req,
+                        response_tx: resp_tx,
+                    }))
+                    .unwrap();
+
+                tokio::task::yield_now().await;
+                assert!(
+                    resp_rx.try_recv().is_err(),
+                    "reverse-RPC oneshot must stay parked during brief reconnect window"
+                );
+
+                // 3. Client 3 reconnects within grace -> parked reverse-RPC is delivered!
+                let (c3_tx, mut c3_rx) = mpsc::unbounded_channel();
+                let c3_cancel = CancellationToken::new();
+                let c3_id = router.borrow_mut().install_client(c3_tx, c3_cancel);
+
+                let delivered = timeout(Duration::from_secs(1), c3_rx.recv())
+                    .await
+                    .expect("parked reverse-RPC should flush on reconnect")
+                    .expect("client 3 should receive parked reverse-RPC");
+                match delivered {
+                    AcpClientMessage::ExtMethod(args) => {
+                        assert_eq!(&*args.request.method, "x.ai/exit_plan_mode");
+                        let _ = args.response_tx.send(Ok(acp::ExtResponse::new(
+                            serde_json::value::RawValue::from_string(
+                                r#"{"outcome":"approved"}"#.into(),
+                            )
+                            .unwrap()
+                            .into(),
+                        )));
+                    }
+                    other => panic!("expected ExtMethod, got {other:?}"),
+                }
+                assert!(resp_rx.await.expect("response received").is_ok());
+
+                // 4. Disconnect c3 and verify parked reverse-RPC fails cleanly after grace expires.
+                router.borrow_mut().clear_client(c3_id);
+                let (resp_tx2, resp_rx2) = oneshot::channel();
+                let req2 = acp::ExtRequest::new(
+                    "x.ai/ask_user_question",
+                    serde_json::value::RawValue::from_string("{}".to_string())
+                        .unwrap()
+                        .into(),
+                );
+                gw_tx
+                    .send(AcpClientMessage::ExtMethod(AcpArgs {
+                        request: req2,
+                        response_tx: resp_tx2,
+                    }))
+                    .unwrap();
+                assert!(
+                    timeout(Duration::from_secs(1), resp_rx2)
+                        .await
+                        .expect("expired parked RPC must resolve rather than hang")
+                        .is_err()
+                );
+            })
+            .await;
+    }
+}

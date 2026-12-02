@@ -523,14 +523,18 @@ where
                                 }
                             };
 
-                            if let Some(err) = json.get("error") {
+                            let has_response_id =
+                                json.get("id").is_some_and(|id| !id.is_null());
+                            if let Some(err) = json.get("error")
+                                && !has_response_id
+                            {
                                 let code = err.get("code").and_then(|c| c.as_i64()).unwrap_or(0);
                                 if code == AUTH_ERROR_CODE {
                                     // Signal auth error to the main loop
                                     let _ = auth_error_tx.send(()).await;
                                     return (false, true); // (normal_end, auth_error)
                                 }
-                                tracing::warn!(error_code = code, "Server error (skipping)");
+                                tracing::warn!(error_code = code, "Relay server error (skipping)");
                                 continue;
                             }
 
@@ -540,7 +544,18 @@ where
                             }
                             debug!(bytes = trimmed_end.len(), "received WS text -> agent");
 
-                            if to_agent_tx.send(trimmed_end.to_string()).is_err() {
+                            // Re-serialize if the frame contains embedded newlines so a single
+                            // WS frame can never split across NDJSON lines downstream.
+                            let outbound = if trimmed_end.contains(['\n', '\r']) {
+                                match serde_json::to_string(&json) {
+                                    Ok(compact) => compact,
+                                    Err(_) => continue,
+                                }
+                            } else {
+                                trimmed_end.to_string()
+                            };
+
+                            if to_agent_tx.send(outbound).is_err() {
                                 warn!("Failed to forward message to agent - channel closed");
                                 break;
                             }
@@ -720,7 +735,7 @@ mod tests {
         tokio::spawn(async move {
             let auth_error = json!({
                 "jsonrpc": "2.0",
-                "id": 1,
+                "id": null,
                 "error": { "code": -32000, "message": "Authentication required" }
             });
             let _ = server_tx
@@ -747,7 +762,7 @@ mod tests {
         tokio::spawn(async move {
             let other_error = json!({
                 "jsonrpc": "2.0",
-                "id": 1,
+                "id": null,
                 "error": { "code": -32600, "message": "Invalid Request" }
             });
             let _ = server_tx
@@ -1077,7 +1092,7 @@ mod tests {
                     if n == 0 {
                         let auth_err = json!({
                             "jsonrpc": "2.0",
-                            "id": 1,
+                            "id": null,
                             "error": { "code": -32000, "message": "Token expired" }
                         });
                         let _ = tx
@@ -1133,7 +1148,7 @@ mod tests {
                     count.fetch_add(1, Ordering::SeqCst);
                     let auth_err = json!({
                         "jsonrpc": "2.0",
-                        "id": 1,
+                        "id": null,
                         "error": { "code": -32000, "message": "Token expired" }
                     });
                     let _ = tx
@@ -1165,5 +1180,54 @@ mod tests {
             "should have retried after failed refresh, got {}",
             connection_count.load(Ordering::SeqCst)
         );
+    }
+
+    #[tokio::test]
+    async fn test_ws_session_forwards_reverse_rpc_error_responses_with_id() {
+        let (client_ws, server_ws) = ws_pair().await;
+        let (mut server_tx, _server_rx) = server_ws.split();
+        let (to_agent_tx, mut to_agent_rx) = mpsc::unbounded_channel::<String>();
+        let (_agent_out_tx, mut agent_out_rx) = mpsc::unbounded_channel::<String>();
+        let cancel = CancellationToken::new();
+
+        let method_not_found = json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "error": { "code": -32601, "message": "Method not found" }
+        });
+        let client_app_32000 = json!({
+            "jsonrpc": "2.0",
+            "id": "rev-9",
+            "error": { "code": -32000, "message": "Client application error" }
+        });
+
+        let msg1 = method_not_found.to_string();
+        let msg2 = client_app_32000.to_string();
+        tokio::spawn(async move {
+            let _ = server_tx.send(Message::Text(Utf8Bytes::from(msg1))).await;
+            let _ = server_tx.send(Message::Text(Utf8Bytes::from(msg2))).await;
+            let _ = server_tx.close().await;
+        });
+
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            run_websocket_session(client_ws, &to_agent_tx, &mut agent_out_rx, &cancel),
+        )
+        .await
+        .expect("test timed out")
+        .expect("session should not error");
+
+        assert_eq!(
+            result,
+            SessionEndReason::Normal,
+            "client -32000 error response with non-null id must NOT be treated as relay AuthError"
+        );
+        let received1: serde_json::Value =
+            serde_json::from_str(&to_agent_rx.recv().await.expect("first error response")).unwrap();
+        let received2: serde_json::Value =
+            serde_json::from_str(&to_agent_rx.recv().await.expect("second error response"))
+                .unwrap();
+        assert_eq!(received1, method_not_found);
+        assert_eq!(received2, client_app_32000);
     }
 }
