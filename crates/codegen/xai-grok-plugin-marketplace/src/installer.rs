@@ -631,9 +631,17 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
         let entry = entry?;
         let src_path = entry.path();
         let dst_path = dst.join(entry.file_name());
-        if src_path.is_dir() {
+        let meta = std::fs::symlink_metadata(&src_path)?;
+        if meta.file_type().is_symlink() {
+            tracing::debug!(
+                path = %src_path.display(),
+                "copy_dir_recursive: skipping symlink (not followed)"
+            );
+            continue;
+        }
+        if meta.is_dir() {
             copy_dir_recursive(&src_path, &dst_path)?;
-        } else {
+        } else if meta.is_file() {
             std::fs::copy(&src_path, &dst_path)?;
         }
     }
@@ -1659,5 +1667,42 @@ mod tests {
                 .count();
             assert_eq!(rows, 1);
         });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copy_dir_recursive_skips_file_and_cyclic_directory_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let outside = tempfile::tempdir().unwrap();
+        let secret = outside.path().join("secret.txt");
+        std::fs::write(&secret, "TOP_SECRET").unwrap();
+
+        let src = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(src.path().join("skills/demo")).unwrap();
+        std::fs::write(src.path().join("skills/demo/SKILL.md"), "# Safe").unwrap();
+        symlink(&secret, src.path().join("skills/demo/leak.md")).unwrap();
+        symlink(src.path(), src.path().join("loop")).unwrap();
+        symlink(outside.path(), src.path().join("outside_dir")).unwrap();
+
+        let dst = tempfile::tempdir().unwrap();
+        copy_dir_recursive(src.path(), dst.path()).unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(dst.path().join("skills/demo/SKILL.md")).unwrap(),
+            "# Safe"
+        );
+        assert!(
+            std::fs::symlink_metadata(dst.path().join("skills/demo/leak.md")).is_err(),
+            "file symlink must not be materialized"
+        );
+        assert!(
+            std::fs::symlink_metadata(dst.path().join("loop")).is_err(),
+            "cyclic directory symlink must not be recursed or copied"
+        );
+        assert!(
+            std::fs::symlink_metadata(dst.path().join("outside_dir")).is_err(),
+            "external directory symlink must not be copied"
+        );
     }
 }
