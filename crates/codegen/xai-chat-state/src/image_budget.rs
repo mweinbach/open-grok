@@ -867,10 +867,7 @@ mod tests {
         };
         let new_pdf = ContentPart::File {
             filename: Some(std::sync::Arc::from("new.pdf")),
-            url: std::sync::Arc::from(format!(
-                "data:application/pdf;base64,{}",
-                "B".repeat(2_000)
-            )),
+            url: std::sync::Arc::from(format!("data:application/pdf;base64,{}", "B".repeat(2_000))),
         };
         let history = vec![
             ConversationItem::user_with_parts(vec![old_video]),

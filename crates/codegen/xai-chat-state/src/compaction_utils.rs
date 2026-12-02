@@ -278,6 +278,34 @@ pub fn fit_conversation_to_budget(
     while start < body.len() && is_tool_output(&body[start]) {
         start += 1;
     }
+    // Also advance past any tool outputs in `body[start..]` whose owning
+    // `Assistant(tool_calls)` was dropped before `start` (e.g. when a
+    // `Reasoning` item intervenes between the dropped `Assistant` and its
+    // `ToolResult`).
+    if start < body.len() {
+        let mut declared_ids: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        let mut last_orphan: Option<usize> = None;
+        for (idx, item) in body.iter().enumerate().skip(start) {
+            match item {
+                ConversationItem::Assistant(a) => {
+                    for tc in &a.tool_calls {
+                        declared_ids.insert(tc.id.as_ref());
+                    }
+                }
+                item if is_tool_output(item) => {
+                    if let Some(id) = tool_output_call_id(item)
+                        && !declared_ids.contains(id)
+                    {
+                        last_orphan = Some(idx);
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some(orphan_idx) = last_orphan {
+            start = orphan_idx + 1;
+        }
+    }
     if start < body.len() {
         head.extend(body.into_iter().skip(start));
     } else {
@@ -301,27 +329,74 @@ fn recover_truncated_tail_unit(
             None => Vec::new(),
         };
     }
-    let owner = if matches!(
-        body.last(),
-        Some(ConversationItem::Assistant(a)) if !a.tool_calls.is_empty()
-    ) {
-        body.pop()
-    } else {
-        None
+
+    // Walk backwards past any intervening `Reasoning` items to locate the
+    // owning `Assistant(tool_calls)` for `results`.
+    let result_ids: std::collections::HashSet<&str> =
+        results.iter().filter_map(tool_output_call_id).collect();
+    let owner_idx = {
+        let mut idx = body.len();
+        let mut found = None;
+        while idx > 0 {
+            idx -= 1;
+            match &body[idx] {
+                ConversationItem::Reasoning(_) => continue,
+                ConversationItem::Assistant(a)
+                    if !a.tool_calls.is_empty()
+                        && a.tool_calls
+                            .iter()
+                            .any(|tc| result_ids.contains(tc.id.as_ref())) =>
+                {
+                    found = Some(idx);
+                    break;
+                }
+                _ => break,
+            }
+        }
+        found
     };
-    let owner_cost = owner.as_ref().map(estimate_item_tokens).unwrap_or(0);
-    let result_budget = budget.saturating_sub(owner_cost);
-    let per = (result_budget / results.len() as u64).max(1);
-    let mut unit: Vec<ConversationItem> = Vec::new();
-    if let Some(o) = owner {
-        unit.push(o);
+
+    let Some(owner_idx) = owner_idx else {
+        // Never emit standalone orphaned tool results without an owning
+        // Assistant message: fall back to the last non-tool-output item.
+        while body.last().is_some_and(is_tool_output) {
+            body.pop();
+        }
+        return match body.pop() {
+            Some(item) => vec![truncate_item_to_tokens(item, budget)],
+            None => Vec::new(),
+        };
+    };
+
+    let mut owner = body.remove(owner_idx);
+    // Retain only results actually owned by this Assistant message.
+    if let ConversationItem::Assistant(a) = &owner {
+        let owned_ids: std::collections::HashSet<std::sync::Arc<str>> =
+            a.tool_calls.iter().map(|tc| tc.id.clone()).collect();
+        results.retain(|r| tool_output_call_id(r).is_some_and(|id| owned_ids.contains(id)));
     }
+    if results.is_empty() {
+        return vec![truncate_item_to_tokens(owner, budget)];
+    }
+
+    let owner_cost = estimate_item_tokens(&owner);
+    if owner_cost > budget {
+        let owner_budget = (budget / 2).max(1).min(budget);
+        owner = truncate_item_to_tokens(owner, owner_budget);
+    }
+    let owner_cost = estimate_item_tokens(&owner);
+    let result_budget = budget.saturating_sub(owner_cost);
+    let per = result_budget / results.len() as u64;
+    let mut unit: Vec<ConversationItem> = Vec::with_capacity(1 + results.len());
+    unit.push(owner);
     unit.extend(results.into_iter().map(|r| truncate_item_to_tokens(r, per)));
     unit
 }
 /// Truncate one item's content text to at most `max_tokens`, appending a `[... truncated N bytes ...]` marker (structural fields kept).
 fn truncate_item_to_tokens(item: ConversationItem, max_tokens: u64) -> ConversationItem {
-    let max_bytes = (max_tokens as usize).saturating_mul(4);
+    let bytes_per_token = xai_token_estimation::BYTES_PER_TOKEN;
+    let max_bytes =
+        usize::try_from(max_tokens.saturating_mul(bytes_per_token)).unwrap_or(usize::MAX);
     match item {
         ConversationItem::ToolResult(mut t) => {
             if t.ordered_content.is_empty() {
@@ -348,19 +423,55 @@ fn truncate_item_to_tokens(item: ConversationItem, max_tokens: u64) -> Conversat
             ConversationItem::CustomToolOutput(output)
         }
         ConversationItem::Assistant(mut a) => {
-            if let Some(s) = truncate_text_to_bytes(&a.content, max_bytes) {
-                a.content = s;
+            let args_bytes: usize = a.tool_calls.iter().map(|tc| tc.arguments.len()).sum();
+            if a.content.len().saturating_add(args_bytes) > max_bytes {
+                if a.tool_calls.is_empty() || args_bytes <= max_bytes {
+                    let content_budget = max_bytes.saturating_sub(args_bytes);
+                    if let Some(s) = truncate_text_to_bytes(&a.content, content_budget) {
+                        a.content = s;
+                    }
+                } else {
+                    a.content = std::sync::Arc::<str>::from("");
+                    let per_call = max_bytes / a.tool_calls.len();
+                    for tc in &mut a.tool_calls {
+                        if let Some(s) = truncate_text_to_bytes(&tc.arguments, per_call) {
+                            tc.arguments = s;
+                        }
+                    }
+                }
             }
             ConversationItem::Assistant(a)
         }
         ConversationItem::User(mut u) => {
-            for part in &mut u.content {
-                if let ContentPart::Text { text } = part
-                    && let Some(s) = truncate_text_to_bytes(text, max_bytes)
-                {
-                    *text = s;
+            let mut remaining_units = max_tokens.saturating_mul(bytes_per_token);
+            let media_units =
+                xai_token_estimation::estimate_image_tokens(1).saturating_mul(bytes_per_token);
+            let mut retained = Vec::with_capacity(u.content.len());
+            for part in u.content.drain(..) {
+                match part {
+                    ContentPart::Text { text } => {
+                        let text_units = u64::try_from(text.len()).unwrap_or(u64::MAX);
+                        if text_units <= remaining_units {
+                            remaining_units -= text_units;
+                            retained.push(ContentPart::Text { text });
+                        } else if remaining_units > 0 {
+                            let available_bytes =
+                                usize::try_from(remaining_units).unwrap_or(usize::MAX);
+                            let truncated = truncate_text_to_bytes(&text, available_bytes)
+                                .unwrap_or_else(|| text.clone());
+                            remaining_units = 0;
+                            retained.push(ContentPart::Text { text: truncated });
+                        }
+                    }
+                    media @ (ContentPart::Image { .. } | ContentPart::File { .. }) => {
+                        if media_units <= remaining_units {
+                            remaining_units -= media_units;
+                            retained.push(media);
+                        }
+                    }
                 }
             }
+            u.content = retained;
             ConversationItem::User(u)
         }
         other => other,
@@ -5282,6 +5393,80 @@ The user asked to read main.rs and lib.rs. main.rs prints hello world, lib.rs ha
         assert!(
             out.iter().any(|i| i.text_content() == "recent answer"),
             "recent turn must survive"
+        );
+    }
+
+    #[test]
+    fn inv_stor_06_fit_preserves_owner_across_reasoning_caps_owner_and_user_images() {
+        use xai_grok_sampling_types::{ToolCall, rs};
+
+        // 1. Intervening Reasoning between Assistant(tool_calls) and oversized ToolResult
+        // must never emit an orphaned ToolResult.
+        let asst = ConversationItem::assistant_tool_calls(vec![ToolCall {
+            id: "tc_1".into(),
+            name: "read_file".to_string(),
+            arguments: r#"{"path":"a.rs"}"#.into(),
+            thought_signature: None,
+        }]);
+        let reasoning = ConversationItem::Reasoning(rs::ReasoningItem {
+            id: "r1".to_string(),
+            summary: vec![],
+            content: None,
+            encrypted_content: None,
+            status: None,
+        });
+        let huge_tr = ConversationItem::tool_result("tc_1", "X".repeat(20_000));
+        let out = fit_conversation_to_budget(
+            vec![ConversationItem::system("sys"), asst, reasoning, huge_tr],
+            200,
+        );
+        let has_owner = out
+            .iter()
+            .any(|i| matches!(i, ConversationItem::Assistant(a) if a.tool_calls.iter().any(|tc| tc.id.as_ref() == "tc_1")));
+        let has_result = out
+            .iter()
+            .any(|i| matches!(i, ConversationItem::ToolResult(tr) if tr.tool_call_id == "tc_1"));
+        assert!(
+            has_owner && has_result,
+            "owner and result must be paired: {out:?}"
+        );
+        let total: u64 = out.iter().map(estimate_item_tokens).sum();
+        assert!(total <= 200, "output tokens {total} exceeded budget 200");
+
+        // 2. Oversized owning Assistant(tool_calls) must be truncated to fit budget.
+        let huge_asst = ConversationItem::assistant_tool_calls(vec![ToolCall {
+            id: "tc_big".into(),
+            name: "write_file".to_string(),
+            arguments: "A".repeat(40_000).into(),
+            thought_signature: None,
+        }]);
+        let big_tr = ConversationItem::tool_result("tc_big", "B".repeat(40_000));
+        let out = fit_conversation_to_budget(
+            vec![ConversationItem::system("sys"), huge_asst, big_tr],
+            200,
+        );
+        let total: u64 = out.iter().map(estimate_item_tokens).sum();
+        assert!(total <= 200, "oversized owner exceeded budget: {total}");
+        assert!(
+            out.iter().any(|i| matches!(i, ConversationItem::Assistant(a) if a.tool_calls.iter().any(|tc| tc.id.as_ref() == "tc_big"))),
+            "owning assistant must remain paired"
+        );
+
+        // 3. Multi-part User message with multiple text parts + inline images
+        // must respect aggregate budget including image token cost.
+        let mut user = ConversationItem::user("T".repeat(4_000));
+        if let ConversationItem::User(ref mut u) = user {
+            u.content.push(ContentPart::Text {
+                text: std::sync::Arc::from("U".repeat(4_000)),
+            });
+        }
+        user.add_image("data:image/png;base64,AAAA");
+        user.add_image("data:image/png;base64,BBBB");
+        let out = fit_conversation_to_budget(vec![ConversationItem::system("sys"), user], 200);
+        let total: u64 = out.iter().map(estimate_item_tokens).sum();
+        assert!(
+            total <= 200,
+            "multi-part user with images exceeded budget 200: {total}"
         );
     }
 }

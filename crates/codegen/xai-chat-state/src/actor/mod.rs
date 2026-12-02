@@ -81,8 +81,15 @@ impl ChatStateActor {
     ) -> ChatStateHandle {
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
 
+        let (state, repaired_on_load) =
+            ChatState::new_with_repair_flag(initial_conversation, sampling_config);
+        let mut persistence = persistence;
+        if repaired_on_load {
+            persistence.replace_history(&state.conversation);
+        }
+
         let actor = ChatStateActor {
-            state: ChatState::new(initial_conversation, sampling_config),
+            state,
             pruning_config,
             persistence,
             cmd_rx,
@@ -139,6 +146,7 @@ impl ChatStateActor {
                 let generation = cwd_generation.get();
                 let candidate = ConversationItem::working_directory_switch(content, generation);
                 self.pop_stranded_continue_reminder();
+                self.ensure_conversation_integrity();
                 let persist_rx = self
                     .persistence
                     .persist_working_directory_switch_and_ack(&candidate);

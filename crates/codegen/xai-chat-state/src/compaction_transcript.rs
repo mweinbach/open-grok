@@ -160,19 +160,23 @@ impl CompactionArtifact {
 /// Anchors on the `compaction/` component, not the session dir, so relative
 /// reads still match (a same-named file elsewhere is acceptable noise).
 pub fn classify_compaction_path(path: &str) -> Option<CompactionArtifact> {
-    // Allocation-free: match the `compaction` component directly rather than
-    // building `"compaction/"` / `"/compaction"` patterns each call.
-    let trimmed = path.trim_end_matches('/');
+    // Allocation-free: match an exact `compaction` path component rather than
+    // allowing sibling directories whose names merely end with `compaction`.
+    let trimmed = path.trim_end_matches(['/', '\\']);
     if trimmed == COMPACTION_DIR
         || trimmed
             .strip_suffix(COMPACTION_DIR)
-            .is_some_and(|prefix| prefix.ends_with('/'))
+            .is_some_and(|prefix| prefix.ends_with('/') || prefix.ends_with('\\'))
     {
         return Some(CompactionArtifact::Dir);
     }
     let rest = path
         .rsplit_once(COMPACTION_DIR)
-        .and_then(|(_, after)| after.strip_prefix('/'))?;
+        .and_then(|(before, after)| {
+            (before.is_empty() || before.ends_with('/') || before.ends_with('\\'))
+                .then(|| after.strip_prefix('/').or_else(|| after.strip_prefix('\\')))
+                .flatten()
+        })?;
     if let Some(index) = parse_segment_index(rest) {
         Some(CompactionArtifact::Segment(index))
     } else if rest == INDEX_FILE {
@@ -180,6 +184,14 @@ pub fn classify_compaction_path(path: &str) -> Option<CompactionArtifact> {
     } else {
         None
     }
+}
+
+fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
+    let mut end = max_bytes.min(s.len());
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
 }
 
 /// Truncate to ≤ `max` chars, appending `marker` if cut (char-based, like
@@ -210,6 +222,20 @@ fn arg_value_plain(v: &serde_json::Value) -> String {
     match v {
         serde_json::Value::String(s) => s.clone(),
         other => other.to_string(),
+    }
+}
+
+fn tool_call_args(
+    call: &xai_grok_sampling_types::ToolCall,
+) -> serde_json::Map<String, serde_json::Value> {
+    if xai_grok_sampling_types::conversation::codex_private_function_arguments(&call.id, &call.name)
+    {
+        serde_json::Map::from_iter([(
+            "message".to_owned(),
+            serde_json::Value::String("[provider-private tool arguments omitted]".to_owned()),
+        )])
+    } else {
+        tool_args(&call.arguments)
     }
 }
 
@@ -259,7 +285,7 @@ fn compute_turn_stats(items: &[ConversationItem]) -> TurnStats {
                 }
                 for tc in &a.tool_calls {
                     *tool_counts.entry(tc.name.clone()).or_insert(0) += 1;
-                    let args = tool_args(&tc.arguments);
+                    let args = tool_call_args(tc);
                     for key in FILE_ARG_KEYS {
                         if let Some(serde_json::Value::String(v)) = args.get(key)
                             && !v.is_empty()
@@ -366,7 +392,7 @@ fn render_turn_verbose(item: &ConversationItem, index: usize) -> String {
             }
             for tc in &a.tool_calls {
                 parts.push(format!("[tool_request: {}]", tc.name));
-                for (k, v) in tool_args(&tc.arguments) {
+                for (k, v) in tool_call_args(tc) {
                     parts.push(format!("- {k}: {}", arg_value_plain(&v)));
                 }
             }
@@ -403,7 +429,7 @@ fn render_turn_balanced(item: &ConversationItem, index: usize) -> String {
             }
             for tc in &a.tool_calls {
                 parts.push(format!("[tool_request: {}]", tc.name));
-                for (k, v) in tool_args(&tc.arguments) {
+                for (k, v) in tool_call_args(tc) {
                     let v = truncate_chars(
                         &arg_value_plain(&v),
                         BALANCED_RESPONSE_CHARS,
@@ -444,7 +470,7 @@ fn render_turn_signature(item: &ConversationItem, index: usize) -> String {
                 .tool_calls
                 .iter()
                 .map(|tc| {
-                    let args = tool_args(&tc.arguments);
+                    let args = tool_call_args(tc);
                     let key_arg = [
                         "target_file",
                         "file_path",
@@ -514,7 +540,7 @@ pub fn render_segment_md(
 
     let preamble_head = format!("{header}{metadata}{stats_section}{summary_section}");
     if detail == CompactionDetail::None {
-        return preamble_head;
+        return truncate_utf8_bytes(&preamble_head, SEGMENT_MAX_BYTES).to_string();
     }
 
     let (turns_header, render_turn): (&str, fn(&ConversationItem, usize) -> String) = match detail {
@@ -525,21 +551,29 @@ pub fn render_segment_md(
     };
 
     let preamble = format!("{preamble_head}{turns_header}");
-    // Reserve the preamble, the notice, and slack for its `{limit}`/`{omitted}`
-    // substitutions so the rendered doc stays under the cap.
-    let budget = SEGMENT_MAX_BYTES
-        .saturating_sub(preamble.len() + TRUNCATION_NOTICE.len() + PER_TURN_OVERHEAD_BYTES);
+    if preamble.len() >= SEGMENT_MAX_BYTES {
+        return truncate_utf8_bytes(&preamble, SEGMENT_MAX_BYTES).to_string();
+    }
+    // Reserve the exact worst-case truncation notice size and account for the
+    // `\n` join separators between turn blocks so output never exceeds the cap.
+    let max_notice_len = TRUNCATION_NOTICE
+        .replace("{limit}", &SEGMENT_MAX_BYTES.to_string())
+        .replace("{omitted}", &items.len().to_string())
+        .len();
+    let avail = SEGMENT_MAX_BYTES.saturating_sub(preamble.len());
+    let budget = avail.saturating_sub(max_notice_len);
 
     let mut blocks: Vec<String> = Vec::new();
     let mut used = 0;
     let mut truncated_at: Option<usize> = None;
     for (i, item) in items.iter().enumerate() {
         let block = render_turn(item, i);
-        if used + block.len() > budget {
+        let sep = usize::from(!blocks.is_empty());
+        if used + sep + block.len() > budget {
             truncated_at = Some(i);
             break;
         }
-        used += block.len();
+        used += sep + block.len();
         blocks.push(block);
     }
 
@@ -551,6 +585,10 @@ pub fn render_segment_md(
                 .replace("{limit}", &SEGMENT_MAX_BYTES.to_string())
                 .replace("{omitted}", &omitted.to_string()),
         );
+    }
+    if preamble.len() + body.len() > SEGMENT_MAX_BYTES {
+        let keep = SEGMENT_MAX_BYTES.saturating_sub(preamble.len());
+        body = truncate_utf8_bytes(&body, keep).to_string();
     }
     format!("{preamble}{body}")
 }

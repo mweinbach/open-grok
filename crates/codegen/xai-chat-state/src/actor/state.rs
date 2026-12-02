@@ -256,12 +256,31 @@ impl ChatState {
     /// `chat_history.jsonl` has an assistant message with tool call IDs that
     /// lack matching `ToolResult` entries. Without this, the in-memory state
     /// would carry broken conversation history until the next `build_request`.
-    pub fn new(mut conversation: Vec<ConversationItem>, sampling_config: SamplingConfig) -> Self {
+    #[cfg(test)]
+    pub fn new(conversation: Vec<ConversationItem>, sampling_config: SamplingConfig) -> Self {
+        Self::new_with_repair_flag(conversation, sampling_config).0
+    }
+
+    /// Construct a new `ChatState` and report whether startup integrity repair
+    /// modified the initial conversation so the actor can persist the repaired
+    /// history back to disk.
+    pub(super) fn new_with_repair_flag(
+        mut conversation: Vec<ConversationItem>,
+        sampling_config: SamplingConfig,
+    ) -> (Self, bool) {
         let deduped = dedup_duplicate_tool_results(&mut conversation);
         if deduped > 0 {
             tracing::info!(
                 deduped_count = deduped,
                 "Removed duplicate tool results in initial conversation"
+            );
+        }
+        let stripped_orphans =
+            xai_grok_sampling_types::strip_orphaned_tool_results(&mut conversation);
+        if stripped_orphans > 0 {
+            tracing::warn!(
+                stripped_orphans,
+                "Stripped orphaned tool results in initial conversation"
             );
         }
         let repaired =
@@ -272,29 +291,33 @@ impl ChatState {
                 "Repaired dangling tool calls in initial conversation (likely from a previous crash)"
             );
         }
+        let repaired_on_load = deduped > 0 || stripped_orphans > 0 || repaired > 0;
 
         let initial_tokens = estimate_conversation_tokens(&conversation);
 
-        Self {
-            conversation,
-            sampling_config,
-            prompt_index: 0,
-            prompt_texts: Vec::new(),
-            total_tokens: initial_tokens,
-            stream_start_ms: None,
-            turn_start_ms: None,
-            agent_edited_paths: BTreeSet::new(),
-            last_compaction_prompt_index: None,
-            credentials: Credentials::default(),
-            estimated_tokens_since_model: 0,
-            estimate_at_last_response: initial_tokens,
-            last_turn_usage: None,
-            prompt_usage: None,
-            session_usage: UsageLedger::default(),
-            turn_capture: None,
-            harness_trace_buffer: Vec::new(),
-            harness_trace_turns: Vec::new(),
-        }
+        (
+            Self {
+                conversation,
+                sampling_config,
+                prompt_index: 0,
+                prompt_texts: Vec::new(),
+                total_tokens: initial_tokens,
+                stream_start_ms: None,
+                turn_start_ms: None,
+                agent_edited_paths: BTreeSet::new(),
+                last_compaction_prompt_index: None,
+                credentials: Credentials::default(),
+                estimated_tokens_since_model: 0,
+                estimate_at_last_response: initial_tokens,
+                last_turn_usage: None,
+                prompt_usage: None,
+                session_usage: UsageLedger::default(),
+                turn_capture: None,
+                harness_trace_buffer: Vec::new(),
+                harness_trace_turns: Vec::new(),
+            },
+            repaired_on_load,
+        )
     }
 
     /// Seal the items accumulated since the last flush into one harness trace
@@ -427,11 +450,21 @@ mod tests {
 
     #[test]
     fn new_state_estimates_tokens_from_conversation() {
+        use xai_grok_sampling_types::ToolCall;
         // 4000 bytes of text per item, bytes / 4 = 1000 tokens each
+        let mut assistant = ConversationItem::assistant("z".repeat(4000).as_str());
+        if let ConversationItem::Assistant(ref mut a) = assistant {
+            a.tool_calls.push(ToolCall {
+                id: "call-1".into(),
+                name: "noop".to_string(),
+                arguments: "".into(),
+                thought_signature: None,
+            });
+        }
         let items = vec![
             ConversationItem::system("x".repeat(4000).as_str()),
             ConversationItem::user("y".repeat(4000).as_str()),
-            ConversationItem::assistant("z".repeat(4000).as_str()),
+            assistant,
             ConversationItem::tool_result("call-1", "w".repeat(4000).as_str()),
         ];
         let state = ChatState::new(items, test_sampling_config());

@@ -222,7 +222,11 @@ impl ChatStateActor {
             let mut copy = self.state.conversation.clone();
             return crate::compaction_utils::repair_history(&mut copy);
         }
-        let mut items = std::mem::take(&mut self.state.conversation);
+        // Clone (items are `Arc`-backed) rather than `mem::take` so
+        // `self.state.conversation` remains intact if `replace_conversation`
+        // snapshots an active `turn_capture` slice (same invariant as
+        // `replace_system_head`).
+        let mut items = self.state.conversation.clone();
         let report = crate::compaction_utils::repair_history(&mut items);
         if report.changed() {
             tracing::warn!(
@@ -233,9 +237,6 @@ impl ChatStateActor {
             );
             // Full replace: persists atomically and re-bases token estimates.
             self.replace_conversation(items, false);
-        } else {
-            // Nothing changed — put the conversation back untouched.
-            self.state.conversation = items;
         }
         report
     }
@@ -475,7 +476,11 @@ impl ChatStateActor {
         });
     }
 
-    pub(super) fn reseed_total_tokens(&self, base_estimate: u64) -> u64 {
+    pub(super) fn reseed_total_tokens(
+        &self,
+        base_estimate: u64,
+        clamp_to_pre_replace: bool,
+    ) -> u64 {
         let pre_replace_total = self.state.total_tokens;
         let mut estimated_tokens =
             if pre_replace_total > 0 && self.state.estimate_at_last_response > 0 {
@@ -484,7 +489,7 @@ impl ChatStateActor {
             } else {
                 base_estimate
             };
-        if pre_replace_total > 0 {
+        if clamp_to_pre_replace && pre_replace_total > 0 {
             estimated_tokens = estimated_tokens.min(pre_replace_total);
         }
         estimated_tokens
@@ -504,7 +509,7 @@ impl ChatStateActor {
         // a conversation replace (same intent as the `TruncateToPromptIndex` arm).
         self.persistence.replace_history(&items);
         let base_estimate = super::state::estimate_conversation_tokens(&items);
-        let estimated_tokens = self.reseed_total_tokens(base_estimate);
+        let estimated_tokens = self.reseed_total_tokens(base_estimate, is_compaction);
         self.state.conversation = items;
         self.state.estimated_tokens_since_model = 0;
         self.state.total_tokens = estimated_tokens;

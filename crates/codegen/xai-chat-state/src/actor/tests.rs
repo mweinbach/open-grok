@@ -185,10 +185,16 @@ async fn push_user_message_and_ack_waits_for_actor_acceptance() {
 
 #[tokio::test]
 async fn strict_switch_append_preserves_prefix_and_deduplicates_generation() {
+    use xai_grok_sampling_types::ToolCall;
     let prefix = vec![
         ConversationItem::system("sys"),
-        ConversationItem::assistant("assistant"),
-        ConversationItem::tool_result("dangling", "must remain"),
+        ConversationItem::assistant_tool_calls(vec![ToolCall {
+            id: "call-1".into(),
+            name: "read_file".to_string(),
+            arguments: "{}".into(),
+            thought_signature: None,
+        }]),
+        ConversationItem::tool_result("call-1", "must remain"),
     ];
     let prefix_json: Vec<Vec<u8>> = prefix
         .iter()
@@ -4866,11 +4872,9 @@ async fn prefix_stable_after_session_resume() {
 async fn repair_history_command_strips_orphan_and_persists() {
     use xai_grok_sampling_types::ToolCall;
 
-    let corrupted = vec![
+    let initial = vec![
         ConversationItem::system("sys"),
         ConversationItem::user("prompt"),
-        // ← assistant owning call_LOST is missing (skipped corrupt line)
-        ConversationItem::tool_result("call_LOST", "orphaned"),
         ConversationItem::assistant_tool_calls(vec![ToolCall {
             id: "call_OK".into(),
             name: "read_file".to_string(),
@@ -4879,9 +4883,11 @@ async fn repair_history_command_strips_orphan_and_persists() {
         }]),
         ConversationItem::tool_result("call_OK", "fine"),
     ];
-    let mut h = TestHarness::with_conversation(corrupted);
-
-    // Load-time repairs leave the orphan in place (the bug under test).
+    let mut h = TestHarness::with_conversation(initial);
+    // Inject an orphan tool result after startup to exercise the out-of-band
+    // `/repair` command path.
+    h.handle
+        .push_tool_result(ConversationItem::tool_result("call_LOST", "orphaned"));
     assert_eq!(h.handle.get_conversation().await.len(), 5);
     h.drain_persistence();
 
@@ -4925,11 +4931,10 @@ async fn repair_history_command_strips_orphan_and_persists() {
 /// closes the race with a turn starting after the caller's own check).
 #[tokio::test]
 async fn repair_history_command_refused_while_turn_active() {
-    let corrupted = vec![
-        ConversationItem::user("prompt"),
-        ConversationItem::tool_result("call_ORPHAN", "orphaned"),
-    ];
-    let mut h = TestHarness::with_conversation(corrupted);
+    let mut h = TestHarness::with_conversation(vec![ConversationItem::user("prompt")]);
+    h.handle
+        .push_tool_result(ConversationItem::tool_result("call_ORPHAN", "orphaned"));
+    let _ = h.handle.get_conversation().await;
     h.drain_persistence();
 
     let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
@@ -5330,9 +5335,161 @@ async fn replace_never_increases_total_tokens() {
 
     harness
         .handle
-        .replace_conversation(vec![ConversationItem::user("q".repeat(40_000))]);
+        .replace_conversation_for_compaction(vec![ConversationItem::user("q".repeat(40_000))]);
 
     assert_eq!(harness.handle.get_total_tokens().await, 1_500);
+}
+
+#[tokio::test]
+async fn inv_stor_03_non_compaction_replace_reflects_growth_and_preserves_ratio() {
+    let harness = TestHarness::with_conversation(vec![
+        ConversationItem::system("s".repeat(1_000)),
+        ConversationItem::user("u".repeat(100)),
+        ConversationItem::assistant("a".repeat(100)),
+    ]);
+    // Provider reported 300 tokens on a 300-token estimated conversation (ratio 1.0).
+    harness.handle.record_token_usage(300);
+
+    let big_system = "S".repeat(400_000);
+    let changed = harness
+        .handle
+        .replace_system_head(&big_system)
+        .await
+        .unwrap();
+    assert!(changed);
+
+    let snap = harness.handle.snapshot().await.unwrap();
+    assert!(
+        snap.total_tokens >= 100_000,
+        "non-compaction system prompt growth must raise total_tokens, got {}",
+        snap.total_tokens
+    );
+    assert_eq!(snap.total_tokens, snap.estimate_at_last_response);
+}
+
+#[tokio::test]
+async fn inv_stor_04_repair_history_does_not_panic_with_active_turn_capture() {
+    use xai_grok_sampling_types::ToolCall;
+    let harness = TestHarness::with_conversation(vec![
+        ConversationItem::system("sys"),
+        ConversationItem::user("q1"),
+        ConversationItem::assistant("a1"),
+    ]);
+    harness.handle.begin_turn_capture();
+    harness
+        .handle
+        .push_user_message(ConversationItem::user("q2"));
+    harness
+        .handle
+        .push_assistant_response(ConversationItem::assistant_tool_calls(vec![ToolCall {
+            id: "dangling_tc".into(),
+            name: "read_file".to_string(),
+            arguments: "{}".into(),
+            thought_signature: None,
+        }]));
+
+    let report = harness
+        .handle
+        .repair_history(false, None)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(report.changed());
+    let captured = harness.handle.take_turn_messages().await;
+    assert!(
+        captured.is_some(),
+        "active turn capture must survive repair"
+    );
+}
+
+#[tokio::test]
+async fn inv_stor_05_truncate_skips_synthetic_users_clamps_compaction_and_emits_tokens() {
+    let mut h = TestHarness::new();
+    h.handle.push_user_message(ConversationItem::system("sys"));
+    h.handle
+        .push_user_message(ConversationItem::project_instructions("AGENTS.md rules"));
+    h.handle
+        .push_user_message(ConversationItem::user("prompt 0"));
+    h.handle.increment_prompt_index();
+    h.handle.cache_prompt_text("prompt 0".to_string());
+    h.handle
+        .push_assistant_response(ConversationItem::assistant("answer 0"));
+    h.handle
+        .push_user_message(ConversationItem::user("prompt 1"));
+    h.handle.increment_prompt_index();
+    h.handle.cache_prompt_text("prompt 1".to_string());
+    h.handle
+        .push_assistant_response(ConversationItem::assistant("answer 1"));
+    h.handle.record_compaction_at(2);
+
+    let _ = h.handle.get_prompt_index().await;
+    h.drain_events();
+
+    h.handle.truncate_to_prompt_index(1).await;
+
+    let conv = h.handle.get_conversation().await;
+    // Must keep: sys, ProjectInstructions, prompt 0, answer 0 (4 items).
+    assert_eq!(conv.len(), 4);
+    assert_eq!(conv[2].text_content(), "prompt 0");
+    assert_eq!(h.handle.get_prompt_index().await, 1);
+    assert_eq!(h.handle.get_last_compaction_prompt_index().await, None);
+
+    let events = h.drain_events();
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, ChatStateEvent::TokensUpdated { .. })),
+        "truncate_to_prompt_index must emit TokensUpdated, got {events:?}"
+    );
+}
+
+#[tokio::test]
+async fn inv_stor_07_startup_strips_orphans_persists_and_cwd_switch_repairs_dangling() {
+    use xai_grok_sampling_types::ToolCall;
+
+    let corrupted = vec![
+        ConversationItem::system("sys"),
+        ConversationItem::user("q1"),
+        ConversationItem::tool_result("orphan_1", "bad"),
+    ];
+    let mut h = TestHarness::with_conversation(corrupted);
+    let conv = h.handle.get_conversation().await;
+    assert_eq!(conv.len(), 2, "startup must strip orphaned tool results");
+    let records = h.drain_persistence();
+    assert!(
+        records
+            .iter()
+            .any(|r| matches!(r, PersistenceRecord::ReplaceHistory(items) if items.len() == 2)),
+        "startup repair must persist back to history, got {records:?}"
+    );
+
+    // Push a dangling tool call, then append a working-directory switch:
+    // integrity repair must insert a synthetic tool result BEFORE the switch.
+    h.handle
+        .push_assistant_response(ConversationItem::assistant_tool_calls(vec![ToolCall {
+            id: "tc_dangling".into(),
+            name: "bash".to_string(),
+            arguments: "{}".into(),
+            thought_signature: None,
+        }]));
+    let ack = h
+        .handle
+        .append_working_directory_switch_and_ack(
+            "cwd changed".into(),
+            std::num::NonZeroU64::new(1).unwrap(),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(ack, StrictAppendAck::Appended));
+    let conv = h.handle.get_conversation().await;
+    let asst_pos = conv
+        .iter()
+        .position(|i| matches!(i, ConversationItem::Assistant(a) if !a.tool_calls.is_empty()))
+        .unwrap();
+    assert!(
+        matches!(&conv[asst_pos + 1], ConversationItem::ToolResult(tr) if tr.tool_call_id == "tc_dangling"),
+        "dangling tool call must be repaired before CWD switch user item: {conv:?}"
+    );
 }
 
 #[tokio::test]

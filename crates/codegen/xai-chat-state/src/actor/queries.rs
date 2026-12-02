@@ -50,26 +50,47 @@ impl ChatStateActor {
             return;
         }
 
-        // Find the conversation position of the Nth User item.
-        // Items before that position are kept; from that position onward removed.
+        // Find the conversation position of the Nth real user prompt,
+        // skipping non-turn-starting synthetic `User` entries (such as
+        // `ProjectInstructions`, `Interjection`, `WorkingDirectorySwitch`).
         let mut user_count = 0;
         let mut truncate_at = self.state.conversation.len();
 
         for (i, item) in self.state.conversation.iter().enumerate() {
-            if matches!(item, xai_grok_sampling_types::ConversationItem::User(_)) {
-                if user_count == target_prompt_index {
-                    truncate_at = i;
-                    break;
+            if let xai_grok_sampling_types::ConversationItem::User(user) = item {
+                if let Some(idx) = user.prompt_index {
+                    if idx >= target_prompt_index {
+                        truncate_at = i;
+                        break;
+                    }
+                    user_count = idx + 1;
+                } else if user
+                    .synthetic_reason
+                    .as_ref()
+                    .is_none_or(|r| r.starts_prompt_turn())
+                {
+                    if user_count == target_prompt_index {
+                        truncate_at = i;
+                        break;
+                    }
+                    user_count += 1;
                 }
-                user_count += 1;
             }
         }
 
         self.state.conversation.truncate(truncate_at);
         self.state.prompt_texts.truncate(target_prompt_index);
         self.state.prompt_index = target_prompt_index;
+        if self
+            .state
+            .last_compaction_prompt_index
+            .is_some_and(|c| c > target_prompt_index)
+        {
+            self.state.last_compaction_prompt_index = None;
+        }
         let base_estimate = super::state::estimate_conversation_tokens(&self.state.conversation);
-        self.state.total_tokens = self.reseed_total_tokens(base_estimate);
+        let new_total = self.reseed_total_tokens(base_estimate, true);
+        self.state.total_tokens = new_total;
         self.state.estimated_tokens_since_model = 0;
         self.state.estimate_at_last_response = base_estimate;
 
@@ -77,6 +98,9 @@ impl ChatStateActor {
 
         self.send_event(ChatStateEvent::ConversationReset {
             new_len: self.state.conversation.len(),
+        });
+        self.send_event(ChatStateEvent::TokensUpdated {
+            total_tokens: new_total,
         });
     }
 
