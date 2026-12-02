@@ -43,6 +43,10 @@ fn is_blocked_ip(ip: &IpAddr) -> bool {
             if octets[0] == 127 {
                 return false;
             }
+            // 0.0.0.0/8 ("this host on this network")
+            if octets[0] == 0 {
+                return true;
+            }
             if octets[0] == 10 {
                 return true;
             }
@@ -58,7 +62,7 @@ fn is_blocked_ip(ip: &IpAddr) -> bool {
             if octets[0] == 100 && (64..=127).contains(&octets[1]) {
                 return true;
             }
-            if v4.is_unspecified() {
+            if v4.is_unspecified() || v4.is_multicast() || v4.is_broadcast() || octets[0] >= 240 {
                 return true;
             }
             false
@@ -67,13 +71,21 @@ fn is_blocked_ip(ip: &IpAddr) -> bool {
             if v6.is_loopback() {
                 return false;
             }
-            if v6.is_unspecified() {
+            if v6.is_unspecified() || v6.is_multicast() {
                 return true;
             }
             if let Some(v4) = v6.to_ipv4_mapped() {
                 return is_blocked_ip(&IpAddr::V4(v4));
             }
             let segments = v6.segments();
+            // NAT64 well-known prefix 64:ff9b::/96 (RFC 6052) and local-use 64:ff9b:1::/48 (RFC 8215).
+            if segments[0] == 0x0064
+                && segments[1] == 0xff9b
+                && ((segments[2] == 0 && segments[3] == 0 && segments[4] == 0 && segments[5] == 0)
+                    || segments[2] == 0x0001)
+            {
+                return true;
+            }
             if segments[0] & 0xffc0 == 0xfe80 {
                 return true;
             }
@@ -85,10 +97,20 @@ fn is_blocked_ip(ip: &IpAddr) -> bool {
     }
 }
 
-/// CWE-918: prevent SSRF. Only HTTPS is allowed and resolved IPs must not be
-/// private/link-local/metadata. Known gap: the request re-resolves the host, so
-/// a rebinding DNS server can still swap in a blocked IP after this check.
-async fn validate_hook_url(url: &str) -> Result<(), String> {
+/// Validated HTTP hook target with DNS-pinned socket addresses to prevent
+/// DNS-rebinding TOCTOU between SSRF validation and the outbound request.
+#[derive(Debug, Clone)]
+struct ValidatedHookTarget {
+    host: String,
+    /// Non-empty when `host` was resolved via DNS and must be pinned on the
+    /// `reqwest::ClientBuilder` via `resolve_to_addrs`. Empty for IP literals.
+    pinned_addrs: Vec<std::net::SocketAddr>,
+}
+
+/// CWE-918: prevent SSRF. Only HTTPS is allowed, resolved IPs must not be
+/// private/link-local/metadata/NAT64/0.0.0.0/8, and the validated DNS results
+/// are returned so the caller pins them on the HTTP client.
+async fn validate_hook_url(url: &str) -> Result<ValidatedHookTarget, String> {
     let parsed = Url::parse(url).map_err(|e| format!("invalid URL: {e}"))?;
 
     if parsed.scheme() != "https" {
@@ -102,11 +124,18 @@ async fn validate_hook_url(url: &str) -> Result<(), String> {
         .host_str()
         .ok_or_else(|| "URL has no host".to_string())?;
 
-    if let Ok(ip) = host.parse::<IpAddr>() {
+    let bare_host = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+    if let Ok(ip) = bare_host.parse::<IpAddr>() {
         if is_blocked_ip(&ip) {
             return Err(format!("URL resolves to blocked private/internal IP: {ip}"));
         }
-        return Ok(());
+        return Ok(ValidatedHookTarget {
+            host: host.to_owned(),
+            pinned_addrs: Vec::new(),
+        });
     }
 
     let port = parsed.port_or_known_default().unwrap_or(443);
@@ -129,14 +158,23 @@ async fn validate_hook_url(url: &str) -> Result<(), String> {
         }
     }
 
-    Ok(())
+    Ok(ValidatedHookTarget {
+        host: host.to_owned(),
+        pinned_addrs: addrs,
+    })
 }
 
-fn build_hook_client(timeout_ms: u64) -> reqwest::Client {
+fn build_hook_client(timeout_ms: u64, pinned: Option<&ValidatedHookTarget>) -> reqwest::Client {
     xai_grok_extra_ca::build_reqwest_client(|builder| {
-        builder
+        let mut builder = builder
             .timeout(Duration::from_millis(timeout_ms))
-            .redirect(reqwest::redirect::Policy::none())
+            .redirect(reqwest::redirect::Policy::none());
+        if let Some(target) = pinned
+            && !target.pinned_addrs.is_empty()
+        {
+            builder = builder.resolve_to_addrs(&target.host, &target.pinned_addrs);
+        }
+        builder
     })
     .expect("hook HTTP client config is valid")
 }
@@ -204,20 +242,23 @@ pub async fn run_http_hook(
             spec.timeout_ms
         ))
     });
-    if let Err(reason) = validation {
-        tracing::warn!(
-            hook_name = %spec.name,
-            url = %log_url,
-            %reason,
-            "SSRF protection: blocked HTTP hook URL"
-        );
-        return (
-            HookRunnerResult::Failed(format!("blocked by SSRF protection: {reason}")),
-            start.elapsed(),
-            Some(make_info(None, None)),
-            None,
-        );
-    }
+    let validated_target = match validation {
+        Ok(target) => target,
+        Err(reason) => {
+            tracing::warn!(
+                hook_name = %spec.name,
+                url = %log_url,
+                %reason,
+                "SSRF protection: blocked HTTP hook URL"
+            );
+            return (
+                HookRunnerResult::Failed(format!("blocked by SSRF protection: {reason}")),
+                start.elapsed(),
+                Some(make_info(None, None)),
+                None,
+            );
+        }
+    };
 
     let body = match serde_json::to_string(&envelope.to_hook_json()) {
         Ok(j) => j,
@@ -231,7 +272,7 @@ pub async fn run_http_hook(
         }
     };
 
-    let client = build_hook_client(spec.timeout_ms);
+    let client = build_hook_client(spec.timeout_ms, Some(&validated_target));
 
     let response = match client
         .post(url)
@@ -1218,7 +1259,7 @@ mod tests {
             }
         });
 
-        let client = build_hook_client(5000);
+        let client = build_hook_client(5000, None);
         let resp = client
             .post(format!("http://{addr}/hook"))
             .body("{}")
@@ -1450,5 +1491,39 @@ mod tests {
             .await
             .expect_err("unresolvable host must fail validation");
         assert!(err.contains("DNS resolution failed"), "got: {err}");
+    }
+
+    #[tokio::test]
+    async fn ssrf_blocks_zero_network_nat64_and_multicast() {
+        for url in [
+            "https://0.0.0.0/hook",
+            "https://0.1.2.3/hook",
+            "https://[64:ff9b::169.254.169.254]/hook",
+            "https://[64:ff9b:1::10.0.0.1]/hook",
+            "https://224.0.0.1/hook",
+            "https://[ff02::1]/hook",
+        ] {
+            let err = validate_hook_url(url)
+                .await
+                .expect_err(&format!("expected SSRF block for {url}"));
+            assert!(
+                err.contains("blocked"),
+                "expected SSRF block for {url}, got: {err}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn validate_hook_url_pins_resolved_dns_addresses() {
+        let target = validate_hook_url("https://localhost/hook")
+            .await
+            .expect("localhost should resolve and pass validation");
+        assert_eq!(target.host, "localhost");
+        assert!(
+            !target.pinned_addrs.is_empty(),
+            "DNS-resolved host must carry pinned SocketAddrs to prevent rebinding"
+        );
+        // Building a client with the pinned addresses must succeed.
+        let _client = build_hook_client(5_000, Some(&target));
     }
 }

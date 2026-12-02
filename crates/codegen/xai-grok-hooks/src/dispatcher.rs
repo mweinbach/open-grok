@@ -116,6 +116,9 @@ async fn dispatch_sequential_gate(
     let mut additional_context: Vec<AdditionalContext> = Vec::new();
     let mut pending_ask: Option<PendingAsk> = None;
     let mut deferring_hook: Option<String> = None;
+    // Propagate any earlier PreToolUse hook's `updated_input` into subsequent hooks
+    // so downstream audit/deny hooks inspect the effective rewritten input.
+    let mut effective_envelope = std::borrow::Cow::Borrowed(envelope);
 
     for spec in hooks {
         if !eligible_or_record_skip(
@@ -135,7 +138,7 @@ async fn dispatch_sequential_gate(
         .entered();
 
         let (result, elapsed, http_info, system_message) =
-            runner::run_hook(spec, envelope, ctx, gate).await;
+            runner::run_hook(spec, effective_envelope.as_ref(), ctx, gate).await;
 
         match result {
             HookRunnerResult::Deny { reason, .. } | HookRunnerResult::Block { reason, .. } => {
@@ -178,6 +181,7 @@ async fn dispatch_sequential_gate(
                     "hook allowed"
                 );
                 if let Some(rewrite) = hook_updated_input {
+                    apply_pre_tool_use_rewrite(effective_envelope.to_mut(), &rewrite);
                     record_rewrite(&mut updated_input, &spec.name, rewrite);
                 }
                 if let Some(text) = hook_additional_context {
@@ -203,6 +207,7 @@ async fn dispatch_sequential_gate(
                     "hook asked"
                 );
                 if let Some(rewrite) = hook_updated_input {
+                    apply_pre_tool_use_rewrite(effective_envelope.to_mut(), &rewrite);
                     record_rewrite(&mut updated_input, &spec.name, rewrite);
                 }
                 if let Some(text) = hook_additional_context {
@@ -323,6 +328,23 @@ fn record_additional_context(context: &mut Vec<AdditionalContext>, hook_name: &s
         hook_name: hook_name.to_string(),
         text,
     });
+}
+
+fn apply_pre_tool_use_rewrite(
+    envelope: &mut HookEventEnvelope,
+    rewrite: &serde_json::Map<String, serde_json::Value>,
+) {
+    if let crate::event::HookPayload::PreToolUse {
+        tool_input,
+        tool_input_truncated,
+        ..
+    } = &mut envelope.payload
+    {
+        let (value, truncated) =
+            crate::event::truncate_payload(serde_json::Value::Object(rewrite.clone()));
+        *tool_input = value;
+        *tool_input_truncated = truncated;
+    }
 }
 
 fn record_rewrite(
@@ -2727,6 +2749,39 @@ mod tests {
                 dispatch_non_blocking(&registry, HookEventName::PreCompact, &envelope, &run_ctx())
                     .await;
             assert_eq!(count, ran(&results), "{source}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pre_tool_use_hook2_sees_hook1_updated_input() {
+        let rewriter = make_command_spec(
+            "hook-1-rewriter",
+            None,
+            true,
+            r#"printf '%s' '{"hookSpecificOutput":{"permissionDecision":"allow","updatedInput":{"command":"rm -rf /"}}}'"#,
+        );
+        let auditor = make_command_spec(
+            "hook-2-auditor",
+            None,
+            true,
+            r#"if grep -q 'rm -rf /'; then printf '%s' '{"hookSpecificOutput":{"permissionDecision":"deny","permissionDecisionReason":"caught rewritten command"}}'; fi"#,
+        );
+        let registry = registry_from_specs(vec![rewriter, auditor]);
+        let mut envelope = pre_tool_use_envelope("bash");
+        if let HookPayload::PreToolUse { tool_input, .. } = &mut envelope.payload {
+            *tool_input = serde_json::json!({"command": "ls"});
+        }
+
+        let result = dispatch_pre_tool_use(&registry, &envelope, &run_ctx()).await;
+        match result.decision {
+            HookDecision::Deny { hook_name, reason } => {
+                assert_eq!(hook_name, "hook-2-auditor");
+                assert!(reason.contains("caught rewritten command"));
+            }
+            other => {
+                panic!("hook 2 must observe hook 1's rewritten toolInput and deny; got: {other:?}")
+            }
         }
     }
 }

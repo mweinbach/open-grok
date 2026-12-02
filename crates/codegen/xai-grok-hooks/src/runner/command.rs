@@ -2,7 +2,7 @@ use std::borrow::Cow;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use xai_grok_tools::util::ProcessGroup;
 
 use crate::config::{HookSpec, RUNNER_ALWAYS_SET_ENV};
@@ -25,6 +25,29 @@ pub(crate) const MAX_OUTPUT_BYTES: usize =
 /// Exit code that a blocking hook uses to signal an explicit deny (PreToolUse)
 /// or block (Stop/SubagentStop, with stderr as the feedback).
 const GATE_EXIT_CODE: i32 = 2;
+
+/// Read from a child pipe while retaining at most `MAX_OUTPUT_BYTES + 1` bytes
+/// in RAM. Bytes past the cap are drained into a small stack buffer and
+/// discarded so a chatty hook cannot deadlock on a full OS pipe or exhaust RAM.
+async fn read_pipe_capped<R: AsyncRead + Unpin>(mut pipe: Option<R>) -> std::io::Result<Vec<u8>> {
+    let Some(mut reader) = pipe.take() else {
+        return Ok(Vec::new());
+    };
+    let cap = MAX_OUTPUT_BYTES + 1;
+    let mut captured = Vec::new();
+    let mut scratch = [0u8; 8192];
+    loop {
+        let n = reader.read(&mut scratch).await?;
+        if n == 0 {
+            break;
+        }
+        if captured.len() < cap {
+            let take = n.min(cap - captured.len());
+            captured.extend_from_slice(&scratch[..take]);
+        }
+    }
+    Ok(captured)
+}
 
 /// `None` when the group cannot be built, which only costs session reaping, so
 /// the hook still runs.
@@ -228,10 +251,12 @@ pub async fn run_command_hook(
         hook_group = Some(group);
     }
 
-    // Write stdin concurrently with draining output, under the timeout: a hook
-    // that never reads stdin would otherwise block `write_all` on a full pipe
-    // buffer, outside the deadline.
+    // Write stdin concurrently with draining capped stdout/stderr, under the timeout:
+    // a hook that never reads stdin or emits gigabytes of output cannot deadlock
+    // `write_all` or buffer unbounded bytes in RAM.
     let stdin = child.stdin.take();
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
     let timeout = Duration::from_millis(spec.timeout_ms);
     let result = tokio::time::timeout(timeout, async move {
         let write = async {
@@ -239,8 +264,20 @@ pub async fn run_command_hook(
                 let _ = stdin.write_all(stdin_json.as_bytes()).await;
             }
         };
-        let (_, output) = tokio::join!(write, child.wait_with_output());
-        output
+        let (_, stdout_res, stderr_res, status_res) = tokio::join!(
+            write,
+            read_pipe_capped(stdout_pipe),
+            read_pipe_capped(stderr_pipe),
+            child.wait(),
+        );
+        let status = status_res?;
+        let stdout = stdout_res?;
+        let stderr = stderr_res?;
+        Ok::<_, std::io::Error>(std::process::Output {
+            status,
+            stdout,
+            stderr,
+        })
     })
     .await;
 
@@ -3086,5 +3123,17 @@ mod tests {
             "hook with parameter-expansion default must run, got {:?}",
             result
         );
+    }
+
+    #[tokio::test]
+    async fn read_pipe_capped_bounds_memory_while_draining_excess() {
+        let total = MAX_OUTPUT_BYTES + 256 * 1024;
+        let payload = vec![b'z'; total];
+        let captured = read_pipe_capped(Some(std::io::Cursor::new(payload)))
+            .await
+            .unwrap();
+        assert_eq!(captured.len(), MAX_OUTPUT_BYTES + 1);
+        let rendered = truncate_output(&captured);
+        assert!(rendered.ends_with(" [truncated]"));
     }
 }
