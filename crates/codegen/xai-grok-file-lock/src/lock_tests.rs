@@ -47,7 +47,15 @@ fn interop_with_fs2_flock() {
 fn poll_times_out_with_elapsed() {
     let root = tempfile::tempdir().unwrap();
     let target = root.path().join("busy.lock");
-    let _held = lock_file(&target, &unguarded()).unwrap();
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let holder_target = target.clone();
+    let holder = std::thread::spawn(move || {
+        let _held = lock_file(&holder_target, &unguarded()).unwrap();
+        ready_tx.send(()).unwrap();
+        done_rx.recv().unwrap();
+    });
+    ready_rx.recv().unwrap();
 
     let timeout = Duration::from_millis(100);
     let started = Instant::now();
@@ -57,6 +65,8 @@ fn poll_times_out_with_elapsed() {
     )
     .unwrap_err();
     let elapsed = started.elapsed();
+    let _ = done_tx.send(());
+    holder.join().unwrap();
     match err {
         LockError::Timeout { path, waited } => {
             assert_eq!(target, path);
@@ -68,14 +78,61 @@ fn poll_times_out_with_elapsed() {
 }
 
 #[test]
+fn inv_stor_15_same_thread_reentrant_poll_fails_immediately_instead_of_deadlocking() {
+    let root = tempfile::tempdir().unwrap();
+    let target = root.path().join("reentrant.lock");
+    let held = lock_file(&target, &unguarded()).unwrap();
+
+    let started = Instant::now();
+    let err = lock_file(
+        &target,
+        &unguarded().with_poll(Duration::from_secs(10), Duration::from_millis(20)),
+    )
+    .unwrap_err();
+    let elapsed = started.elapsed();
+    assert!(
+        matches!(err, LockError::Reentrant { .. }),
+        "expected Reentrant, got {err:?}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(1),
+        "reentrant acquisition must fail immediately, took {elapsed:?}"
+    );
+    drop(held);
+    // Once dropped, re-acquiring on the same thread succeeds.
+    let reacquired = lock_file(&target, &unguarded()).unwrap();
+    reacquired.unlock().unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn inv_stor_14_open_target_refuses_symlink_target() {
+    let root = tempfile::tempdir().unwrap();
+    let outside = root.path().join("real.txt");
+    std::fs::write(&outside, b"secret").unwrap();
+    let link = root.path().join("state.lock");
+    std::os::unix::fs::symlink(&outside, &link).unwrap();
+
+    let err = lock_file(&link, &unguarded()).unwrap_err();
+    assert!(
+        matches!(err, LockError::Open { .. }),
+        "symlink target must be rejected with LockError::Open, got {err:?}"
+    );
+}
+
+#[test]
 fn poll_acquires_after_release() {
     let root = tempfile::tempdir().unwrap();
     let target = root.path().join("state.lock");
-    let held = lock_file(&target, &unguarded()).unwrap();
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+    let holder_target = target.clone();
     let releaser = std::thread::spawn(move || {
+        let held = lock_file(&holder_target, &unguarded()).unwrap();
+        ready_tx.send(()).unwrap();
         std::thread::sleep(Duration::from_millis(100));
         held.unlock().unwrap();
     });
+    ready_rx.recv().unwrap();
 
     let acquired = lock_file(
         &target,
@@ -93,14 +150,17 @@ fn poll_acquires_after_release() {
 fn poll_reopens_unlinked_recreated_path() {
     let root = tempfile::tempdir().unwrap();
     let target = root.path().join("leader.lock");
-    let first = lock_file(&target, &unguarded()).unwrap();
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
 
     let unlink_target = target.clone();
     let unlinker = std::thread::spawn(move || {
+        let first = lock_file(&unlink_target, &unguarded()).unwrap();
+        ready_tx.send(()).unwrap();
         std::thread::sleep(Duration::from_millis(200));
         std::fs::remove_file(&unlink_target).unwrap();
         first
     });
+    ready_rx.recv().unwrap();
 
     let second = lock_file(
         &target,
@@ -119,12 +179,29 @@ fn unlock_releases_for_dup() {
     let root = tempfile::tempdir().unwrap();
     let target = root.path().join("state.lock");
     let held = lock_file(&target, &unguarded()).unwrap();
-    let dup = held.try_clone().unwrap();
+    let dup = held.try_clone_for_test().unwrap();
 
     held.unlock().unwrap();
     let reacquired = lock_file(&target, &unguarded()).unwrap();
     assert_eq!(target, reacquired.path());
     drop(dup);
+}
+
+#[test]
+fn inv_stor_16_locked_file_supports_safe_io_and_consumes_on_unlock() {
+    use std::io::{Read, Seek, SeekFrom, Write};
+
+    let root = tempfile::tempdir().unwrap();
+    let target = root.path().join("io.lock");
+    let mut held = lock_file(&target, &unguarded()).unwrap();
+    held.set_len(0).unwrap();
+    write!(held, "12345").unwrap();
+    held.sync_all().unwrap();
+    held.seek(SeekFrom::Start(0)).unwrap();
+    let mut buf = String::new();
+    held.read_to_string(&mut buf).unwrap();
+    assert_eq!(buf, "12345");
+    held.unlock().unwrap();
 }
 
 /// Stand-in for a network filesystem stall: one attempt parks inside `open` while holding the

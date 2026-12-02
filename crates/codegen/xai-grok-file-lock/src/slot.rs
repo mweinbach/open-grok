@@ -29,17 +29,82 @@ const FNV1A_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV1A_PRIME: u64 = 0x0000_0100_0000_01b3;
 const MAX_HINT_LEN: usize = 48;
 
-/// Pure: `<dir>/<hint>.<fnv1a64 of the lexically normalized target>.slot`. Normalization is
-/// `Path::components()` only (collapses `.` and repeated separators, resolves neither `..` nor
-/// symlinks), so two spellings of one path share a slot without any filesystem access.
-pub fn slot_path_in(dir: &Path, target: &Path) -> PathBuf {
-    let mut normalized = Vec::new();
+/// Normalize `target` so equivalent spellings (`.`, `..`, repeated separators, and symlinked
+/// existing ancestor directories such as `/var` vs `/private/var` on macOS) map to the same
+/// canonical key without stat'ing or opening `target` itself.
+pub(crate) fn normalize_target_path(target: &Path) -> PathBuf {
+    use std::path::Component;
+
+    let mut stack: Vec<Component<'_>> = Vec::new();
     for component in target.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => match stack.last() {
+                Some(Component::Normal(_)) => {
+                    stack.pop();
+                }
+                Some(Component::RootDir | Component::Prefix(_)) => {}
+                None | Some(Component::ParentDir | Component::CurDir) => {
+                    stack.push(component);
+                }
+            },
+            other => stack.push(other),
+        }
+    }
+    let mut lexical = PathBuf::new();
+    for component in stack {
+        lexical.push(component.as_os_str());
+    }
+
+    // Resolve any symlinked existing ancestor directory (never touching `target` itself)
+    // so `/var/.../a.lock` and `/private/var/.../a.lock` share one slot.
+    let Some(file_name) = lexical.file_name().map(std::ffi::OsStr::to_os_string) else {
+        return lexical;
+    };
+    let Some(parent) = lexical.parent() else {
+        return lexical;
+    };
+    if parent.as_os_str().is_empty() {
+        return std::env::current_dir()
+            .and_then(std::fs::canonicalize)
+            .map(|cwd| cwd.join(&file_name))
+            .unwrap_or(lexical);
+    }
+
+    let mut tail_components = vec![file_name];
+    let mut cur = parent;
+    loop {
+        if let Ok(canonical_ancestor) = std::fs::canonicalize(cur) {
+            let mut out = canonical_ancestor;
+            for part in tail_components.into_iter().rev() {
+                out.push(part);
+            }
+            return out;
+        }
+        let Some(name) = cur.file_name() else {
+            break;
+        };
+        tail_components.push(name.to_os_string());
+        match cur.parent() {
+            Some(next) if !next.as_os_str().is_empty() => cur = next,
+            _ => break,
+        }
+    }
+    lexical
+}
+
+/// `<dir>/<hint>.<fnv1a64 of the normalized target>.slot`. Collapses `.`, `..`, repeated
+/// separators, and existing symlinked parent directories without touching `target` itself,
+/// so equivalent path spellings share one acquire slot.
+pub fn slot_path_in(dir: &Path, target: &Path) -> PathBuf {
+    let canonical = normalize_target_path(target);
+    let mut normalized = Vec::new();
+    for component in canonical.components() {
         normalized.extend_from_slice(component.as_os_str().as_encoded_bytes());
         normalized.push(b'/');
     }
     let hash = fnv1a64(&normalized);
-    dir.join(format!("{}.{hash:016x}.slot", hint_for(target)))
+    dir.join(format!("{}.{hash:016x}.slot", hint_for(&canonical)))
 }
 
 /// Target file name restricted to `[A-Za-z0-9._-]` and truncated, for a human-readable prefix.
@@ -74,7 +139,7 @@ fn fnv1a64(bytes: &[u8]) -> u64 {
 
 #[cfg(unix)]
 mod unix {
-    use std::fs::{self, File, OpenOptions, TryLockError};
+    use std::fs::{self, File, TryLockError};
     use std::io::{self, Read, Write};
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -113,17 +178,45 @@ mod unix {
         }
     }
 
-    /// Create `dir` with mode 0700 if missing, then require a non-symlink directory owned by `euid`
-    /// whose mode admits nobody else (see [`LooseMode`] for a looser one).
-    pub(crate) fn verify_slot_dir(dir: &Path, euid: u32, loose: LooseMode) -> io::Result<()> {
-        use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+    /// Create `dir` with mode 0700 if missing, open it with `O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`,
+    /// and verify ownership and mode directly on the opened descriptor (`fstat`/`fchmod`) to avoid
+    /// path-based TOCTOU races.
+    pub(crate) fn open_verified_slot_dir(
+        dir: &Path,
+        euid: u32,
+        loose: LooseMode,
+    ) -> io::Result<File> {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+        use std::os::unix::io::{AsRawFd, FromRawFd};
 
         if let Err(e) = fs::DirBuilder::new().mode(0o700).create(dir)
             && e.kind() != io::ErrorKind::AlreadyExists
         {
             return Err(e);
         }
-        let meta = fs::symlink_metadata(dir)?;
+        let c_dir = CString::new(dir.as_os_str().as_bytes())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "interior NUL in slot dir"))?;
+        // SAFETY: `c_dir` is a valid NUL-terminated path and `O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`
+        // opens the directory descriptor without following symlinks.
+        let raw_fd = unsafe {
+            libc::open(
+                c_dir.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if raw_fd < 0 {
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::ELOOP) || err.raw_os_error() == Some(libc::ENOTDIR)
+            {
+                return Err(io::Error::other("not a directory (symlinks are refused)"));
+            }
+            return Err(err);
+        }
+        // SAFETY: `raw_fd` is a freshly opened valid file descriptor owned exclusively by us.
+        let dir_file = unsafe { File::from_raw_fd(raw_fd) };
+        let meta = dir_file.metadata()?;
         if !meta.is_dir() {
             return Err(io::Error::other("not a directory (symlinks are refused)"));
         }
@@ -136,7 +229,10 @@ mod unix {
         if meta.mode() & 0o077 != 0 {
             match loose {
                 LooseMode::Tighten => {
-                    fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+                    // SAFETY: `dir_file` is a verified open directory descriptor owned by `euid`.
+                    if unsafe { libc::fchmod(dir_file.as_raw_fd(), 0o700) } != 0 {
+                        return Err(io::Error::last_os_error());
+                    }
                 }
                 LooseMode::Refuse => {
                     return Err(io::Error::other(format!(
@@ -146,13 +242,18 @@ mod unix {
                 }
             }
         }
-        Ok(())
+        Ok(dir_file)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn verify_slot_dir(dir: &Path, euid: u32, loose: LooseMode) -> io::Result<()> {
+        open_verified_slot_dir(dir, euid, loose).map(|_| ())
     }
 
     /// Resolve, create (mode 0700), and verify the slot directory: `$OPENGROK_FILE_LOCK_SLOT_DIR` when
     /// set and absolute, else `/tmp/opengrok-file-lock-<euid>`. `None` means no usable directory; the
     /// caller then acquires unguarded, since exclusion comes from the target lock alone.
-    pub(crate) fn slot_dir() -> Option<PathBuf> {
+    pub(crate) fn slot_dir() -> Option<(PathBuf, File)> {
         let euid = current_euid();
         let override_dir = std::env::var_os(SLOT_DIR_ENV).map(PathBuf::from);
         let (dir, loose) = resolve_slot_dir(override_dir.as_deref(), euid);
@@ -168,9 +269,13 @@ mod unix {
         verify_usable_slot_dir(dir, euid, loose)
     }
 
-    fn verify_usable_slot_dir(dir: PathBuf, euid: u32, loose: LooseMode) -> Option<PathBuf> {
-        match verify_slot_dir(&dir, euid, loose) {
-            Ok(()) => Some(dir),
+    fn verify_usable_slot_dir(
+        dir: PathBuf,
+        euid: u32,
+        loose: LooseMode,
+    ) -> Option<(PathBuf, File)> {
+        match open_verified_slot_dir(&dir, euid, loose) {
+            Ok(dir_fd) => Some((dir, dir_fd)),
             Err(e) => {
                 warn_unavailable(&dir, &e);
                 None
@@ -196,8 +301,8 @@ mod unix {
 
     /// The slot for one `lock_file` call: resolved once, then taken once per attempt.
     pub(crate) struct SlotHandle {
-        /// `None`: acquire unguarded.
-        path: Option<PathBuf>,
+        /// `None`: acquire unguarded. Otherwise `(verified_dir_fd, slot_file_path)`.
+        slot: Option<(File, PathBuf)>,
         target: PathBuf,
         grace: Duration,
         euid: u32,
@@ -215,7 +320,7 @@ mod unix {
                 SlotPolicy::Unguarded => (None, Duration::ZERO),
             };
             SlotHandle {
-                path: dir.map(|root| slot_path_in(&root, target)),
+                slot: dir.map(|(root, dir_fd)| (dir_fd, slot_path_in(&root, target))),
                 target: target.to_path_buf(),
                 grace,
                 euid,
@@ -224,7 +329,7 @@ mod unix {
 
         /// The grace a sibling gets before `AcquireInProgress`; `None` when acquiring unguarded.
         pub(crate) fn grace(&self) -> Option<Duration> {
-            self.path.is_some().then_some(self.grace)
+            self.slot.is_some().then_some(self.grace)
         }
 
         /// Take the slot for one attempt, polling until it is free or the grace elapses. Only a
@@ -232,10 +337,10 @@ mod unix {
         /// cut short by `deadline` is `DeadlineReached`. `Ready(None)` means unguarded, including a
         /// slot file that turned out unusable.
         pub(crate) fn acquire(&self, deadline: Option<Instant>) -> Result<SlotAttempt> {
-            let Some(slot_path) = &self.path else {
+            let Some((dir_fd, slot_path)) = &self.slot else {
                 return Ok(SlotAttempt::Ready(None));
             };
-            let mut file = match open_slot_file(slot_path, self.euid) {
+            let mut file = match open_slot_file_at(dir_fd, slot_path, self.euid) {
                 Ok(file) => file,
                 Err(e) => {
                     warn_unavailable(slot_path, &e);
@@ -290,19 +395,36 @@ mod unix {
         _file: File,
     }
 
-    /// `O_RDWR|O_CREAT|O_NOFOLLOW`, mode 0600, never truncated. The opened inode must be a regular
-    /// file owned by `euid`; anything else means the slot directory was tampered with.
-    fn open_slot_file(path: &Path, euid: u32) -> io::Result<File> {
-        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    /// `openat(dir_fd, file_name, O_RDWR|O_CREAT|O_NOFOLLOW|O_CLOEXEC, 0600)`. The opened inode
+    /// must be a regular file owned by `euid`; anything else means the slot directory was tampered
+    /// with.
+    fn open_slot_file_at(dir_fd: &File, slot_path: &Path, euid: u32) -> io::Result<File> {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::MetadataExt;
+        use std::os::unix::io::{AsRawFd, FromRawFd};
 
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(path)?;
+        let name = slot_path
+            .file_name()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing slot filename"))?;
+        let c_name = CString::new(name.as_bytes()).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidInput, "interior NUL in slot filename")
+        })?;
+        // SAFETY: `dir_fd` is a verified open directory fd and `c_name` is NUL-terminated.
+        // Passing mode `0o600` as `c_uint` matches the variadic `openat` ABI on Unix/macOS.
+        let raw_fd = unsafe {
+            libc::openat(
+                dir_fd.as_raw_fd(),
+                c_name.as_ptr(),
+                libc::O_RDWR | libc::O_CREAT | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                0o600 as libc::c_uint,
+            )
+        };
+        if raw_fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `raw_fd` is a newly opened valid file descriptor.
+        let file = unsafe { File::from_raw_fd(raw_fd) };
         let meta = file.metadata()?;
         if !meta.is_file() {
             return Err(io::Error::other("not a regular file"));

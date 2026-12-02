@@ -34,6 +34,7 @@ fn slot_path_in_is_pure_and_stable_across_spellings() {
     let dir = Path::new("/nonexistent/slot-dir");
     let canonical = slot_path_in(dir, Path::new("/a/b/c.lock"));
     assert_eq!(canonical, slot_path_in(dir, Path::new("/a//b/./c.lock")));
+    assert_eq!(canonical, slot_path_in(dir, Path::new("/a/b/../b/c.lock")));
     assert_eq!(canonical, slot_path_in(dir, Path::new("/a/b/c.lock/")));
     assert_ne!(canonical, slot_path_in(dir, Path::new("/a/b/d.lock")));
     assert_ne!(canonical, slot_path_in(dir, Path::new("/a/c.lock")));
@@ -208,5 +209,22 @@ mod unix {
             resolve_slot_dir(Some(Path::new("relative/slots")), 1000)
         );
         assert_eq!(fallback, resolve_slot_dir(None, 1000));
+    }
+
+    #[test]
+    fn inv_stor_14_symlinked_parent_shares_same_slot_file() {
+        let root = tempfile::tempdir().unwrap();
+        let slot_dir = slot_dir_in(root.path());
+        let real_dir = root.path().join("real_dir");
+        fs::create_dir(&real_dir).unwrap();
+        let link_dir = root.path().join("link_dir");
+        std::os::unix::fs::symlink(&real_dir, &link_dir).unwrap();
+
+        let via_real = slot_path_in(&slot_dir, &real_dir.join("state.lock"));
+        let via_link = slot_path_in(&slot_dir, &link_dir.join("state.lock"));
+        assert_eq!(
+            via_real, via_link,
+            "symlinked parent directories must hash to the same acquire slot"
+        );
     }
 }

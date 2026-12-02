@@ -62,11 +62,7 @@ impl JournalMode {
             }
             EnvOverride::Unset => {}
         }
-        let dir = match db_path.parent() {
-            Some(p) if !p.as_os_str().is_empty() => p,
-            // Bare filename (or root): classify the CWD it resolves against.
-            _ => Path::new("."),
-        };
+        let dir = nearest_existing_ancestor(db_path);
         let mode = if is_network_fs(dir) {
             Self::Truncate
         } else {
@@ -181,6 +177,11 @@ impl JournalMode {
             // Make the name true: reject SQL writes (statement-level) while
             // the fd stays writable for lock/rollback purposes.
             conn.pragma_update(None, "query_only", true)?;
+            // SQLite keeps an EXCLUSIVE lock acquired during TRUNCATE conversion
+            // until the next read/write transaction executes after switching
+            // `locking_mode` back to NORMAL. Run a lightweight read now so an
+            // idle readonly handle never blocks concurrent writers.
+            let _: i64 = conn.query_row("SELECT count(*) FROM sqlite_master", [], |r| r.get(0))?;
         }
         Ok(conn)
     }
@@ -202,10 +203,18 @@ impl JournalMode {
                 // converting an already-WAL-stamped DB never mmaps a `-shm`
                 // that a peer NFS client may be rebuilding (SIGBUS).
                 conn.pragma_update(None, "locking_mode", "EXCLUSIVE")?;
-                conn.pragma_update(None, "journal_mode", "TRUNCATE")?;
-                // Legal only after leaving WAL; the exclusive lock is released
-                // by the caller's next database access (e.g. schema init).
-                conn.pragma_update(None, "locking_mode", "NORMAL")
+                let mode_res = conn.pragma_update(None, "journal_mode", "TRUNCATE");
+                // Always restore NORMAL locking mode even if `journal_mode`
+                // failed (e.g. SQLITE_BUSY), so a reused connection is never
+                // left pinned in EXCLUSIVE mode.
+                let unlock_res = conn.pragma_update(None, "locking_mode", "NORMAL");
+                mode_res?;
+                unlock_res?;
+                // Execute a read transaction so SQLite immediately releases
+                // any OS-level EXCLUSIVE lock acquired during conversion.
+                let _: i64 =
+                    conn.query_row("SELECT count(*) FROM sqlite_master", [], |r| r.get(0))?;
+                Ok(())
             }
         }
     }
@@ -468,6 +477,28 @@ mod imp {
         let name = std::str::from_utf8(&bytes[..len]).unwrap_or("");
         super::is_network_fs_mac(st.f_flags, name)
     }
+}
+
+/// Walk up from `db_path.parent()` to the nearest existing ancestor directory
+/// so `statfs` classifies the mount even before subdirectories are created.
+fn nearest_existing_ancestor(db_path: &Path) -> &Path {
+    let mut dir = match db_path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => return Path::new("."),
+    };
+    while std::fs::metadata(dir).is_err() {
+        match dir.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => dir = parent,
+            _ => {
+                return if dir.is_absolute() {
+                    dir
+                } else {
+                    Path::new(".")
+                };
+            }
+        }
+    }
+    dir
 }
 
 /// Classify a Windows path string as UNC (network) — `\\server\share` or
@@ -864,5 +895,64 @@ mod tests {
         // The legacy file stays WAL-stamped and unconverted.
         let conn = rusqlite::Connection::open(&legacy).unwrap();
         assert_eq!(journal_mode(&conn), "wal");
+    }
+
+    #[test]
+    fn inv_stor_17_nearest_existing_ancestor_walks_up_missing_subdirs() {
+        let tmp = TempDir::new().unwrap();
+        let deep = tmp
+            .path()
+            .join("does")
+            .join("not")
+            .join("exist")
+            .join("sessions.db");
+        assert_eq!(nearest_existing_ancestor(&deep), tmp.path());
+    }
+
+    #[test]
+    fn inv_stor_18_open_readonly_releases_exclusive_lock_and_apply_error_restores_normal() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("db.sqlite");
+        {
+            let conn = JournalMode::Truncate.open(&path).unwrap();
+            conn.execute_batch("CREATE TABLE t (v TEXT); INSERT INTO t VALUES ('init');")
+                .unwrap();
+        }
+
+        // Open readonly and keep it idle (no queries yet): a concurrent writer
+        // must NOT hit SQLITE_BUSY because open_readonly released the exclusive lock.
+        let ro = JournalMode::Truncate.open_readonly(&path).unwrap();
+        let rw = JournalMode::Truncate.open(&path).unwrap();
+        rw.busy_timeout(std::time::Duration::from_millis(50))
+            .unwrap();
+        rw.execute("INSERT INTO t VALUES ('concurrent')", [])
+            .expect("concurrent writer must not be blocked by idle open_readonly");
+        drop(rw);
+        drop(ro);
+
+        // If Truncate::apply fails with SQLITE_BUSY while a peer holds an exclusive
+        // transaction, locking_mode on the failing connection must still be NORMAL.
+        let eff = JournalMode::Truncate.effective_db_path(&path);
+        let blocker = rusqlite::Connection::open(&eff).unwrap();
+        blocker.execute_batch("BEGIN EXCLUSIVE;").unwrap();
+
+        let contender = rusqlite::Connection::open(&eff).unwrap();
+        contender
+            .busy_timeout(std::time::Duration::from_millis(10))
+            .unwrap();
+        let err = JournalMode::Truncate.apply(&contender);
+        assert!(
+            err.is_err(),
+            "apply must fail while blocker holds EXCLUSIVE"
+        );
+        let mode: String = contender
+            .query_row("PRAGMA locking_mode", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(
+            mode.to_ascii_lowercase(),
+            "normal",
+            "failed Truncate::apply must restore locking_mode = NORMAL"
+        );
+        drop(blocker);
     }
 }

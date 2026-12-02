@@ -29,6 +29,13 @@ pub enum LockError {
     /// `Wait::Poll` only: still contended when the budget ran out. `waited` is the elapsed time.
     #[error("timed out after {waited:?} waiting for lock {}", .path.display())]
     Timeout { path: PathBuf, waited: Duration },
+    /// `Wait::Poll` only: the current thread already holds a `LockedFile` for this path, so
+    /// polling would self-deadlock.
+    #[error(
+        "lock {} is already held by the current thread (reentrant acquisition)",
+        .path.display()
+    )]
+    Reentrant { path: PathBuf },
     /// Opening the lock file failed.
     #[error("failed to open lock file {}: {source}", .path.display())]
     Open {
@@ -63,6 +70,7 @@ impl LockError {
             LockError::Contended { path }
             | LockError::AcquireInProgress { path, .. }
             | LockError::Timeout { path, .. }
+            | LockError::Reentrant { path }
             | LockError::Open { path, .. }
             | LockError::Lock { path, .. } => path,
         }
