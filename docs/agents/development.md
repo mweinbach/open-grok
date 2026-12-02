@@ -6,7 +6,7 @@ Also see: root [`README.md`](../../README.md), [`CONTRIBUTING.md`](../../CONTRIB
 
 ## Prerequisites
 
-- Rust pin: `rust-toolchain.toml` (currently **1.94.0** + rustfmt, clippy)
+- Rust pin: `rust-toolchain.toml` (currently **1.99.1** + rustfmt, clippy)
 - `protoc` via `./bin/protoc` (Dotslash) or `PROTOC` / `PATH`
 - Xcode CLT for signed macOS release artifacts (Apple Silicon release path)
 

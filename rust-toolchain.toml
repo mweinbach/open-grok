@@ -8,7 +8,7 @@
 # cargo check --all-targets --workspace
 # cargo clippy --all-targets --workspace
 # ```
-channel = "1.94.0"
+channel = "1.99.1"
 components = ["rustfmt", "clippy"]
 # minimal = rustc + std + cargo. rustfmt/clippy still come from `components`.
 # `default` also pulls rust-docs, which CI release jobs never use.

@@ -20,12 +20,12 @@ concurrency:
   cancel-in-progress: false
 
 # Release jobs ignore rust-toolchain.toml extras via RUSTUP_TOOLCHAIN and
-# install a minimal 1.94.0 (no rust-docs / unused Linux targets). Keep this
+# install a minimal 1.99.1 (no rust-docs / unused Linux targets). Keep this
 # in lockstep with rust-toolchain.toml's channel.
 env:
   CARGO_INCREMENTAL: "0"
   CARGO_TERM_COLOR: always
-  RUSTUP_TOOLCHAIN: "1.94.0"
+  RUSTUP_TOOLCHAIN: "1.99.1"
   CARGO_PROFILE_RELEASE_DIST_CODEGEN_UNITS: "16"
   CARGO_PROFILE_RELEASE_DIST_DEBUG: "0"
   # Keep optimized thin-local LTO without the 9-19 minute cross-crate link.
@@ -100,8 +100,8 @@ jobs:
         run: |
           set -euo pipefail
           rustup set profile minimal
-          rustup toolchain install 1.94.0 --profile minimal --no-self-update
-          rustup default 1.94.0
+          rustup toolchain install 1.99.1 --profile minimal --no-self-update
+          rustup default 1.99.1
           rustc -vV
 
       - name: Restore Cargo cache
@@ -188,8 +188,8 @@ jobs:
         run: |
           set -euo pipefail
           rustup set profile minimal
-          rustup toolchain install 1.94.0 --profile minimal --no-self-update
-          rustup default 1.94.0
+          rustup toolchain install 1.99.1 --profile minimal --no-self-update
+          rustup default 1.99.1
           rustc -vV
 
       - name: Restore Cargo cache
@@ -335,8 +335,8 @@ jobs:
         run: |
           set -euo pipefail
           rustup set profile minimal
-          rustup toolchain install 1.94.0 --profile minimal --no-self-update
-          rustup default 1.94.0
+          rustup toolchain install 1.99.1 --profile minimal --no-self-update
+          rustup default 1.99.1
           rustc -vV
 
       - name: Restore Cargo cache
@@ -480,8 +480,8 @@ jobs:
         run: |
           set -euo pipefail
           rustup set profile minimal
-          rustup toolchain install 1.94.0 --profile minimal --no-self-update
-          rustup default 1.94.0
+          rustup toolchain install 1.99.1 --profile minimal --no-self-update
+          rustup default 1.99.1
           rustc -vV
 
       - name: Restore Cargo cache
