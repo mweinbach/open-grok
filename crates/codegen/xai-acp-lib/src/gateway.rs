@@ -168,11 +168,52 @@ macro_rules! handle {
     };
 }
 
+enum OrderedAgentNotification {
+    Cancel(AcpArgs<acp::CancelNotification>),
+    ExtNotification(AcpArgs<acp::ExtNotification>),
+}
+
+enum OrderedClientNotification {
+    SessionNotification(AcpArgs<acp::SessionNotification>),
+    ExtNotification(AcpArgs<acp::ExtNotification>),
+}
+
 impl<C: acp::Agent + 'static> AcpGatewayReceiver<acp::ClientSide, C> {
     pub async fn run(mut self) {
         let conn = Rc::new(self.conn);
         let spawn = self.spawn_fn.clone();
         let on_meta = self.on_meta.clone();
+        let (notif_tx, mut notif_rx) = mpsc::unbounded_channel::<OrderedAgentNotification>();
+        {
+            let conn = conn.clone();
+            let tracing = self.tracing;
+            let on_meta = on_meta.clone();
+            (spawn)(Box::pin(async move {
+                while let Some(item) = notif_rx.recv().await {
+                    match item {
+                        OrderedAgentNotification::Cancel(args) => {
+                            let span = on_meta
+                                .as_ref()
+                                .zip(args.request.meta.as_ref())
+                                .map(|(f, meta)| f(meta))
+                                .unwrap_or_else(tracing::Span::none);
+                            async {
+                                let method = before_request(&args, tracing);
+                                let response = conn.cancel(args.request).await;
+                                let _ = after_request(args.response_tx, response, method);
+                            }
+                            .instrument(span)
+                            .await;
+                        }
+                        OrderedAgentNotification::ExtNotification(args) => {
+                            let method = before_request(&args, tracing);
+                            let response = conn.ext_notification(args.request).await;
+                            let _ = after_request(args.response_tx, response, method);
+                        }
+                    }
+                }
+            }));
+        }
         while let Some(msg) = self.rx.recv().await {
             let conn = conn.clone();
             match msg {
@@ -195,7 +236,7 @@ impl<C: acp::Agent + 'static> AcpGatewayReceiver<acp::ClientSide, C> {
                     handle!(args, self.tracing, conn, prompt, spawn, on_meta);
                 }
                 AcpAgentMessage::Cancel(args) => {
-                    handle!(args, self.tracing, conn, cancel, spawn, on_meta);
+                    let _ = notif_tx.send(OrderedAgentNotification::Cancel(args));
                 }
                 AcpAgentMessage::ExtMethod(args) => {
                     handle!(
@@ -209,15 +250,7 @@ impl<C: acp::Agent + 'static> AcpGatewayReceiver<acp::ClientSide, C> {
                     );
                 }
                 AcpAgentMessage::ExtNotification(args) => {
-                    handle!(
-                        no_meta,
-                        args,
-                        self.tracing,
-                        conn,
-                        ext_notification,
-                        spawn,
-                        on_meta
-                    );
+                    let _ = notif_tx.send(OrderedAgentNotification::ExtNotification(args));
                 }
                 AcpAgentMessage::SetSessionModel(args) => {
                     handle!(args, self.tracing, conn, set_session_model, spawn, on_meta);
@@ -235,6 +268,42 @@ impl<C: acp::Client + 'static> AcpGatewayReceiver<acp::AgentSide, C> {
         let conn = Rc::new(self.conn);
         let spawn = self.spawn_fn.clone();
         let on_meta = self.on_meta.clone();
+        // Deliver all notifications strictly FIFO on a single serial pump task so
+        // async backpressure on `session_notification` / `ext_notification` can
+        // never reorder consecutive notifications (e.g. `session/update` followed
+        // by `TurnCompleted`). RPCs continue to spawn concurrently so slow
+        // notifications cannot block reverse-RPC handling.
+        let (notif_tx, mut notif_rx) = mpsc::unbounded_channel::<OrderedClientNotification>();
+        {
+            let conn = conn.clone();
+            let tracing = self.tracing;
+            let on_meta = on_meta.clone();
+            (spawn)(Box::pin(async move {
+                while let Some(item) = notif_rx.recv().await {
+                    match item {
+                        OrderedClientNotification::SessionNotification(args) => {
+                            let span = on_meta
+                                .as_ref()
+                                .zip(args.request.meta.as_ref())
+                                .map(|(f, meta)| f(meta))
+                                .unwrap_or_else(tracing::Span::none);
+                            async {
+                                let method = before_request(&args, tracing);
+                                let response = conn.session_notification(args.request).await;
+                                let _ = after_request(args.response_tx, response, method);
+                            }
+                            .instrument(span)
+                            .await;
+                        }
+                        OrderedClientNotification::ExtNotification(args) => {
+                            let method = before_request(&args, tracing);
+                            let response = conn.ext_notification(args.request).await;
+                            let _ = after_request(args.response_tx, response, method);
+                        }
+                    }
+                }
+            }));
+        }
         while let Some(msg) = self.rx.recv().await {
             let conn = conn.clone();
             match msg {
@@ -248,14 +317,7 @@ impl<C: acp::Client + 'static> AcpGatewayReceiver<acp::AgentSide, C> {
                     handle!(args, self.tracing, conn, write_text_file, spawn, on_meta);
                 }
                 AcpClientMessage::SessionNotification(args) => {
-                    handle!(
-                        args,
-                        self.tracing,
-                        conn,
-                        session_notification,
-                        spawn,
-                        on_meta
-                    );
+                    let _ = notif_tx.send(OrderedClientNotification::SessionNotification(args));
                 }
                 AcpClientMessage::CreateTerminal(args) => {
                     handle!(args, self.tracing, conn, create_terminal, spawn, on_meta);
@@ -291,15 +353,7 @@ impl<C: acp::Client + 'static> AcpGatewayReceiver<acp::AgentSide, C> {
                     );
                 }
                 AcpClientMessage::ExtNotification(args) => {
-                    handle!(
-                        no_meta,
-                        args,
-                        self.tracing,
-                        conn,
-                        ext_notification,
-                        spawn,
-                        on_meta
-                    );
+                    let _ = notif_tx.send(OrderedClientNotification::ExtNotification(args));
                 }
             }
         }
@@ -504,6 +558,13 @@ impl acp::Agent for AcpGatewaySender<acp::ClientSide> {
         self.forward(args).await
     }
 
+    async fn set_session_model(
+        &self,
+        args: acp::SetSessionModelRequest,
+    ) -> AcpResult<acp::SetSessionModelResponse> {
+        self.forward(args).await
+    }
+
     async fn prompt(&self, args: acp::PromptRequest) -> AcpResult<acp::PromptResponse> {
         self.forward(args).await
     }
@@ -689,6 +750,152 @@ mod tests {
                         "{tag} at index {pos} must come after last delta at index {last_delta}"
                     );
                 }
+            })
+            .await;
+    }
+
+    struct BackpressureOrderClient {
+        log: Rc<RefCell<Vec<String>>>,
+        first_gate: Rc<RefCell<Option<oneshot::Receiver<()>>>>,
+    }
+
+    #[async_trait::async_trait(?Send)]
+    impl acp::Client for BackpressureOrderClient {
+        async fn request_permission(
+            &self,
+            _: acp::RequestPermissionRequest,
+        ) -> acp::Result<acp::RequestPermissionResponse> {
+            unimplemented!()
+        }
+
+        async fn session_notification(&self, args: acp::SessionNotification) -> acp::Result<()> {
+            if let acp::SessionUpdate::AgentMessageChunk(chunk) = &args.update
+                && let acp::ContentBlock::Text(text) = &chunk.content
+            {
+                if text.text == "first" {
+                    let gate = self.first_gate.borrow_mut().take();
+                    if let Some(rx) = gate {
+                        let _ = rx.await;
+                    }
+                }
+                self.log.borrow_mut().push(text.text.clone());
+            }
+            Ok(())
+        }
+
+        async fn ext_notification(&self, args: acp::ExtNotification) -> acp::Result<()> {
+            self.log.borrow_mut().push(format!("ext:{}", args.method));
+            Ok(())
+        }
+    }
+
+    /// Regression (INV-CM-17): notifications must remain strictly FIFO even when
+    /// an earlier notification suspends under transport backpressure.
+    #[tokio::test]
+    async fn notifications_preserve_strict_fifo_under_backpressure() {
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async {
+                let log = Rc::new(RefCell::new(Vec::<String>::new()));
+                let (gate_tx, gate_rx) = oneshot::channel();
+                let (sender, receiver) =
+                    acp_gateway::<acp::AgentSide, _>(BackpressureOrderClient {
+                        log: log.clone(),
+                        first_gate: Rc::new(RefCell::new(Some(gate_rx))),
+                    });
+                tokio::task::spawn_local(receiver.run());
+
+                let c1 = sender.forward_with_completion(text_notification("first"));
+                let c2 = sender.forward_with_completion(text_notification("second"));
+                let c3 = sender.forward_with_completion(acp::ExtNotification::new(
+                    "x.ai/turn_completed",
+                    serde_json::value::RawValue::from_string("{}".to_string())
+                        .unwrap()
+                        .into(),
+                ));
+
+                // Pump the local runtime while `first` is blocked on `gate_rx`.
+                for _ in 0..10 {
+                    tokio::task::yield_now().await;
+                }
+                assert!(
+                    log.borrow().is_empty(),
+                    "subsequent notifications must not overtake a stalled earlier notification"
+                );
+
+                let _ = gate_tx.send(());
+                c1.await.unwrap().unwrap();
+                c2.await.unwrap().unwrap();
+                c3.await.unwrap().unwrap();
+
+                assert_eq!(
+                    *log.borrow(),
+                    vec!["first", "second", "ext:x.ai/turn_completed"]
+                );
+            })
+            .await;
+    }
+
+    struct ModelTrackingAgent {
+        last_model: Rc<RefCell<Option<String>>>,
+    }
+
+    #[async_trait::async_trait(?Send)]
+    impl acp::Agent for ModelTrackingAgent {
+        async fn initialize(
+            &self,
+            _: acp::InitializeRequest,
+        ) -> acp::Result<acp::InitializeResponse> {
+            unimplemented!()
+        }
+        async fn authenticate(
+            &self,
+            _: acp::AuthenticateRequest,
+        ) -> acp::Result<acp::AuthenticateResponse> {
+            unimplemented!()
+        }
+        async fn new_session(
+            &self,
+            _: acp::NewSessionRequest,
+        ) -> acp::Result<acp::NewSessionResponse> {
+            unimplemented!()
+        }
+        async fn prompt(&self, _: acp::PromptRequest) -> acp::Result<acp::PromptResponse> {
+            unimplemented!()
+        }
+        async fn cancel(&self, _: acp::CancelNotification) -> acp::Result<()> {
+            unimplemented!()
+        }
+        async fn set_session_model(
+            &self,
+            args: acp::SetSessionModelRequest,
+        ) -> acp::Result<acp::SetSessionModelResponse> {
+            *self.last_model.borrow_mut() = Some(args.model_id.0.to_string());
+            Ok(acp::SetSessionModelResponse::new())
+        }
+    }
+
+    /// Regression (INV-CM-23): `acp::Agent::set_session_model` forwards over the
+    /// gateway instead of hitting the default `method_not_found`.
+    #[tokio::test]
+    async fn client_side_gateway_forwards_set_session_model() {
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async {
+                let last_model = Rc::new(RefCell::new(None));
+                let (sender, receiver) = acp_gateway::<acp::ClientSide, _>(ModelTrackingAgent {
+                    last_model: last_model.clone(),
+                });
+                tokio::task::spawn_local(receiver.run());
+
+                let req = acp::SetSessionModelRequest::new(
+                    acp::SessionId::new("sess-1"),
+                    acp::ModelId::new("grok-4"),
+                );
+                acp::Agent::set_session_model(&sender, req)
+                    .await
+                    .expect("set_session_model should forward cleanly");
+                assert_eq!(last_model.borrow().as_deref(), Some("grok-4"));
             })
             .await;
     }

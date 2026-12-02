@@ -27,7 +27,7 @@ use futures::{
 /// Prevents unbounded memory growth if a peer sends data without newlines.
 /// 64 MiB accommodates the largest legitimate ACP messages (e.g. a
 /// multi-megabyte file read response after JSON string escaping).
-const MAX_LINE_SIZE: usize = 64 * 1024 * 1024;
+pub const MAX_LINE_SIZE: usize = 64 * 1024 * 1024;
 
 /// An [`AsyncRead`] that only yields complete `\n`-delimited lines.
 ///
@@ -150,10 +150,31 @@ async fn read_line_capped(
             }
             match available.iter().position(|&b| b == b'\n') {
                 Some(pos) => {
-                    buf.extend_from_slice(&available[..=pos]);
-                    (pos + 1, true)
+                    let take = pos + 1;
+                    if buf.len().saturating_add(take) > MAX_LINE_SIZE {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!(
+                                "ACP message exceeds {} byte limit ({} bytes read)",
+                                MAX_LINE_SIZE,
+                                buf.len().saturating_add(take)
+                            ),
+                        ));
+                    }
+                    buf.extend_from_slice(&available[..take]);
+                    (take, true)
                 }
                 None => {
+                    if buf.len().saturating_add(available.len()) > MAX_LINE_SIZE {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!(
+                                "ACP message exceeds {} byte limit ({} bytes read)",
+                                MAX_LINE_SIZE,
+                                buf.len().saturating_add(available.len())
+                            ),
+                        ));
+                    }
                     buf.extend_from_slice(available);
                     (available.len(), false)
                 }

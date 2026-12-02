@@ -181,15 +181,27 @@ impl AsyncRead for ThreadReader {
 }
 
 /// Read `\n`-delimited lines from `reader` and forward each on `tx` via [`normalize_json_line`].
-/// Bytes are verbatim except workaround rewrites (terminator always preserved), until EOF or drop.
-fn forward_lines<R: BufRead>(mut reader: R, tx: &mpsc::Sender<Vec<u8>>) {
+/// Bytes are verbatim except workaround rewrites (terminator always preserved), until EOF,
+/// an oversized line exceeding [`crate::MAX_LINE_SIZE`], or drop.
+fn forward_lines<R: BufRead>(reader: R, tx: &mpsc::Sender<Vec<u8>>) {
+    forward_lines_capped(reader, tx, crate::MAX_LINE_SIZE);
+}
+
+fn forward_lines_capped<R: BufRead>(
+    mut reader: R,
+    tx: &mpsc::Sender<Vec<u8>>,
+    max_line_size: usize,
+) {
     let mut line = Vec::new();
     loop {
-        line.clear();
-        match reader.read_until(b'\n', &mut line) {
-            // EOF or a fatal read error: return, dropping `tx` closes the channel.
-            Ok(0) | Err(_) => break,
+        match read_line_capped_sync(&mut reader, &mut line, max_line_size) {
+            // EOF: return, dropping `tx` closes the channel.
+            Ok(0) => break,
             Ok(_) => {}
+            Err(err) => {
+                tracing::warn!(%err, max_line_size, "acp-stdin line reader stopping on read/framing error");
+                break;
+            }
         }
         let normalized = normalize_json_line(std::mem::take(&mut line));
         // `blocking_send` parks this thread (not a runtime worker) when the
@@ -197,6 +209,59 @@ fn forward_lines<R: BufRead>(mut reader: R, tx: &mpsc::Sender<Vec<u8>>) {
         // which point there is nothing left to feed.
         if tx.blocking_send(normalized).is_err() {
             break;
+        }
+    }
+}
+
+fn read_line_capped_sync<R: BufRead>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    max_line_size: usize,
+) -> io::Result<usize> {
+    buf.clear();
+    loop {
+        let (consumed, done) = {
+            let available = match reader.fill_buf() {
+                Ok(available) => available,
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(err) => return Err(err),
+            };
+            if available.is_empty() {
+                return Ok(buf.len());
+            }
+            match available.iter().position(|&b| b == b'\n') {
+                Some(pos) => {
+                    let take = pos + 1;
+                    if buf.len().saturating_add(take) > max_line_size {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!(
+                                "ACP stdin line exceeds {max_line_size} byte limit ({} bytes read)",
+                                buf.len().saturating_add(take)
+                            ),
+                        ));
+                    }
+                    buf.extend_from_slice(&available[..take]);
+                    (take, true)
+                }
+                None => {
+                    if buf.len().saturating_add(available.len()) > max_line_size {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!(
+                                "ACP stdin line exceeds {max_line_size} byte limit ({} bytes read)",
+                                buf.len().saturating_add(available.len())
+                            ),
+                        ));
+                    }
+                    buf.extend_from_slice(available);
+                    (available.len(), false)
+                }
+            }
+        };
+        reader.consume(consumed);
+        if done {
+            return Ok(buf.len());
         }
     }
 }
