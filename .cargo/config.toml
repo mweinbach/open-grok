@@ -41,7 +41,10 @@ rustflags = [
 rustflags = ["-C", "force-unwind-tables=yes"]
 
 [target.aarch64-unknown-linux-gnu]
-rustflags = ["-C", "target-cpu=neoverse-v2", "-C", "force-unwind-tables=yes"]
+# Target generic ARMv8-A so published Linux arm64 releases run on any aarch64
+# host (not just Neoverse-V2/SVE2) and avoid rustc 1.99.1/LLVM neoverse-v2
+# optimization hangs when compiling pdf_oxide.
+rustflags = ["-C", "target-cpu=generic", "-C", "force-unwind-tables=yes"]
 
 [target.x86_64-unknown-linux-musl]
 rustflags = [
