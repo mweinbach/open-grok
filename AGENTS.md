@@ -15,7 +15,7 @@ Instructions for AI coding agents (and humans) working in this repository.
 | Public binary | `open-grok` (not `grok`) |
 | User state | `$OPENGROK_HOME` or `~/.opengrok` — **never** `~/.grok` |
 | Project config | `.opengrok/` in the repo |
-| Language | Rust (edition 2024), Rust 1.94.0 pin in `rust-toolchain.toml` |
+| Language | Rust (edition 2024), Rust 1.99.1 pin in `rust-toolchain.toml` |
 | Root `Cargo.toml` | **Generated / read-only** — edit per-crate `Cargo.toml` only |
 
 Open Grok is **not** affiliated with xAI or OpenAI. Credentials, sessions, skills, plugins, and caches are **fully isolated** from upstream Grok Build installs.
@@ -35,7 +35,7 @@ xai-grok-shell          ← sessions, turns, auth, providers, subagents
         │
         ├── xai-grok-sampler     (provider adapters and wire policy)
         ├── xai-grok-tools       (bash, edit, plan, web, …)
-        ├── xai-grok-code-mode   (persistent V8 exec/wait when Code Mode is active)
+        ├── xai-grok-code-mode   (persistent PsychoScript exec/wait when Code Mode is active)
         ├── xai-grok-workspace   (permissions, sandbox FS, worktrees)
         └── xai-chat-state       (conversation / tokens)
 ```
@@ -49,7 +49,7 @@ xai-grok-shell          ← sessions, turns, auth, providers, subagents
 | HTTP / provider wire | `crates/codegen/xai-grok-sampler` |
 | Provider types / profiles | `crates/codegen/xai-grok-sampling-types` |
 | Permissions / worktrees | `crates/codegen/xai-grok-workspace` |
-| Code Mode V8 | `crates/codegen/xai-grok-code-mode*` |
+| Code Mode runtime | `crates/codegen/xai-grok-code-mode*` |
 | Config / home paths | `crates/codegen/xai-grok-config` |
 | Prompts / AGENTS.md load | `crates/codegen/xai-grok-agent` |
 
@@ -140,7 +140,7 @@ When Code Mode is effective (an OpenAI Codex Code Mode Only model requirement wi
 
 - Codex exposes native custom/freeform `exec`; xAI exposes function `exec` with raw JavaScript in `source`. Both expose `wait`.
 - Mixed Code Mode keeps ordinary tools top-level. Code Mode Only keeps them under `tools.*`, with direct-only human/multi-agent controls top-level.
-- Persistent V8 session for a compatible timeline; reset on rewind/incompatible route changes and disposed on session end.
+- Persistent PsychoScript session for a compatible timeline; reset on rewind/incompatible route changes and disposed on session end.
 - Deep map: [`docs/agents/code-mode.md`](docs/agents/code-mode.md).
 - Parity contract: [`docs/code-mode-port.md`](docs/code-mode-port.md).
 

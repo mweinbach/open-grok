@@ -91,7 +91,7 @@ Turn assembly: `session/acp_session_impl/turn.rs` (`process_conversation_turn`).
 ```text
 xai-grok-code-mode-protocol   ← types, tool names, pragma, descriptions, session traits
         ▲
-xai-grok-code-mode            ← embedded V8: service, session_runtime, cell_actor, runtime/
+xai-grok-code-mode            ← embedded PsychoScript: service, session_runtime, cell_actor, runtime/
         ▲
 xai-grok-shell session/{code_mode,tool_surface}.rs ← LocalSet adapter + one effective tool-surface policy
         ▲
@@ -100,7 +100,7 @@ acp_session_impl/{turn,tool_calls,run_loop}.rs
 xai-grok-sampler (provider projection + Responses wire) + pager scrollback (nested cards only)
 ```
 
-Ported from OpenAI Codex at the pin in [`../code-mode-port.md`](../code-mode-port.md). Open Grok ships the **in-process** V8 provider only — no out-of-process `code-mode-host`.
+Ported from OpenAI Codex at the pin in [`../code-mode-port.md`](../code-mode-port.md) and backed by the pure-Rust confined bytecode VM `psychoscript`. Open Grok ships the **in-process** provider only — no out-of-process `code-mode-host`.
 
 ### 3.1 `xai-grok-code-mode-protocol`
 
@@ -127,8 +127,7 @@ Constants:
 | `service.rs` | `InProcessCodeModeSession` / `InProcessCodeModeSessionProvider` — protocol façade |
 | `session_runtime/` | Owns cells, `store()` map, shutdown token, task tracker |
 | `cell_actor/` | Per-cell async evaluation, yield/wait/terminate |
-| `runtime/` | V8 isolate glue: globals (`tools`, `store`, `notify`, timers), module loader, values |
-| `v8_init.rs` | One-time V8 platform init / JIT mode |
+| `runtime/` | PsychoScript VM glue: host bootstrap callbacks, JS prelude (`tools`, `store`, `notify`, timers, `onProgress`, `Intl` shim), value validation |
 
 **Session persistence inside the isolate:** serializable `store(key, value)` values and running cell handles live for the agent session. Dispose via `CodeModeSession::shutdown` when the shell session ends.
 

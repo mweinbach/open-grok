@@ -74,7 +74,7 @@ Leaf / common
 | `xai-grok-sampling-types` | `ApiBackend`, profiles, conversation types | Shared type contracts |
 | `xai-grok-tools` | Tool implementations (Grok / Codex / OpenCode packs) | New tools, edit engines |
 | `xai-tool-*` (common) | Tool trait, protocol, types | Platform tool contract |
-| `xai-grok-code-mode*` | V8 Code Mode runtime + protocol | `exec` / `wait` |
+| `xai-grok-code-mode*` | PsychoScript Code Mode runtime + protocol | `exec` / `wait` |
 | `xai-grok-sandbox` | OS sandbox profiles | Isolation enforcement |
 | `xai-hunk-tracker` | Agent vs external hunk attribution | Diff accept/reject UX |
 | `xai-grok-compaction` (common) | Compaction engine | Summaries / compression |

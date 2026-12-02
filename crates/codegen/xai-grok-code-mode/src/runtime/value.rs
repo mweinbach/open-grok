@@ -1,3 +1,4 @@
+use psychoscript::HostValue;
 use serde_json::Value as JsonValue;
 
 use xai_grok_code_mode_protocol::DEFAULT_IMAGE_DETAIL;
@@ -13,130 +14,97 @@ const INVALID_IMAGE_URL_ERROR: &str =
     "Tool call failed: invalid image output. Pass a base64 data URI instead";
 const CODEX_IMAGE_DETAIL_META_KEY: &str = "codex/imageDetail";
 
-pub(super) fn serialize_output_text(
-    scope: &mut v8::PinScope<'_, '_>,
-    value: v8::Local<'_, v8::Value>,
-) -> Result<String, String> {
-    if value.is_undefined()
-        || value.is_null()
-        || value.is_boolean()
-        || value.is_number()
-        || value.is_big_int()
-        || value.is_string()
-    {
-        return Ok(value.to_rust_string_lossy(scope));
-    }
-
-    let tc = std::pin::pin!(v8::TryCatch::new(scope));
-    let mut tc = tc.init();
-    if let Some(stringified) = v8::json::stringify(&tc, value) {
-        return Ok(stringified.to_rust_string_lossy(&tc));
-    }
-    if tc.has_caught() {
-        return Err(tc
-            .exception()
-            .map(|exception| value_to_error_text(&mut tc, exception))
-            .unwrap_or_else(|| "unknown code mode exception".to_string()));
-    }
-    Ok(value.to_rust_string_lossy(&tc))
-}
-
 pub(super) fn normalize_output_image(
-    scope: &mut v8::PinScope<'_, '_>,
-    value: v8::Local<'_, v8::Value>,
+    value: &HostValue,
     detail_override: Option<String>,
-) -> Result<FunctionCallOutputContentItem, ()> {
-    let result = (|| -> Result<FunctionCallOutputContentItem, String> {
-        let (image_url, detail) = if value.is_string() {
-            (value.to_rust_string_lossy(scope), None)
-        } else if value.is_object() && !value.is_array() {
-            let object = v8::Local::<v8::Object>::try_from(value)
-                .map_err(|_| IMAGE_HELPER_EXPECTS_MESSAGE.to_string())?;
-            if let Some(image) = parse_non_mcp_output_image(scope, object)? {
+) -> Result<FunctionCallOutputContentItem, String> {
+    let (image_url, detail) = match value {
+        HostValue::String(url) => (url.to_string_lossy().into_owned(), None),
+        HostValue::Object(_) => {
+            if let Some(image) = parse_non_mcp_output_image(value)? {
                 image
             } else {
-                parse_mcp_output_image(scope, value)?
+                parse_mcp_output_image(value)?
             }
-        } else {
-            return Err(IMAGE_HELPER_EXPECTS_MESSAGE.to_string());
-        };
-
-        if image_url.is_empty() {
-            return Err(IMAGE_HELPER_EXPECTS_MESSAGE.to_string());
         }
-        // Match codex-rs: only `data:` URLs are valid tool-output images.
-        // Remote http(s) get a specific error; everything else (file paths,
-        // bare strings, other schemes) is rejected as invalid image output.
-        let Some((scheme, _)) = image_url.split_once(':') else {
-            return Err(INVALID_IMAGE_URL_ERROR.to_string());
-        };
-        if scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https") {
-            return Err(REMOTE_IMAGE_URL_ERROR.to_string());
-        }
-        if !scheme.eq_ignore_ascii_case("data") {
-            return Err(INVALID_IMAGE_URL_ERROR.to_string());
-        }
+        _ => return Err(IMAGE_HELPER_EXPECTS_MESSAGE.to_string()),
+    };
 
-        let detail = detail_override.or(detail);
-        let detail = match detail {
-            Some(detail) => {
-                let normalized = detail.to_ascii_lowercase();
-                Some(match normalized.as_str() {
-                    "auto" => ImageDetail::Auto,
-                    "low" => ImageDetail::Low,
-                    "high" => ImageDetail::High,
-                    "original" => ImageDetail::Original,
-                    _ => {
-                        return Err(
-                            "image detail must be one of: auto, low, high, original".to_string()
-                        );
-                    }
-                })
-            }
-            None => Some(DEFAULT_IMAGE_DETAIL),
-        };
+    if image_url.is_empty() {
+        return Err(IMAGE_HELPER_EXPECTS_MESSAGE.to_string());
+    }
+    // Match codex-rs: only `data:` URLs are valid tool-output images.
+    // Remote http(s) get a specific error; everything else (file paths,
+    // bare strings, other schemes) is rejected as invalid image output.
+    let Some((scheme, _)) = image_url.split_once(':') else {
+        return Err(INVALID_IMAGE_URL_ERROR.to_string());
+    };
+    if scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https") {
+        return Err(REMOTE_IMAGE_URL_ERROR.to_string());
+    }
+    if !scheme.eq_ignore_ascii_case("data") {
+        return Err(INVALID_IMAGE_URL_ERROR.to_string());
+    }
 
-        Ok(FunctionCallOutputContentItem::InputImage { image_url, detail })
-    })();
-
-    match result {
-        Ok(item) => Ok(item),
-        Err(error_text) => {
-            throw_type_error(scope, &error_text);
-            Err(())
+    let detail = detail_override.or(detail);
+    let detail = match detail {
+        Some(detail) => {
+            let normalized = detail.to_ascii_lowercase();
+            Some(match normalized.as_str() {
+                "auto" => ImageDetail::Auto,
+                "low" => ImageDetail::Low,
+                "high" => ImageDetail::High,
+                "original" => ImageDetail::Original,
+                _ => {
+                    return Err(
+                        "image detail must be one of: auto, low, high, original".to_string()
+                    );
+                }
+            })
         }
+        None => Some(DEFAULT_IMAGE_DETAIL),
+    };
+
+    Ok(FunctionCallOutputContentItem::InputImage { image_url, detail })
+}
+
+pub(super) fn generated_image_output_hint(value: &HostValue) -> Result<Option<String>, String> {
+    if !matches!(value, HostValue::Object(_)) {
+        return Err("generatedImage expects an image generation result object".to_string());
+    }
+    match value.get("output_hint") {
+        None | Some(HostValue::Undefined) => Ok(None),
+        Some(HostValue::String(text)) => Ok(Some(text.to_string_lossy().into_owned())),
+        Some(_) => Err("generatedImage output_hint must be a string when provided".to_string()),
+    }
+}
+
+pub(super) fn parse_image_detail_arg(value: Option<&HostValue>) -> Result<Option<String>, String> {
+    match value {
+        None | Some(HostValue::Null) | Some(HostValue::Undefined) => Ok(None),
+        Some(HostValue::String(detail)) => Ok(Some(detail.to_string_lossy().into_owned())),
+        Some(_) => Err("image detail must be a string when provided".to_string()),
     }
 }
 
 fn parse_non_mcp_output_image(
-    scope: &mut v8::PinScope<'_, '_>,
-    object: v8::Local<'_, v8::Object>,
+    value: &HostValue,
 ) -> Result<Option<(String, Option<String>)>, String> {
-    let image_url_key = v8::String::new(scope, "image_url")
-        .ok_or_else(|| "failed to allocate image helper keys".to_string())?;
-    let Some(image_url) = object.get(scope, image_url_key.into()) else {
+    let Some(image_url) = value.get("image_url") else {
         return Ok(None);
     };
-    if image_url.is_undefined() {
+    if matches!(image_url, HostValue::Undefined) {
         return Ok(None);
     }
-    if !image_url.is_string() {
+    let HostValue::String(url) = image_url else {
         return Err(IMAGE_HELPER_EXPECTS_MESSAGE.to_string());
-    }
-    let detail_key = v8::String::new(scope, "detail")
-        .ok_or_else(|| "failed to allocate image helper keys".to_string())?;
-    let detail = parse_image_detail_value(scope, object.get(scope, detail_key.into()))?;
-    Ok(Some((image_url.to_rust_string_lossy(scope), detail)))
+    };
+    let detail = parse_image_detail_arg(value.get("detail"))?;
+    Ok(Some((url.to_string_lossy().into_owned(), detail)))
 }
 
-fn parse_mcp_output_image(
-    scope: &mut v8::PinScope<'_, '_>,
-    value: v8::Local<'_, v8::Value>,
-) -> Result<(String, Option<String>), String> {
-    let Some(result) = v8_value_to_json(scope, value)? else {
-        return Err(IMAGE_HELPER_EXPECTS_MESSAGE.to_string());
-    };
-    let JsonValue::Object(result) = result else {
+fn parse_mcp_output_image(value: &HostValue) -> Result<(String, Option<String>), String> {
+    let Some(JsonValue::Object(result)) = value.to_json() else {
         return Err(IMAGE_HELPER_EXPECTS_MESSAGE.to_string());
     };
     let Some(item_type) = result.get("type").and_then(JsonValue::as_str) else {
@@ -174,66 +142,4 @@ fn parse_mcp_output_image(
         .filter(|detail| matches!(*detail, "auto" | "low" | "high" | "original"))
         .map(str::to_string);
     Ok((image_url, detail))
-}
-
-fn parse_image_detail_value<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    value: Option<v8::Local<'s, v8::Value>>,
-) -> Result<Option<String>, String> {
-    match value {
-        Some(value) if value.is_string() => Ok(Some(value.to_rust_string_lossy(scope))),
-        Some(value) if value.is_null() || value.is_undefined() => Ok(None),
-        Some(_) => Err("image detail must be a string when provided".to_string()),
-        None => Ok(None),
-    }
-}
-
-pub(super) fn v8_value_to_json(
-    scope: &mut v8::PinScope<'_, '_>,
-    value: v8::Local<'_, v8::Value>,
-) -> Result<Option<JsonValue>, String> {
-    let tc = std::pin::pin!(v8::TryCatch::new(scope));
-    let mut tc = tc.init();
-    let Some(stringified) = v8::json::stringify(&tc, value) else {
-        if tc.has_caught() {
-            return Err(tc
-                .exception()
-                .map(|exception| value_to_error_text(&mut tc, exception))
-                .unwrap_or_else(|| "unknown code mode exception".to_string()));
-        }
-        return Ok(None);
-    };
-    serde_json::from_str(&stringified.to_rust_string_lossy(&tc))
-        .map(Some)
-        .map_err(|err| format!("failed to serialize JavaScript value: {err}"))
-}
-
-pub(super) fn json_to_v8<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    value: &JsonValue,
-) -> Option<v8::Local<'s, v8::Value>> {
-    let json = serde_json::to_string(value).ok()?;
-    let json = v8::String::new(scope, &json)?;
-    v8::json::parse(scope, json)
-}
-
-pub(super) fn value_to_error_text(
-    scope: &mut v8::PinScope<'_, '_>,
-    value: v8::Local<'_, v8::Value>,
-) -> String {
-    if value.is_object()
-        && let Ok(object) = v8::Local::<v8::Object>::try_from(value)
-        && let Some(key) = v8::String::new(scope, "stack")
-        && let Some(stack) = object.get(scope, key.into())
-        && stack.is_string()
-    {
-        return stack.to_rust_string_lossy(scope);
-    }
-    value.to_rust_string_lossy(scope)
-}
-
-pub(super) fn throw_type_error(scope: &mut v8::PinScope<'_, '_>, message: &str) {
-    if let Some(message) = v8::String::new(scope, message) {
-        scope.throw_exception(message.into());
-    }
 }

@@ -1124,7 +1124,7 @@ text("done");
 }
 
 #[tokio::test]
-async fn v8_console_is_not_exposed_on_global_this() {
+async fn console_is_not_exposed_on_global_this() {
     let service = InProcessCodeModeSession::new();
 
     let response = execute(
@@ -1182,7 +1182,8 @@ text(value);
         RuntimeResponse::Result {
             cell_id: cell_id("1"),
             content_items: vec![FunctionCallOutputContentItem::InputText {
-                text: "jeudi 2 janvier \u{e0} 03:04:05".to_string(),
+                // ICU4X compiled CLDR data formats fr-FR with a two-digit day alongside 2-digit time.
+                text: "jeudi 02 janvier \u{e0} 03:04:05".to_string(),
             }],
             error_text: None,
         }
@@ -1221,7 +1222,8 @@ text(formatter.format(new Date("2025-01-02T03:04:05Z")));
         RuntimeResponse::Result {
             cell_id: cell_id("1"),
             content_items: vec![FunctionCallOutputContentItem::InputText {
-                text: "jeudi 2 janvier \u{e0} 03:04:05".to_string(),
+                // ICU4X compiled CLDR data formats fr-FR with a two-digit day alongside 2-digit time.
+                text: "jeudi 02 janvier \u{e0} 03:04:05".to_string(),
             }],
             error_text: None,
         }
@@ -1612,4 +1614,184 @@ async fn wait_reports_missing_cell_separately_from_runtime_results() {
             error_text: Some("exec cell missing not found".to_string()),
         })
     );
+}
+
+#[tokio::test]
+async fn psychoscript_confines_ambient_access_and_internal_bootstrap() {
+    let service = InProcessCodeModeSession::new();
+
+    let response = execute(
+        &service,
+        ExecuteRequest {
+            source: r#"
+const snapshot = {
+  bootstrapSecondCall: typeof __cm_bootstrap(),
+  hasConsole: Object.hasOwn(globalThis, "console"),
+  hasProcess: typeof process,
+  hasFetch: typeof fetch,
+  hasFs: typeof fs,
+};
+text(JSON.stringify(snapshot));
+"#
+            .to_string(),
+            yield_time_ms: None,
+            ..execute_request("")
+        },
+    )
+    .await;
+
+    assert_eq!(
+        response,
+        RuntimeResponse::Result {
+            cell_id: cell_id("1"),
+            content_items: vec![FunctionCallOutputContentItem::InputText {
+                text: r#"{"bootstrapSecondCall":"undefined","hasConsole":false,"hasProcess":"undefined","hasFetch":"undefined","hasFs":"undefined"}"#.to_string(),
+            }],
+            error_text: None,
+        }
+    );
+}
+
+struct FailingToolDelegate;
+
+impl CodeModeSessionDelegate for FailingToolDelegate {
+    fn invoke_tool<'a>(
+        &'a self,
+        _invocation: CodeModeNestedToolCall,
+        _cancellation_token: CancellationToken,
+        _progress: NestedToolProgressSink,
+    ) -> ToolInvocationFuture<'a> {
+        Box::pin(async { Err("patch hunk mismatch".to_string()) })
+    }
+
+    fn notify<'a>(
+        &'a self,
+        _call_id: String,
+        _cell_id: CellId,
+        _text: String,
+        _cancellation_token: CancellationToken,
+    ) -> NotificationFuture<'a> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn cell_closed(&self, _cell_id: &CellId) {}
+}
+
+#[tokio::test]
+async fn failed_nested_tool_rejects_and_is_catchable_in_js() {
+    let service = InProcessCodeModeSession::with_delegate(Arc::new(FailingToolDelegate));
+
+    let caught = execute(
+        &service,
+        ExecuteRequest {
+            enabled_tools: vec![echo_tool()],
+            source: r#"
+try {
+  await tools.echo({});
+  text("unexpected");
+} catch (err) {
+  text(err && err.message ? err.message : String(err));
+}
+"#
+            .to_string(),
+            yield_time_ms: None,
+            ..execute_request("")
+        },
+    )
+    .await;
+
+    assert_eq!(
+        caught,
+        RuntimeResponse::Result {
+            cell_id: cell_id("1"),
+            content_items: vec![FunctionCallOutputContentItem::InputText {
+                text: "patch hunk mismatch".to_string(),
+            }],
+            error_text: None,
+        }
+    );
+
+    let uncaught = execute(
+        &service,
+        ExecuteRequest {
+            enabled_tools: vec![echo_tool()],
+            source: "await tools.echo({});".to_string(),
+            yield_time_ms: None,
+            ..execute_request("")
+        },
+    )
+    .await;
+
+    assert_eq!(
+        uncaught,
+        RuntimeResponse::Result {
+            cell_id: cell_id("2"),
+            content_items: Vec::new(),
+            error_text: Some("patch hunk mismatch".to_string()),
+        }
+    );
+}
+
+#[tokio::test]
+async fn clear_timeout_cancels_scheduled_callback_and_timeout_errors_surface() {
+    let service = InProcessCodeModeSession::new();
+
+    let cleared = execute(
+        &service,
+        ExecuteRequest {
+            source: r#"
+const cancelledId = setTimeout(() => text("should-not-run"), 5);
+clearTimeout(cancelledId);
+await new Promise((resolve) => setTimeout(resolve, 30));
+text("ok");
+"#
+            .to_string(),
+            yield_time_ms: Some(5_000),
+            ..execute_request("")
+        },
+    )
+    .await;
+
+    assert_eq!(
+        cleared,
+        RuntimeResponse::Result {
+            cell_id: cell_id("1"),
+            content_items: vec![FunctionCallOutputContentItem::InputText {
+                text: "ok".to_string(),
+            }],
+            error_text: None,
+        }
+    );
+
+    let failed = execute(
+        &service,
+        ExecuteRequest {
+            source: r#"
+setTimeout(() => {
+  throw new Error("timer exploded");
+}, 5);
+await new Promise(() => {});
+"#
+            .to_string(),
+            yield_time_ms: Some(5_000),
+            ..execute_request("")
+        },
+    )
+    .await;
+
+    match failed {
+        RuntimeResponse::Result {
+            cell_id: id,
+            content_items,
+            error_text: Some(error_text),
+        } => {
+            assert_eq!(id, cell_id("2"));
+            assert!(content_items.is_empty());
+            assert!(
+                error_text.contains("timer exploded"),
+                "expected timer error message, got: {error_text}"
+            );
+        }
+        other => panic!("expected timer callback failure, got {other:?}"),
+    }
 }

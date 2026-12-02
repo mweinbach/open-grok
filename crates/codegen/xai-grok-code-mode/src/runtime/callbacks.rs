@@ -1,435 +1,609 @@
+use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
+use std::thread;
+use std::time::Duration;
+
+use psychoscript::Failure;
+use psychoscript::HostFunction;
+use psychoscript::HostResult;
+use psychoscript::HostValue;
+use psychoscript::Returned;
+use serde_json::Value as JsonValue;
+use tokio::sync::oneshot;
 use xai_grok_code_mode_protocol::FunctionCallOutputContentItem;
 use xai_grok_code_mode_protocol::NESTED_TOOL_PROGRESS_CAPACITY;
 use xai_grok_code_mode_protocol::NestedToolProgress;
 
-use super::EXIT_SENTINEL;
+use super::PendingToolCall;
+use super::RuntimeCommand;
 use super::RuntimeEvent;
 use super::RuntimeState;
-use super::timers;
-use super::value::json_to_v8;
+use super::value::generated_image_output_hint;
 use super::value::normalize_output_image;
-use super::value::serialize_output_text;
-use super::value::throw_type_error;
-use super::value::v8_value_to_json;
+use super::value::parse_image_detail_arg;
 
-pub(super) fn tool_callback(
-    scope: &mut v8::PinScope<'_, '_>,
-    args: v8::FunctionCallbackArguments,
-    mut retval: v8::ReturnValue<v8::Value>,
-) {
-    let tool_index = match args.data().to_rust_string_lossy(scope).parse::<usize>() {
-        Ok(tool_index) => tool_index,
-        Err(_) => {
-            throw_type_error(scope, "invalid tool callback data");
-            return;
-        }
-    };
-    let input = if args.length() == 0 {
-        Ok(None)
-    } else {
-        v8_value_to_json(scope, args.get(0))
-    };
-    let input = match input {
-        Ok(input) => input,
-        Err(error_text) => {
-            throw_type_error(scope, &error_text);
-            return;
-        }
-    };
-
-    let Some(resolver) = v8::PromiseResolver::new(scope) else {
-        throw_type_error(scope, "failed to create tool promise");
-        return;
-    };
-    let promise = resolver.get_promise(scope);
-
-    let (tool_name, tool_kind, call_id) = {
-        let Some(state) = scope.get_slot_mut::<RuntimeState>() else {
-            throw_type_error(scope, "runtime state unavailable");
-            return;
-        };
-        let Some(tool) = state.enabled_tools.get(tool_index) else {
-            throw_type_error(scope, "tool callback data is out of range");
-            return;
-        };
-        let id = format!("tool-{}", state.next_tool_call_id);
-        state.next_tool_call_id = state.next_tool_call_id.saturating_add(1);
-        (tool.tool_name.clone(), tool.kind, id)
-    };
-    if attach_progress_subscription(scope, &promise, &call_id).is_err() {
-        throw_type_error(scope, "failed to attach onProgress to the tool promise");
-        return;
-    }
-
-    let resolver = v8::Global::new(scope, resolver);
-    let Some(state) = scope.get_slot_mut::<RuntimeState>() else {
-        throw_type_error(scope, "runtime state unavailable");
-        return;
-    };
-    let event_tx = state.event_tx.clone();
-    state.pending_tool_calls.insert(call_id.clone(), resolver);
-    let _ = event_tx.send(RuntimeEvent::ToolCall {
-        id: call_id,
-        name: tool_name,
-        kind: tool_kind,
-        input,
-    });
-    retval.set(promise.into());
+fn host_fail(message: impl Into<String>) -> HostValue {
+    Failure::new("ExecutionFailure", message.into()).into()
 }
 
-/// Exposes `promise.onProgress(handler)` for one pending nested call.
-fn attach_progress_subscription(
-    scope: &mut v8::PinScope<'_, '_>,
-    promise: &v8::Local<'_, v8::Promise>,
-    call_id: &str,
-) -> Result<(), ()> {
-    let data = v8::String::new(scope, call_id).ok_or(())?;
-    let template = v8::FunctionTemplate::builder(tool_progress_callback)
-        .data(data.into())
-        .build(scope);
-    let function = template.get_function(scope).ok_or(())?;
-    let key = v8::String::new(scope, "onProgress").ok_or(())?;
-    if promise.set(scope, key.into(), function.into()) == Some(true) {
-        Ok(())
-    } else {
-        Err(())
-    }
+pub(super) fn build_bootstrap_global(state: Arc<Mutex<RuntimeState>>) -> HostFunction {
+    let consumed = Arc::new(AtomicBool::new(false));
+    HostFunction::new(move |_args, _call| {
+        if consumed.swap(true, Ordering::AcqRel) {
+            return Returned::from(HostValue::Undefined);
+        }
+        Returned::from(build_bootstrap_object(Arc::clone(&state)))
+    })
+    .named("__cm_bootstrap")
 }
 
-/// JS entry point for `promise.onProgress(handler)`: registers (replacing any
-/// previous handler) the function invoked with each `{ text, payload? }`
-/// progress chunk while the nested tool runs.
-pub(super) fn tool_progress_callback(
-    scope: &mut v8::PinScope<'_, '_>,
-    args: v8::FunctionCallbackArguments,
-    mut retval: v8::ReturnValue<v8::Value>,
-) {
-    let call_id = args.data().to_rust_string_lossy(scope);
-    let handler = args.get(0);
-    if !handler.is_function() {
-        throw_type_error(scope, "onProgress expects a handler function");
-        return;
-    }
-    let Ok(handler) = v8::Local::<v8::Function>::try_from(handler) else {
-        throw_type_error(scope, "onProgress expects a handler function");
-        return;
+fn build_bootstrap_object(state: Arc<Mutex<RuntimeState>>) -> HostValue {
+    let (tool_names, all_tools) = {
+        let guard = state.lock().unwrap_or_else(|e| e.into_inner());
+        let tool_names = HostValue::array(
+            guard
+                .enabled_tools
+                .iter()
+                .map(|tool| HostValue::from(tool.global_name.as_str())),
+        );
+        let all_tools = HostValue::array(guard.enabled_tools.iter().map(|tool| {
+            HostValue::object([
+                ("name", HostValue::from(tool.global_name.as_str())),
+                ("description", HostValue::from(tool.description.as_str())),
+            ])
+        }));
+        (tool_names, all_tools)
     };
-    let handler = v8::Global::new(scope, handler);
-    let buffered = if let Some(state) = scope.get_slot_mut::<RuntimeState>() {
-        if state.pending_tool_calls.contains_key(&call_id) {
-            state
-                .pending_progress_callbacks
-                .insert(call_id.clone(), handler);
-            state.pending_progress_chunks.remove(&call_id)
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-    if let Some(buffered) = buffered {
-        for progress in buffered {
-            deliver_tool_progress(scope, &call_id, progress);
-        }
-    }
-    retval.set(v8::undefined(scope).into());
+
+    HostValue::object([
+        ("toolNames", tool_names),
+        ("allTools", all_tools),
+        (
+            "toolStart",
+            HostValue::from(make_tool_start_fn(Arc::clone(&state))),
+        ),
+        (
+            "toolWait",
+            HostValue::from(make_tool_wait_fn(Arc::clone(&state))),
+        ),
+        (
+            "registerProgress",
+            HostValue::from(make_register_progress_fn(Arc::clone(&state))),
+        ),
+        (
+            "nextProgress",
+            HostValue::from(make_next_progress_fn(Arc::clone(&state))),
+        ),
+        (
+            "ackProgress",
+            HostValue::from(make_ack_progress_fn(Arc::clone(&state))),
+        ),
+        (
+            "scheduleTimeout",
+            HostValue::from(make_schedule_timeout_fn(Arc::clone(&state))),
+        ),
+        (
+            "waitTimeout",
+            HostValue::from(make_wait_timeout_fn(Arc::clone(&state))),
+        ),
+        (
+            "clearTimeout",
+            HostValue::from(make_clear_timeout_fn(Arc::clone(&state))),
+        ),
+        ("text", HostValue::from(make_text_fn(Arc::clone(&state)))),
+        ("image", HostValue::from(make_image_fn(Arc::clone(&state)))),
+        (
+            "generatedImage",
+            HostValue::from(make_generated_image_fn(Arc::clone(&state))),
+        ),
+        ("store", HostValue::from(make_store_fn(Arc::clone(&state)))),
+        ("load", HostValue::from(make_load_fn(Arc::clone(&state)))),
+        (
+            "notify",
+            HostValue::from(make_notify_fn(Arc::clone(&state))),
+        ),
+        (
+            "yieldControl",
+            HostValue::from(make_yield_control_fn(Arc::clone(&state))),
+        ),
+        ("exit", HostValue::from(make_exit_fn(Arc::clone(&state)))),
+        ("keepAlive", HostValue::from(make_keep_alive_fn())),
+        ("fatal", HostValue::from(make_fatal_fn(state))),
+    ])
 }
 
-/// Delivers one progress chunk to the registered handler on the V8 thread.
-///
-/// Observation-only by contract: unknown/resolved calls fail closed, chunks
-/// without a handler are bounded and buffered, and handler exceptions are ignored.
-pub(super) fn deliver_tool_progress(
-    scope: &mut v8::PinScope<'_, '_>,
-    call_id: &str,
-    progress: NestedToolProgress,
-) {
-    let handler = {
-        let Some(state) = scope.get_slot_mut::<RuntimeState>() else {
-            return;
+fn make_tool_start_fn(state: Arc<Mutex<RuntimeState>>) -> HostFunction {
+    HostFunction::new(move |args, _call| -> HostResult {
+        let Some(tool_index) = args.first().and_then(HostValue::as_f64) else {
+            return Err(host_fail("invalid tool callback data"));
         };
-        // The call must still be pending; resolved or stale ids are dropped.
-        if !state.pending_tool_calls.contains_key(call_id) {
-            state.pending_progress_callbacks.remove(call_id);
-            state.pending_progress_chunks.remove(call_id);
-            return;
+        if !tool_index.is_finite() || tool_index < 0.0 {
+            return Err(host_fail("invalid tool callback data"));
         }
-        if let Some(handler) = state.pending_progress_callbacks.get(call_id).cloned() {
-            handler
-        } else {
-            let buffered = state
-                .pending_progress_chunks
-                .entry(call_id.to_string())
-                .or_default();
-            if buffered.len() >= NESTED_TOOL_PROGRESS_CAPACITY {
-                buffered.pop_front();
+        let tool_index = tool_index as usize;
+
+        let input = match args.get(1) {
+            None | Some(HostValue::Undefined) => None,
+            Some(HostValue::String(json_text)) => {
+                let raw = json_text.to_string_lossy();
+                let parsed: JsonValue = serde_json::from_str(&raw).map_err(|err| {
+                    host_fail(format!("failed to serialize JavaScript value: {err}"))
+                })?;
+                Some(parsed)
             }
-            buffered.push_back(progress);
-            return;
-        }
-    };
-    let Ok(progress_json) = serde_json::to_value(&progress) else {
-        return;
-    };
+            Some(other) => other.to_json(),
+        };
 
-    let tc = std::pin::pin!(v8::TryCatch::new(scope));
-    let mut tc = tc.init();
-    let Some(argument) = json_to_v8(&mut tc, &progress_json) else {
-        return;
-    };
-    let this = v8::undefined(&tc);
-    let handler = v8::Local::new(&tc, &handler);
-    let _ = handler.call(&mut tc, this.into(), &[argument]);
+        let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(tool) = guard.enabled_tools.get(tool_index).cloned() else {
+            return Err(host_fail("tool callback data is out of range"));
+        };
+        let id = format!("tool-{}", guard.next_tool_call_id);
+        guard.next_tool_call_id = guard.next_tool_call_id.saturating_add(1);
+        let (result_tx, result_rx) = oneshot::channel();
+        guard.pending_tool_calls.insert(
+            id.clone(),
+            PendingToolCall {
+                result_tx: Some(result_tx),
+                result_rx: Some(result_rx),
+                handler_registered: false,
+                progress_queue: std::collections::VecDeque::new(),
+                progress_waiter: None,
+                in_flight_progress_ack: None,
+            },
+        );
+        let event_tx = guard.event_tx.clone();
+        drop(guard);
+
+        let _ = event_tx.send(RuntimeEvent::ToolCall {
+            id: id.clone(),
+            name: tool.tool_name,
+            kind: tool.kind,
+            input,
+        });
+        Ok(HostValue::from(id))
+    })
 }
 
-pub(super) fn text_callback(
-    scope: &mut v8::PinScope<'_, '_>,
-    args: v8::FunctionCallbackArguments,
-    mut retval: v8::ReturnValue<v8::Value>,
-) {
-    let value = if args.length() == 0 {
-        v8::undefined(scope).into()
-    } else {
-        args.get(0)
-    };
-    let text = match serialize_output_text(scope, value) {
-        Ok(text) => text,
-        Err(error_text) => {
-            throw_type_error(scope, &error_text);
-            return;
+fn make_tool_wait_fn(state: Arc<Mutex<RuntimeState>>) -> HostFunction {
+    HostFunction::new_async(move |args, _call| {
+        let state = Arc::clone(&state);
+        async move {
+            let Some(call_id) = args.first().and_then(HostValue::as_str).map(str::to_owned) else {
+                return Err(host_fail("unknown tool call"));
+            };
+            let result_rx = {
+                let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                guard
+                    .pending_tool_calls
+                    .get_mut(&call_id)
+                    .and_then(|pending| pending.result_rx.take())
+            };
+            let Some(result_rx) = result_rx else {
+                return Err(host_fail(format!("unknown tool call `{call_id}`")));
+            };
+            match result_rx.await {
+                Ok(Ok(value)) => Ok(HostValue::from_json(&value)),
+                Ok(Err(error_text)) => Err(host_fail(error_text)),
+                Err(_) => Err(host_fail("tool call cancelled")),
+            }
         }
-    };
-    if let Some(state) = scope.get_slot::<RuntimeState>() {
-        let _ = state.event_tx.send(RuntimeEvent::ContentItem(
+    })
+}
+
+fn make_register_progress_fn(state: Arc<Mutex<RuntimeState>>) -> HostFunction {
+    HostFunction::new(move |args, _call| -> HostResult {
+        let Some(call_id) = args.first().and_then(HostValue::as_str) else {
+            return Ok(HostValue::array(std::iter::empty()));
+        };
+        let buffered: Vec<NestedToolProgress> = {
+            let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(pending) = guard.pending_tool_calls.get_mut(call_id) {
+                pending.handler_registered = true;
+                pending.progress_queue.drain(..).collect()
+            } else {
+                Vec::new()
+            }
+        };
+        let items = buffered
+            .into_iter()
+            .filter_map(|progress| serde_json::to_value(&progress).ok())
+            .map(|value| HostValue::from_json(&value));
+        Ok(HostValue::array(items))
+    })
+}
+
+fn make_next_progress_fn(state: Arc<Mutex<RuntimeState>>) -> HostFunction {
+    HostFunction::new_async(move |args, _call| {
+        let state = Arc::clone(&state);
+        async move {
+            let Some(call_id) = args.first().and_then(HostValue::as_str).map(str::to_owned) else {
+                return Ok(HostValue::Null);
+            };
+            let next = {
+                let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                let Some(pending) = guard.pending_tool_calls.get_mut(&call_id) else {
+                    return Ok(HostValue::Null);
+                };
+                if let Some(buffered) = pending.progress_queue.pop_front() {
+                    Ok(Some(buffered))
+                } else {
+                    let (tx, rx) = oneshot::channel();
+                    pending.progress_waiter = Some(tx);
+                    Err(rx)
+                }
+            };
+            let progress = match next {
+                Ok(progress) => progress,
+                Err(rx) => rx.await.ok().flatten(),
+            };
+            match progress {
+                Some(progress) => match serde_json::to_value(&progress) {
+                    Ok(value) => Ok(HostValue::from_json(&value)),
+                    Err(_) => Ok(HostValue::Null),
+                },
+                None => Ok(HostValue::Null),
+            }
+        }
+    })
+}
+
+fn make_ack_progress_fn(state: Arc<Mutex<RuntimeState>>) -> HostFunction {
+    HostFunction::new(move |args, _call| -> HostResult {
+        if let Some(call_id) = args.first().and_then(HostValue::as_str) {
+            let ack = {
+                let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                guard
+                    .pending_tool_calls
+                    .get_mut(call_id)
+                    .and_then(|pending| pending.in_flight_progress_ack.take())
+            };
+            if let Some(ack) = ack {
+                let _ = ack.send(());
+            }
+        }
+        Ok(HostValue::Undefined)
+    })
+}
+
+fn make_schedule_timeout_fn(state: Arc<Mutex<RuntimeState>>) -> HostFunction {
+    HostFunction::new(move |args, _call| -> HostResult {
+        let delay_ms = args
+            .first()
+            .and_then(HostValue::as_f64)
+            .map(normalize_delay_ms)
+            .unwrap_or(0);
+        let (timeout_id, runtime_command_tx) = {
+            let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+            let timeout_id = guard.next_timeout_id;
+            guard.next_timeout_id = guard.next_timeout_id.saturating_add(1);
+            let (tx, rx) = oneshot::channel();
+            guard.pending_timeouts.insert(
+                timeout_id,
+                super::ScheduledTimeout {
+                    tx: Some(tx),
+                    rx: Some(rx),
+                },
+            );
+            (timeout_id, guard.runtime_command_tx.clone())
+        };
+        thread::spawn(move || {
+            thread::sleep(Duration::from_millis(delay_ms));
+            let _ = runtime_command_tx.send(RuntimeCommand::TimeoutFired { id: timeout_id });
+        });
+        Ok(HostValue::Number(timeout_id as f64))
+    })
+}
+
+fn make_wait_timeout_fn(state: Arc<Mutex<RuntimeState>>) -> HostFunction {
+    HostFunction::new_async(move |args, _call| {
+        let state = Arc::clone(&state);
+        async move {
+            let Some(timeout_id) = args
+                .first()
+                .and_then(HostValue::as_f64)
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .map(|v| v.trunc().min(u64::MAX as f64) as u64)
+            else {
+                return Ok(HostValue::Bool(false));
+            };
+            let rx = {
+                let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                guard
+                    .pending_timeouts
+                    .get_mut(&timeout_id)
+                    .and_then(|timeout| timeout.rx.take())
+            };
+            let Some(rx) = rx else {
+                return Ok(HostValue::Bool(false));
+            };
+            let fired = rx.await.unwrap_or(false);
+            Ok(HostValue::Bool(fired))
+        }
+    })
+}
+
+fn make_clear_timeout_fn(state: Arc<Mutex<RuntimeState>>) -> HostFunction {
+    HostFunction::new(move |args, _call| -> HostResult {
+        let Some(timeout_id) = timeout_id_from_arg(args.first()).map_err(host_fail)? else {
+            return Ok(HostValue::Undefined);
+        };
+        let removed = {
+            let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.pending_timeouts.remove(&timeout_id)
+        };
+        if let Some(mut timeout) = removed
+            && let Some(tx) = timeout.tx.take()
+        {
+            let _ = tx.send(false);
+        }
+        Ok(HostValue::Undefined)
+    })
+}
+
+fn make_text_fn(state: Arc<Mutex<RuntimeState>>) -> HostFunction {
+    HostFunction::new(move |args, _call| -> HostResult {
+        let text = args
+            .first()
+            .and_then(HostValue::as_str)
+            .map(str::to_owned)
+            .unwrap_or_else(|| {
+                args.first()
+                    .map(|v| match v {
+                        HostValue::String(s) => s.to_string_lossy().into_owned(),
+                        HostValue::Undefined => "undefined".to_owned(),
+                        HostValue::Null => "null".to_owned(),
+                        other => other
+                            .to_json()
+                            .and_then(|j| serde_json::to_string(&j).ok())
+                            .unwrap_or_default(),
+                    })
+                    .unwrap_or_else(|| "undefined".to_owned())
+            });
+        let event_tx = state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .event_tx
+            .clone();
+        let _ = event_tx.send(RuntimeEvent::ContentItem(
             FunctionCallOutputContentItem::InputText { text },
         ));
-    }
-    retval.set(v8::undefined(scope).into());
+        Ok(HostValue::Undefined)
+    })
 }
 
-pub(super) fn image_callback(
-    scope: &mut v8::PinScope<'_, '_>,
-    args: v8::FunctionCallbackArguments,
-    mut retval: v8::ReturnValue<v8::Value>,
-) {
-    let value = if args.length() == 0 {
-        v8::undefined(scope).into()
-    } else {
-        args.get(0)
-    };
-    let detail_override = if args.length() < 2 {
-        None
-    } else {
-        let detail = args.get(1);
-        if detail.is_string() {
-            Some(detail.to_rust_string_lossy(scope))
-        } else if detail.is_null() || detail.is_undefined() {
-            None
-        } else {
-            throw_type_error(scope, "image detail must be a string when provided");
-            return;
-        }
-    };
-    let image_item = match normalize_output_image(scope, value, detail_override) {
-        Ok(image_item) => image_item,
-        Err(()) => return,
-    };
-    if let Some(state) = scope.get_slot::<RuntimeState>() {
-        let _ = state.event_tx.send(RuntimeEvent::ContentItem(image_item));
-    }
-    retval.set(v8::undefined(scope).into());
+fn make_image_fn(state: Arc<Mutex<RuntimeState>>) -> HostFunction {
+    HostFunction::new(move |args, _call| -> HostResult {
+        let value = args.first().unwrap_or(&HostValue::Undefined);
+        let detail_override = parse_image_detail_arg(args.get(1)).map_err(host_fail)?;
+        let image_item = normalize_output_image(value, detail_override).map_err(host_fail)?;
+        let event_tx = state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .event_tx
+            .clone();
+        let _ = event_tx.send(RuntimeEvent::ContentItem(image_item));
+        Ok(HostValue::Undefined)
+    })
 }
 
-pub(super) fn generated_image_callback(
-    scope: &mut v8::PinScope<'_, '_>,
-    args: v8::FunctionCallbackArguments,
-    mut retval: v8::ReturnValue<v8::Value>,
-) {
-    let value = if args.length() == 0 {
-        v8::undefined(scope).into()
-    } else {
-        args.get(0)
-    };
-    let output_hint = match generated_image_output_hint(scope, value) {
-        Ok(output_hint) => output_hint,
-        Err(error_text) => {
-            throw_type_error(scope, &error_text);
-            return;
-        }
-    };
-    let image_item = match normalize_output_image(scope, value, /*detail_override*/ None) {
-        Ok(image_item) => image_item,
-        Err(()) => return,
-    };
-    if let Some(state) = scope.get_slot::<RuntimeState>() {
-        let _ = state.event_tx.send(RuntimeEvent::ContentItem(image_item));
+fn make_generated_image_fn(state: Arc<Mutex<RuntimeState>>) -> HostFunction {
+    HostFunction::new(move |args, _call| -> HostResult {
+        let value = args.first().unwrap_or(&HostValue::Undefined);
+        let output_hint = generated_image_output_hint(value).map_err(host_fail)?;
+        let image_item = normalize_output_image(value, None).map_err(host_fail)?;
+        let event_tx = state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .event_tx
+            .clone();
+        let _ = event_tx.send(RuntimeEvent::ContentItem(image_item));
         if let Some(text) = output_hint {
-            let _ = state.event_tx.send(RuntimeEvent::ContentItem(
+            let _ = event_tx.send(RuntimeEvent::ContentItem(
                 FunctionCallOutputContentItem::InputText { text },
             ));
         }
-    }
-    retval.set(v8::undefined(scope).into());
+        Ok(HostValue::Undefined)
+    })
 }
 
-fn generated_image_output_hint(
-    scope: &mut v8::PinScope<'_, '_>,
-    value: v8::Local<'_, v8::Value>,
-) -> Result<Option<String>, String> {
-    let object = v8::Local::<v8::Object>::try_from(value)
-        .map_err(|_| "generatedImage expects an image generation result object".to_string())?;
-    let key = v8::String::new(scope, "output_hint")
-        .ok_or_else(|| "failed to allocate generatedImage helper keys".to_string())?;
-    let output_hint = object
-        .get(scope, key.into())
-        .ok_or_else(|| "failed to read generatedImage output_hint".to_string())?;
-    if output_hint.is_undefined() {
-        return Ok(None);
-    }
-    if !output_hint.is_string() {
-        return Err("generatedImage output_hint must be a string when provided".to_string());
-    }
-    Ok(Some(output_hint.to_rust_string_lossy(scope)))
+fn make_store_fn(state: Arc<Mutex<RuntimeState>>) -> HostFunction {
+    HostFunction::new(move |args, _call| -> HostResult {
+        let key = match args.first() {
+            Some(HostValue::String(s)) => s.to_string_lossy().into_owned(),
+            _ => return Err(host_fail("store key must be a string")),
+        };
+        let serialized = match args.get(1) {
+            Some(HostValue::String(json_text)) => {
+                let raw = json_text.to_string_lossy();
+                serde_json::from_str::<JsonValue>(&raw).map_err(|err| {
+                    host_fail(format!("failed to serialize JavaScript value: {err}"))
+                })?
+            }
+            _ => {
+                return Err(host_fail(format!(
+                    "Unable to store {key:?}. Only plain serializable objects can be stored."
+                )));
+            }
+        };
+        let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.stored_values.insert(key.clone(), serialized.clone());
+        guard.stored_value_writes.insert(key, serialized);
+        Ok(HostValue::Undefined)
+    })
 }
 
-pub(super) fn store_callback(
-    scope: &mut v8::PinScope<'_, '_>,
-    args: v8::FunctionCallbackArguments,
-    _retval: v8::ReturnValue<v8::Value>,
-) {
-    let key = match args.get(0).to_string(scope) {
-        Some(key) => key.to_rust_string_lossy(scope),
-        None => {
-            throw_type_error(scope, "store key must be a string");
-            return;
+fn make_load_fn(state: Arc<Mutex<RuntimeState>>) -> HostFunction {
+    HostFunction::new(move |args, _call| -> HostResult {
+        let key = match args.first() {
+            Some(HostValue::String(s)) => s.to_string_lossy().into_owned(),
+            _ => return Err(host_fail("load key must be a string")),
+        };
+        let value = state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .stored_values
+            .get(&key)
+            .cloned();
+        Ok(match value {
+            Some(value) => HostValue::from_json(&value),
+            None => HostValue::Undefined,
+        })
+    })
+}
+
+fn make_notify_fn(state: Arc<Mutex<RuntimeState>>) -> HostFunction {
+    HostFunction::new(move |args, _call| -> HostResult {
+        let text = match args.first() {
+            Some(HostValue::String(s)) => s.to_string_lossy().into_owned(),
+            _ => String::new(),
+        };
+        if text.trim().is_empty() {
+            return Err(host_fail("notify expects non-empty text"));
         }
+        let (event_tx, call_id) = {
+            let guard = state.lock().unwrap_or_else(|e| e.into_inner());
+            (guard.event_tx.clone(), guard.tool_call_id.clone())
+        };
+        let _ = event_tx.send(RuntimeEvent::Notify { call_id, text });
+        Ok(HostValue::Undefined)
+    })
+}
+
+fn make_yield_control_fn(state: Arc<Mutex<RuntimeState>>) -> HostFunction {
+    HostFunction::new(move |_args, _call| -> HostResult {
+        let event_tx = state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .event_tx
+            .clone();
+        let _ = event_tx.send(RuntimeEvent::YieldRequested);
+        Ok(HostValue::Undefined)
+    })
+}
+
+fn make_exit_fn(state: Arc<Mutex<RuntimeState>>) -> HostFunction {
+    HostFunction::new(move |_args, _call| -> HostResult {
+        state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .exit_requested = true;
+        Err(HostValue::Interrupt)
+    })
+}
+
+fn make_keep_alive_fn() -> HostFunction {
+    HostFunction::new_async(move |_args, _call| async move {
+        std::future::pending::<HostResult>().await
+    })
+}
+
+fn make_fatal_fn(state: Arc<Mutex<RuntimeState>>) -> HostFunction {
+    HostFunction::new(move |args, _call| -> HostResult {
+        let message = match args.first() {
+            Some(HostValue::String(s)) => s.to_string_lossy().into_owned(),
+            _ => "unknown code mode exception".to_owned(),
+        };
+        state.lock().unwrap_or_else(|e| e.into_inner()).fatal_error = Some(message);
+        Err(HostValue::Interrupt)
+    })
+}
+
+pub(super) fn deliver_tool_progress(
+    state: &Arc<Mutex<RuntimeState>>,
+    call_id: &str,
+    progress: NestedToolProgress,
+    acknowledgement: oneshot::Sender<()>,
+) -> bool {
+    let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(pending) = guard.pending_tool_calls.get_mut(call_id) else {
+        // Stale or already-resolved tool call: fail closed immediately.
+        drop(guard);
+        let _ = acknowledgement.send(());
+        return false;
     };
-    let value = args.get(1);
-    let serialized = match v8_value_to_json(scope, value) {
-        Ok(Some(value)) => value,
-        Ok(None) => {
-            throw_type_error(
-                scope,
-                &format!("Unable to store {key:?}. Only plain serializable objects can be stored."),
-            );
-            return;
+    if !pending.handler_registered {
+        if pending.progress_queue.len() >= NESTED_TOOL_PROGRESS_CAPACITY {
+            pending.progress_queue.pop_front();
         }
-        Err(error_text) => {
-            throw_type_error(scope, &error_text);
-            return;
-        }
-    };
-    if let Some(state) = scope.get_slot_mut::<RuntimeState>() {
-        state.stored_values.insert(key.clone(), serialized.clone());
-        state.stored_value_writes.insert(key, serialized);
+        pending.progress_queue.push_back(progress);
+        drop(guard);
+        let _ = acknowledgement.send(());
+        return false;
     }
-}
-
-pub(super) fn load_callback(
-    scope: &mut v8::PinScope<'_, '_>,
-    args: v8::FunctionCallbackArguments,
-    mut retval: v8::ReturnValue<v8::Value>,
-) {
-    let key = match args.get(0).to_string(scope) {
-        Some(key) => key.to_rust_string_lossy(scope),
-        None => {
-            throw_type_error(scope, "load key must be a string");
-            return;
-        }
-    };
-    let value = scope
-        .get_slot::<RuntimeState>()
-        .and_then(|state| state.stored_values.get(&key))
-        .cloned();
-    let Some(value) = value else {
-        retval.set(v8::undefined(scope).into());
-        return;
-    };
-    let Some(value) = json_to_v8(scope, &value) else {
-        throw_type_error(scope, "failed to load stored value");
-        return;
-    };
-    retval.set(value);
-}
-
-pub(super) fn notify_callback(
-    scope: &mut v8::PinScope<'_, '_>,
-    args: v8::FunctionCallbackArguments,
-    mut retval: v8::ReturnValue<v8::Value>,
-) {
-    let value = if args.length() == 0 {
-        v8::undefined(scope).into()
+    if let Some(prev_ack) = pending.in_flight_progress_ack.replace(acknowledgement) {
+        let _ = prev_ack.send(());
+    }
+    if let Some(waiter) = pending.progress_waiter.take() {
+        let _ = waiter.send(Some(progress));
     } else {
-        args.get(0)
-    };
-    let text = match serialize_output_text(scope, value) {
-        Ok(text) => text,
-        Err(error_text) => {
-            throw_type_error(scope, &error_text);
-            return;
+        if pending.progress_queue.len() >= NESTED_TOOL_PROGRESS_CAPACITY {
+            pending.progress_queue.pop_front();
         }
-    };
-    if text.trim().is_empty() {
-        throw_type_error(scope, "notify expects non-empty text");
-        return;
+        pending.progress_queue.push_back(progress);
     }
-    if let Some(state) = scope.get_slot::<RuntimeState>() {
-        let _ = state.event_tx.send(RuntimeEvent::Notify {
-            call_id: state.tool_call_id.clone(),
-            text,
-        });
-    }
-    retval.set(v8::undefined(scope).into());
+    true
 }
 
-pub(super) fn set_timeout_callback(
-    scope: &mut v8::PinScope<'_, '_>,
-    args: v8::FunctionCallbackArguments,
-    mut retval: v8::ReturnValue<v8::Value>,
-) {
-    let timeout_id = match timers::schedule_timeout(scope, args) {
-        Ok(timeout_id) => timeout_id,
-        Err(error_text) => {
-            throw_type_error(scope, &error_text);
-            return;
+pub(super) fn resolve_tool_response(
+    state: &Arc<Mutex<RuntimeState>>,
+    call_id: &str,
+    response: Result<JsonValue, String>,
+) -> Result<(), String> {
+    let pending = state
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .pending_tool_calls
+        .remove(call_id)
+        .ok_or_else(|| format!("unknown tool call `{call_id}`"))?;
+
+    if let Some(ack) = pending.in_flight_progress_ack {
+        let _ = ack.send(());
+    }
+    if let Some(waiter) = pending.progress_waiter {
+        let _ = waiter.send(None);
+    }
+    if let Some(result_tx) = pending.result_tx {
+        let _ = result_tx.send(response);
+    }
+    Ok(())
+}
+
+pub(super) fn fire_timeout(state: &Arc<Mutex<RuntimeState>>, timeout_id: u64) -> bool {
+    let removed = state
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .pending_timeouts
+        .remove(&timeout_id);
+    if let Some(mut timeout) = removed
+        && let Some(tx) = timeout.tx.take()
+    {
+        let _ = tx.send(true);
+        return true;
+    }
+    false
+}
+
+fn timeout_id_from_arg(value: Option<&HostValue>) -> Result<Option<u64>, String> {
+    match value {
+        None | Some(HostValue::Null) | Some(HostValue::Undefined) => Ok(None),
+        Some(HostValue::Number(timeout_id)) => {
+            if !timeout_id.is_finite() || *timeout_id <= 0.0 {
+                Ok(None)
+            } else {
+                Ok(Some(timeout_id.trunc().min(u64::MAX as f64) as u64))
+            }
         }
-    };
-
-    retval.set(v8::Number::new(scope, timeout_id as f64).into());
-}
-
-pub(super) fn clear_timeout_callback(
-    scope: &mut v8::PinScope<'_, '_>,
-    args: v8::FunctionCallbackArguments,
-    mut retval: v8::ReturnValue<v8::Value>,
-) {
-    if let Err(error_text) = timers::clear_timeout(scope, args) {
-        throw_type_error(scope, &error_text);
-        return;
-    }
-
-    retval.set(v8::undefined(scope).into());
-}
-
-pub(super) fn yield_control_callback(
-    scope: &mut v8::PinScope<'_, '_>,
-    _args: v8::FunctionCallbackArguments,
-    _retval: v8::ReturnValue<v8::Value>,
-) {
-    if let Some(state) = scope.get_slot::<RuntimeState>() {
-        let _ = state.event_tx.send(RuntimeEvent::YieldRequested);
+        Some(_) => Err("clearTimeout expects a numeric timeout id".to_string()),
     }
 }
 
-pub(super) fn exit_callback(
-    scope: &mut v8::PinScope<'_, '_>,
-    _args: v8::FunctionCallbackArguments,
-    _retval: v8::ReturnValue<v8::Value>,
-) {
-    if let Some(state) = scope.get_slot_mut::<RuntimeState>() {
-        state.exit_requested = true;
-    }
-    if let Some(error) = v8::String::new(scope, EXIT_SENTINEL) {
-        scope.throw_exception(error.into());
+fn normalize_delay_ms(delay_ms: f64) -> u64 {
+    if !delay_ms.is_finite() || delay_ms <= 0.0 {
+        0
+    } else {
+        delay_ms.trunc().min(u64::MAX as f64) as u64
     }
 }

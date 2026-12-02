@@ -225,7 +225,7 @@ Deep map: **[code-mode.md](code-mode.md)**. Parity contract: [`../code-mode-port
 | Piece | Path |
 | --- | --- |
 | Protocol | `xai-grok-code-mode-protocol/` |
-| V8 runtime | `xai-grok-code-mode/` |
+| PsychoScript runtime | `xai-grok-code-mode/` |
 | Shell adapter | `xai-grok-shell/src/session/code_mode.rs` |
 | Turn branches | `acp_session_impl/turn.rs` |
 | Nested tools | `tool_calls.rs` → `dispatch_code_mode_nested_tool` |
@@ -235,7 +235,7 @@ When Code Mode is effective:
 
 - `exec` is provider-compatible: Codex custom/freeform raw JS, xAI function envelope with a `source` string. `wait` is a function tool.
 - Mixed Code Mode retains ordinary top-level tools; Code Mode Only leaves ordinary tools only under `tools.*` plus direct-only controls.
-- Session-persistent V8; reset on rewind/incompatible route changes and dispose on session end.
+- Session-persistent PsychoScript runtime; reset on rewind/incompatible route changes and dispose on session end.
 - Mark transport with meta (`open-grok/codeModeTransport`); **do not** key UI on tool name alone (MCP might define `exec`).
 
 ## ACP surfaces

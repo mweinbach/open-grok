@@ -32,12 +32,14 @@ tools, or audio output.
 An August 2, 2026 parity audit reviewed upstream through
 `2b5bdcf67547860f2e5c5a605009a70026796b2b`. No web-search or `wait` protocol
 semantics changed after the July selective-sync baseline. A later runtime
-hardening commit made sandboxed V8 mandatory upstream. The pinned rusty_v8
-150.4.0 release does not publish sandbox-enabled archives for Open Grok's
-supported Apple Silicon or Windows targets, so enabling that feature would
-break normal and release builds. This remains an explicit hardening gap pending
-a reproducible source-built or upstream-published archive; the external
-`codex-code-mode-host` process also remains intentionally unported.
+hardening commit made sandboxed V8 mandatory upstream, which was blocked by
+missing prebuilt `rusty_v8` sandbox archives on Apple Silicon and Windows.
+
+Open Grok subsequently replaced V8 (`v8` + `deno_core_icudata`) with the
+pure-Rust confined bytecode VM `psychoscript` (`0.1.3`, MIT), closing that
+cross-platform confinement gap without native JIT or platform-specific V8
+archives. The external `codex-code-mode-host` process remains intentionally
+unported.
 
 ## Compatibility contract
 
