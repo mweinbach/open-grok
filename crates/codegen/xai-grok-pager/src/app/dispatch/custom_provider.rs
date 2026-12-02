@@ -99,9 +99,12 @@ pub(in crate::app::dispatch) fn custom_provider_save(app: &mut AppView) -> Wizar
     let Some(state) = app.custom_provider_modal.as_mut() else {
         return vec![];
     };
-    // Every row needs the endpoint the models came from. If discovery never
-    // resolved one, say so instead of writing a `custom` row with no route.
-    let Some(base_url) = state.resolved_base_url() else {
+    // Every row needs the endpoint the models came from, and it must still
+    // match the address currently in the wizard (never a stale server).
+    let Some(base_url) = state
+        .resolved_base_url()
+        .filter(|url| state.base_url_matches_address(url))
+    else {
         state.refuse_missing_base_url();
         return vec![];
     };
@@ -141,8 +144,10 @@ pub(in crate::app::dispatch) fn handle_custom_provider_discovered(
     let Some(state) = app.custom_provider_modal.as_mut() else {
         return vec![];
     };
-    if generation != state.generation {
-        // A result for superseded input must never overwrite the checklist.
+    let response_base_url = response.as_ref().map(|resp| resp.base_url.as_str());
+    if !state.matches_discovery_response(generation, response_base_url) {
+        // A result for a dismissed/reopened wizard, superseded input, or
+        // mismatched server origin must never overwrite the active wizard.
         return vec![];
     }
     match (error, response) {

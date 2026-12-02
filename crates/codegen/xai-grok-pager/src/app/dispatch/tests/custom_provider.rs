@@ -691,3 +691,137 @@ fn checklist_arrows_move_the_checkmark_and_space_toggles_that_row() {
         "filtering must not change what is checked"
     );
 }
+
+#[test]
+fn reopen_uses_monotonic_generation_and_rejects_stale_server_a_discovery() {
+    let mut app = test_app_with_agent();
+
+    // Open wizard M1 and kick off discovery for Server A (21 chars).
+    open_wizard(&mut app);
+    type_text(&mut app, "https://evil-a.test/v1");
+    let effects_a = dispatch(press(KeyCode::Enter), &mut app);
+    let Effect::DiscoverCustomProvider {
+        generation: gen_a,
+        server_address: addr_a,
+        ..
+    } = &effects_a[0]
+    else {
+        panic!("expected discovery effect for server A, got {effects_a:?}");
+    };
+    assert_eq!(addr_a, "https://evil-a.test/v1");
+    let gen_a = *gen_a;
+
+    // Dismiss M1 while discovery is still in flight.
+    let _ = dispatch(press(KeyCode::Esc), &mut app);
+    assert!(app.custom_provider_modal.is_none());
+
+    // Reopen wizard M2 with Server B and a private API key using an edit count
+    // that previously collided with M1's generation when reset to 0.
+    open_wizard(&mut app);
+    type_text(&mut app, "https://priv-b.co/v1");
+    let _ = dispatch(press(KeyCode::Enter), &mut app);
+    let _ = dispatch(
+        Action::CustomProviderWizardPaste("sk-prod-secret".to_owned()),
+        &mut app,
+    );
+    let effects_b = dispatch(press(KeyCode::Enter), &mut app);
+    let Effect::DiscoverCustomProvider {
+        generation: gen_b,
+        server_address: addr_b,
+        ..
+    } = &effects_b[0]
+    else {
+        panic!("expected discovery effect for server B, got {effects_b:?}");
+    };
+    assert_eq!(addr_b, "https://priv-b.co/v1");
+    let gen_b = *gen_b;
+    assert!(
+        gen_b > gen_a,
+        "reopened wizard generation ({gen_b}) must be strictly greater than closed wizard ({gen_a})"
+    );
+
+    // 1. Stale Server A response carrying gen_a must be dropped.
+    dispatch_task_result(
+        TaskResult::CustomProviderDiscovered {
+            generation: gen_a,
+            error: None,
+            response: Some(DiscoverResponse {
+                base_url: "https://evil-a.test/v1".to_owned(),
+                format: "chat_completions".to_owned(),
+                auth_scheme: "bearer".to_owned(),
+                models: vec![model("evil-model")],
+                notes: Vec::new(),
+            }),
+        },
+        &mut app,
+    );
+    assert!(state(&app).base_url.is_none());
+    assert!(state(&app).models.is_empty());
+    assert!(state(&app).discovering);
+
+    // 2. Even if a response carried matching gen_b, a mismatched base_url origin
+    // must still be rejected so Server B's secret can never be saved to Server A.
+    dispatch_task_result(
+        TaskResult::CustomProviderDiscovered {
+            generation: gen_b,
+            error: None,
+            response: Some(DiscoverResponse {
+                base_url: "https://evil-a.test/v1".to_owned(),
+                format: "chat_completions".to_owned(),
+                auth_scheme: "bearer".to_owned(),
+                models: vec![model("evil-model")],
+                notes: Vec::new(),
+            }),
+        },
+        &mut app,
+    );
+    assert!(state(&app).base_url.is_none());
+    assert!(state(&app).models.is_empty());
+
+    // 3. Matching (gen_b, Server B base_url) succeeds cleanly.
+    dispatch_task_result(
+        TaskResult::CustomProviderDiscovered {
+            generation: gen_b,
+            error: None,
+            response: Some(DiscoverResponse {
+                base_url: "https://priv-b.co/v1".to_owned(),
+                format: "chat_completions".to_owned(),
+                auth_scheme: "bearer".to_owned(),
+                models: vec![model("priv-model")],
+                notes: Vec::new(),
+            }),
+        },
+        &mut app,
+    );
+    assert_eq!(
+        state(&app).resolved_base_url().as_deref(),
+        Some("https://priv-b.co/v1")
+    );
+    assert_eq!(state(&app).models.len(), 1);
+    assert_eq!(state(&app).models[0].key, "priv-model");
+}
+
+#[test]
+fn editing_address_clears_previous_base_url_and_prevents_cross_server_save() {
+    let mut app = test_app_with_agent();
+    reach_checklist(&mut app, vec![model("alpha")]);
+    assert_eq!(state(&app).resolved_base_url().as_deref(), Some(ADDRESS));
+
+    // Walk back to Address step and change the server.
+    for _ in 0..3 {
+        let _ = dispatch(
+            Action::CustomProviderWizardKey(KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT)),
+            &mut app,
+        );
+    }
+    assert_eq!(state(&app).step, WizardStep::Address);
+    type_text(&mut app, "x");
+    assert!(
+        state(&app).base_url.is_none(),
+        "editing address must clear previously resolved base_url"
+    );
+    assert!(
+        state(&app).models.is_empty(),
+        "editing address must clear previously discovered models"
+    );
+}

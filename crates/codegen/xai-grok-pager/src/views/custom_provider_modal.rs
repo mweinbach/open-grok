@@ -9,6 +9,8 @@
 //! `Debug` is redacted) and is rendered as bullets only. It is never echoed into
 //! a label, a log line, or the `Debug` rendering of this state.
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
@@ -31,6 +33,59 @@ pub const CUSTOM_PROVIDER_ID: &str = "custom";
 const SHORTCUT_ID_HINT: usize = usize::MAX;
 /// Upper bound on a pasted credential; real keys are far shorter.
 const MAX_KEY_CHARS: usize = 4096;
+
+/// Process-wide monotonic generation counter for custom-provider discovery RPCs.
+///
+/// Never resets to `0` when the wizard is closed and reopened, so an in-flight
+/// discovery from a dismissed wizard can never collide with a freshly opened
+/// wizard's generation even when the user types an identical number of edits.
+static NEXT_CUSTOM_PROVIDER_GENERATION: AtomicU64 = AtomicU64::new(1);
+
+fn next_discovery_generation() -> u64 {
+    NEXT_CUSTOM_PROVIDER_GENERATION.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Extract canonical `(scheme, host, port)` origin for matching a discovery
+/// response's `base_url` against the user's typed `server_address`.
+fn endpoint_origin(raw: &str) -> Option<(String, String, u16)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let (scheme, rest) = match trimmed.split_once("://") {
+        Some((s, r)) => (s.to_ascii_lowercase(), r),
+        None => ("https".to_owned(), trimmed),
+    };
+    let default_port = match scheme.as_str() {
+        "http" => 80u16,
+        "https" => 443u16,
+        _ => return None,
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return None;
+    }
+    let (host, port) = if let Some(bracketed) = authority.strip_prefix('[') {
+        let (ipv6, after) = bracketed.split_once(']')?;
+        let port = if let Some(p) = after.strip_prefix(':') {
+            p.parse::<u16>().ok()?
+        } else if after.is_empty() {
+            default_port
+        } else {
+            return None;
+        };
+        (format!("[{}]", ipv6.to_ascii_lowercase()), port)
+    } else if let Some((h, p)) = authority.rsplit_once(':') {
+        let port = p.parse::<u16>().ok()?;
+        (h.to_ascii_lowercase(), port)
+    } else {
+        (authority.to_ascii_lowercase(), default_port)
+    };
+    if host.is_empty() {
+        return None;
+    }
+    Some((scheme, host, port))
+}
 
 /// The five wizard steps, in order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -343,7 +398,7 @@ impl CustomProviderModalState {
             inflight: None,
             saving: false,
             saved_count: 0,
-            generation: 0,
+            generation: next_discovery_generation(),
             pending_save: 0,
             save_generation: None,
             key: SecretInput::default(),
@@ -463,9 +518,45 @@ impl CustomProviderModalState {
     /// Invalidate anything in flight. Every edit to the address or the key
     /// calls this, so a result for superseded input can never land.
     pub fn invalidate_inflight(&mut self) {
-        self.generation += 1;
+        self.generation = next_discovery_generation();
         self.discovering = false;
         self.inflight = None;
+    }
+
+    /// Whether `base_url` matches the canonical `(scheme, host, port)` origin of
+    /// the wizard's current target address.
+    pub fn base_url_matches_address(&self, base_url: &str) -> bool {
+        let expected_addr = self
+            .inflight
+            .as_ref()
+            .map(|(addr, _, _)| addr.as_str())
+            .unwrap_or_else(|| self.address.text().trim());
+        match (endpoint_origin(expected_addr), endpoint_origin(base_url)) {
+            (Some(expected), Some(actual)) => expected == actual,
+            _ => false,
+        }
+    }
+
+    /// Verify both `(generation, base_url)` before applying a discovery callback.
+    ///
+    /// Rejects stale callbacks from dismissed/reopened wizards or superseded
+    /// edits, as well as any payload whose resolved `base_url` does not match
+    /// the active server address origin.
+    pub fn matches_discovery_response(
+        &self,
+        generation: u64,
+        response_base_url: Option<&str>,
+    ) -> bool {
+        if !self.discovering || generation != self.generation {
+            return false;
+        }
+        if let Some(base_url) = response_base_url
+            && !base_url.trim().is_empty()
+            && !self.base_url_matches_address(base_url)
+        {
+            return false;
+        }
+        true
     }
 
     /// Mark a discovery as in flight. `None` means "do not send": no address,
@@ -482,7 +573,7 @@ impl CustomProviderModalState {
         if self.inflight.as_ref() == Some(&tuple) {
             return None;
         }
-        self.generation += 1;
+        self.generation = next_discovery_generation();
         self.discovering = true;
         self.inflight = Some(tuple);
         self.error = None;
@@ -608,7 +699,12 @@ impl CustomProviderModalState {
                 _ => {
                     self.error = None;
                     // A different address means a different server: anything
-                    // still coming back describes the old one.
+                    // still coming back or previously resolved describes the old one.
+                    self.base_url = None;
+                    self.auth_scheme = None;
+                    self.notes.clear();
+                    self.models.clear();
+                    self.selected.clear();
                     self.invalidate_inflight();
                     WizardIntent::Changed
                 }
