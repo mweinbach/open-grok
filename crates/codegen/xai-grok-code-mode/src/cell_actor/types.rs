@@ -187,7 +187,26 @@ impl CellState {
                 event,
             } => {
                 let event = prepend_initial_yield(event, pending_initial_yield_items);
-                *phase = CellPhase::CompletionClaimed(event.clone());
+                let claimed_stub = match &event {
+                    CellEvent::Completed { error_text, .. } => CellEvent::Completed {
+                        content_items: Vec::new(),
+                        error_text: error_text.clone(),
+                    },
+                    CellEvent::Terminated { .. } => CellEvent::Terminated {
+                        content_items: Vec::new(),
+                    },
+                    CellEvent::Yielded { .. } => CellEvent::Yielded {
+                        content_items: Vec::new(),
+                    },
+                    CellEvent::Pending {
+                        pending_tool_call_ids,
+                        ..
+                    } => CellEvent::Pending {
+                        content_items: Vec::new(),
+                        pending_tool_call_ids: pending_tool_call_ids.clone(),
+                    },
+                };
+                *phase = CellPhase::CompletionClaimed(claimed_stub);
                 self.cancellation_token.cancel();
                 ready_event(event)
             }
@@ -356,10 +375,13 @@ impl CellState {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let observer_event = match std::mem::replace(&mut *phase, CellPhase::Tombstone) {
             CellPhase::Running => Some(event),
-            CellPhase::Terminating { response_tx } => {
-                let _ = response_tx.send(Ok(event.clone()));
-                Some(event)
-            }
+            CellPhase::Terminating { response_tx } => match response_tx.send(Ok(event)) {
+                Ok(()) => Some(CellEvent::Terminated {
+                    content_items: Vec::new(),
+                }),
+                Err(Ok(undelivered)) => Some(undelivered),
+                Err(Err(_)) => None,
+            },
             CellPhase::Completed {
                 pending_initial_yield_items,
                 event,

@@ -10,6 +10,7 @@ use std::sync::Arc;
 use std::sync::Condvar;
 use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc as std_mpsc;
 use std::task::Context;
@@ -18,6 +19,7 @@ use std::task::Wake;
 use std::task::Waker;
 use std::thread;
 
+use psychoscript::Clock;
 use psychoscript::HostValue;
 use psychoscript::Limits;
 use psychoscript::ProgramOptions;
@@ -26,6 +28,7 @@ use psychoscript::Runtime;
 use serde_json::Value as JsonValue;
 use tokio::sync::mpsc;
 use tokio::sync::oneshot;
+use tokio_util::sync::CancellationToken;
 use xai_grok_code_mode_protocol::CodeModeToolKind;
 use xai_grok_code_mode_protocol::EnabledToolMetadata;
 use xai_grok_code_mode_protocol::ExecuteRequest;
@@ -38,6 +41,84 @@ use crate::TaskFailureHandler;
 
 /// Maximum reachable PsychoScript VM heap per cell (256 MiB).
 const MAX_CELL_HEAP_BYTES: u64 = 256 * 1024 * 1024;
+/// Maximum retained output bytes inside the PsychoScript VM per cell (16 MiB).
+const MAX_CELL_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum total thread CPU time per cell across resumes (2 minutes; also caps
+/// cumulative wall-clock wait backstop at 10x = 20 minutes under `Clock::ThreadCpu`).
+pub(crate) const MAX_CELL_CPU_TIMEOUT_MS: u64 = 120_000;
+/// Maximum continuous thread CPU compute slice without awaiting the host (30 seconds).
+pub(crate) const MAX_CELL_CPU_SLICE_MS: u64 = 30_000;
+/// Maximum concurrent active `setTimeout` timers per cell.
+pub(crate) const MAX_ACTIVE_TIMEOUTS_PER_CELL: usize = 256;
+/// Maximum clamped `setTimeout` delay (24 hours).
+pub(crate) const MAX_TIMEOUT_DELAY_MS: u64 = 24 * 60 * 60 * 1000;
+/// Maximum stored entries in session storage.
+pub(crate) const MAX_STORED_ENTRIES: usize = 256;
+/// Maximum total serialized bytes in session storage (4 MiB).
+pub(crate) const MAX_STORED_TOTAL_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum single `image()` / `generatedImage()` data URI byte length (8 MiB).
+pub(crate) const MAX_IMAGE_ITEM_BYTES: usize = 8 * 1024 * 1024;
+/// Maximum image output items emitted per cell.
+pub(crate) const MAX_IMAGE_ITEMS_PER_CELL: usize = 16;
+/// Maximum total image output bytes emitted per cell (32 MiB).
+pub(crate) const MAX_TOTAL_IMAGE_BYTES_PER_CELL: usize = 32 * 1024 * 1024;
+/// Maximum single `notify()` payload byte length (64 KiB).
+pub(crate) const MAX_NOTIFY_TEXT_BYTES: usize = 64 * 1024;
+/// Maximum `notify()` calls per cell.
+pub(crate) const MAX_NOTIFICATIONS_PER_CELL: usize = 64;
+/// Maximum total `notify()` payload bytes per cell (256 KiB).
+pub(crate) const MAX_TOTAL_NOTIFY_BYTES_PER_CELL: usize = 256 * 1024;
+/// Maximum total `text()` output bytes per cell (16 MiB).
+pub(crate) const MAX_TEXT_OUTPUT_BYTES_PER_CELL: usize = 16 * 1024 * 1024;
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct RuntimeCpuLimits {
+    pub(crate) timeout_ms: u64,
+    pub(crate) slice_ms: u64,
+}
+
+impl Default for RuntimeCpuLimits {
+    fn default() -> Self {
+        Self {
+            timeout_ms: MAX_CELL_CPU_TIMEOUT_MS,
+            slice_ms: MAX_CELL_CPU_SLICE_MS,
+        }
+    }
+}
+
+pub(crate) fn stored_entry_bytes(key: &str, value: &JsonValue) -> usize {
+    key.len()
+        .saturating_add(serde_json::to_vec(value).map_or(0, |bytes| bytes.len()))
+}
+
+pub(crate) fn stored_map_total_bytes(values: &HashMap<String, JsonValue>) -> usize {
+    values.iter().fold(0usize, |acc, (key, value)| {
+        acc.saturating_add(stored_entry_bytes(key, value))
+    })
+}
+
+pub(crate) fn stored_writes_fit(
+    existing: &HashMap<String, JsonValue>,
+    writes: &HashMap<String, JsonValue>,
+) -> bool {
+    let mut entry_count = existing.len();
+    let mut total_bytes = stored_map_total_bytes(existing);
+    for (key, value) in writes {
+        let new_bytes = stored_entry_bytes(key, value);
+        if let Some(previous) = existing.get(key) {
+            total_bytes = total_bytes
+                .saturating_sub(stored_entry_bytes(key, previous))
+                .saturating_add(new_bytes);
+        } else {
+            entry_count = entry_count.saturating_add(1);
+            total_bytes = total_bytes.saturating_add(new_bytes);
+        }
+        if entry_count > MAX_STORED_ENTRIES || total_bytes > MAX_STORED_TOTAL_BYTES {
+            return false;
+        }
+    }
+    entry_count <= MAX_STORED_ENTRIES && total_bytes <= MAX_STORED_TOTAL_BYTES
+}
 
 /// Prelude evaluated before user code inside an isolated IIFE.
 ///
@@ -319,6 +400,8 @@ pub(crate) enum RuntimeEvent {
 #[derive(Clone)]
 pub(crate) struct RuntimeTerminateHandle {
     terminated: Arc<AtomicBool>,
+    timer_cancel: CancellationToken,
+    active_timer_tasks: Arc<AtomicUsize>,
     worker_signal: Arc<WorkerSignal>,
     command_tx: std_mpsc::Sender<RuntimeCommand>,
     control_tx: std_mpsc::Sender<RuntimeControlCommand>,
@@ -327,10 +410,24 @@ pub(crate) struct RuntimeTerminateHandle {
 impl RuntimeTerminateHandle {
     pub(crate) fn terminate_execution(&self) -> bool {
         self.terminated.store(true, Ordering::Release);
+        self.timer_cancel.cancel();
         self.worker_signal.notify();
         let _ = self.command_tx.send(RuntimeCommand::Terminate);
         let _ = self.control_tx.send(RuntimeControlCommand::Terminate);
         true
+    }
+
+    #[cfg(test)]
+    pub(crate) fn active_timer_tasks(&self) -> usize {
+        self.active_timer_tasks.load(Ordering::Acquire)
+    }
+}
+
+struct CancelOnDrop(CancellationToken);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.cancel();
     }
 }
 
@@ -393,13 +490,43 @@ pub(crate) fn spawn_runtime(
     ),
     String,
 > {
+    spawn_runtime_with_limits(
+        stored_values,
+        request,
+        event_tx,
+        pending_mode,
+        task_failure_handler,
+        RuntimeCpuLimits::default(),
+    )
+}
+
+pub(crate) fn spawn_runtime_with_limits(
+    stored_values: HashMap<String, JsonValue>,
+    request: ExecuteRequest,
+    event_tx: mpsc::UnboundedSender<RuntimeEvent>,
+    pending_mode: PendingRuntimeMode,
+    task_failure_handler: Option<TaskFailureHandler>,
+    cpu_limits: RuntimeCpuLimits,
+) -> Result<
+    (
+        std_mpsc::Sender<RuntimeCommand>,
+        std_mpsc::Sender<RuntimeControlCommand>,
+        RuntimeTerminateHandle,
+    ),
+    String,
+> {
     let (command_tx, command_rx) = std_mpsc::channel();
     let (control_tx, control_rx) = std_mpsc::channel();
     let runtime_command_tx = command_tx.clone();
     let terminated = Arc::new(AtomicBool::new(false));
+    let timer_cancel = CancellationToken::new();
+    let active_timer_tasks = Arc::new(AtomicUsize::new(0));
     let worker_signal = Arc::new(WorkerSignal::new());
+    let tokio_handle = tokio::runtime::Handle::try_current().ok();
     let terminate_handle = RuntimeTerminateHandle {
         terminated: Arc::clone(&terminated),
+        timer_cancel: timer_cancel.clone(),
+        active_timer_tasks: Arc::clone(&active_timer_tasks),
         worker_signal: Arc::clone(&worker_signal),
         command_tx: command_tx.clone(),
         control_tx: control_tx.clone(),
@@ -414,6 +541,7 @@ pub(crate) fn spawn_runtime(
         enabled_tools,
         source: request.source,
         stored_values,
+        cpu_limits,
     };
 
     spawn_supervised_runtime_thread(event_tx.clone(), task_failure_handler, move || {
@@ -425,6 +553,9 @@ pub(crate) fn spawn_runtime(
             pending_mode,
             runtime_command_tx,
             terminated,
+            timer_cancel,
+            active_timer_tasks,
+            tokio_handle,
             worker_signal,
         );
     });
@@ -453,6 +584,7 @@ struct RuntimeConfig {
     enabled_tools: Vec<EnabledToolMetadata>,
     source: String,
     stored_values: HashMap<String, JsonValue>,
+    cpu_limits: RuntimeCpuLimits,
 }
 
 pub(super) struct PendingToolCall {
@@ -467,21 +599,32 @@ pub(super) struct PendingToolCall {
 pub(super) struct ScheduledTimeout {
     pub(super) tx: Option<oneshot::Sender<bool>>,
     pub(super) rx: Option<oneshot::Receiver<bool>>,
+    pub(super) cancel_token: CancellationToken,
 }
 
-pub(super) struct RuntimeState {
-    pub(super) event_tx: mpsc::UnboundedSender<RuntimeEvent>,
-    pub(super) pending_tool_calls: HashMap<String, PendingToolCall>,
-    pub(super) pending_timeouts: HashMap<u64, ScheduledTimeout>,
-    pub(super) stored_values: HashMap<String, JsonValue>,
-    pub(super) stored_value_writes: HashMap<String, JsonValue>,
-    pub(super) enabled_tools: Vec<EnabledToolMetadata>,
-    pub(super) next_tool_call_id: u64,
-    pub(super) next_timeout_id: u64,
-    pub(super) tool_call_id: String,
-    pub(super) runtime_command_tx: std_mpsc::Sender<RuntimeCommand>,
-    pub(super) exit_requested: bool,
-    pub(super) fatal_error: Option<String>,
+struct RuntimeState {
+    event_tx: mpsc::UnboundedSender<RuntimeEvent>,
+    pending_tool_calls: HashMap<String, PendingToolCall>,
+    pending_timeouts: HashMap<u64, ScheduledTimeout>,
+    stored_values: HashMap<String, JsonValue>,
+    stored_value_writes: HashMap<String, JsonValue>,
+    stored_total_bytes: usize,
+    enabled_tools: Vec<EnabledToolMetadata>,
+    next_tool_call_id: u64,
+    next_timeout_id: u64,
+    tool_call_id: String,
+    runtime_command_tx: std_mpsc::Sender<RuntimeCommand>,
+    timer_cancel: CancellationToken,
+    active_timer_tasks: Arc<AtomicUsize>,
+    tokio_handle: Option<tokio::runtime::Handle>,
+    fallback_timer: Option<Arc<callbacks::FallbackTimerWheel>>,
+    text_output_bytes: usize,
+    image_item_count: usize,
+    image_output_bytes: usize,
+    notify_count: usize,
+    notify_output_bytes: usize,
+    exit_requested: bool,
+    fatal_error: Option<String>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -493,19 +636,34 @@ fn run_runtime(
     pending_mode: PendingRuntimeMode,
     runtime_command_tx: std_mpsc::Sender<RuntimeCommand>,
     terminated: Arc<AtomicBool>,
+    timer_cancel: CancellationToken,
+    active_timer_tasks: Arc<AtomicUsize>,
+    tokio_handle: Option<tokio::runtime::Handle>,
     worker_signal: Arc<WorkerSignal>,
 ) {
+    let _cancel_timers_on_exit = CancelOnDrop(timer_cancel.clone());
+    let stored_total_bytes = stored_map_total_bytes(&config.stored_values);
     let state = Arc::new(Mutex::new(RuntimeState {
         event_tx: event_tx.clone(),
         pending_tool_calls: HashMap::new(),
         pending_timeouts: HashMap::new(),
         stored_values: config.stored_values,
         stored_value_writes: HashMap::new(),
+        stored_total_bytes,
         enabled_tools: config.enabled_tools,
         next_tool_call_id: 1,
         next_timeout_id: 1,
         tool_call_id: config.tool_call_id,
         runtime_command_tx,
+        timer_cancel,
+        active_timer_tasks,
+        tokio_handle,
+        fallback_timer: None,
+        text_output_bytes: 0,
+        image_item_count: 0,
+        image_output_bytes: 0,
+        notify_count: 0,
+        notify_output_bytes: 0,
         exit_requested: false,
         fatal_error: None,
     }));
@@ -518,6 +676,10 @@ fn run_runtime(
     let runtime = Runtime::make()
         .limits(Limits {
             max_heap_bytes: Some(MAX_CELL_HEAP_BYTES),
+            max_output_bytes: Some(MAX_CELL_OUTPUT_BYTES),
+            timeout_ms: Some(config.cpu_limits.timeout_ms),
+            slice_ms: Some(config.cpu_limits.slice_ms),
+            clock: Clock::ThreadCpu,
             ..Default::default()
         })
         .program_lines(prelude_lines + 1, prelude_lines + user_lines)
@@ -693,16 +855,23 @@ fn next_runtime_command(
     }
 }
 
+/// Commits `stored_value_writes` transactionally ONLY on clean completion
+/// (`error_text.is_none()`). Uncaught JS exceptions and terminations roll back
+/// all writes made during this cell.
 fn capture_state_send_result(
     state: &Arc<Mutex<RuntimeState>>,
     event_tx: &mpsc::UnboundedSender<RuntimeEvent>,
     error_text: Option<String>,
 ) {
-    let stored_value_writes = state
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .stored_value_writes
-        .clone();
+    let stored_value_writes = if error_text.is_none() {
+        state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .stored_value_writes
+            .clone()
+    } else {
+        HashMap::new()
+    };
     send_result(event_tx, stored_value_writes, error_text);
 }
 
@@ -1034,5 +1203,98 @@ await new Promise(() => {});
         runtime_control_tx
             .send(RuntimeControlCommand::Terminate)
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn cpu_slice_limit_stops_infinite_loop() {
+        let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+        let (_runtime_tx, _runtime_control_tx, _runtime_terminate_handle) =
+            super::spawn_runtime_with_limits(
+                HashMap::new(),
+                execute_request("while (true) {}"),
+                event_tx,
+                PendingRuntimeMode::Continue,
+                /*task_failure_handler*/ None,
+                super::RuntimeCpuLimits {
+                    timeout_ms: 1_000,
+                    slice_ms: 100,
+                },
+            )
+            .unwrap();
+
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(2), event_rx.recv())
+                .await
+                .unwrap()
+                .unwrap(),
+            RuntimeEvent::Started
+        ));
+
+        let result = tokio::time::timeout(Duration::from_secs(3), event_rx.recv())
+            .await
+            .expect("infinite loop must stop under slice_ms/timeout_ms")
+            .expect("runtime result event");
+        let RuntimeEvent::Result {
+            stored_value_writes,
+            error_text,
+        } = result
+        else {
+            panic!("expected RuntimeEvent::Result, got {result:?}");
+        };
+        assert!(stored_value_writes.is_empty());
+        assert!(
+            error_text.is_some(),
+            "expected CPU limit error text on infinite loop"
+        );
+    }
+
+    #[tokio::test]
+    async fn long_timers_cancel_promptly_on_clear_and_termination() {
+        let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+        let (_runtime_tx, _runtime_control_tx, terminate_handle) = spawn_runtime(
+            HashMap::new(),
+            execute_request(
+                r#"
+const cleared = setTimeout(() => {}, 1_000_000_000);
+clearTimeout(cleared);
+setTimeout(() => {}, 1e15);
+await new Promise(() => {});
+"#,
+            ),
+            event_tx,
+            PendingRuntimeMode::Continue,
+            /*task_failure_handler*/ None,
+        )
+        .unwrap();
+
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(2), event_rx.recv())
+                .await
+                .unwrap()
+                .unwrap(),
+            RuntimeEvent::Started
+        ));
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(2), event_rx.recv())
+                .await
+                .unwrap()
+                .unwrap(),
+            RuntimeEvent::Pending
+        ));
+
+        assert!(terminate_handle.terminate_execution());
+        let result = tokio::time::timeout(Duration::from_secs(2), event_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(result, RuntimeEvent::Result { .. }));
+        // Wait briefly for cancelled Tokio timer tasks for THIS runtime to drop their guards.
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while terminate_handle.active_timer_tasks() != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("cancelled timers must exit promptly");
     }
 }

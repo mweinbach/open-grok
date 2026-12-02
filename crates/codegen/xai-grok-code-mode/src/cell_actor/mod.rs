@@ -444,6 +444,11 @@ async fn run_cell<H: CellHost>(
                             task_failure_handler.as_ref(),
                         )
                         .await;
+                        let stored_value_writes = if error_text.is_none() {
+                            stored_value_writes
+                        } else {
+                            HashMap::new()
+                        };
                         let event = CellEvent::Completed {
                             content_items: std::mem::take(&mut content_items),
                             error_text,

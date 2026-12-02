@@ -1795,3 +1795,194 @@ await new Promise(() => {});
         other => panic!("expected timer callback failure, got {other:?}"),
     }
 }
+
+#[tokio::test]
+async fn excessive_timeouts_hit_cap_without_panicking() {
+    let service = InProcessCodeModeSession::new();
+    let response = execute(
+        &service,
+        ExecuteRequest {
+            source: r#"
+for (let i = 0; i < 300; i++) {
+  setTimeout(() => {}, 1e12);
+}
+"#
+            .to_string(),
+            yield_time_ms: Some(5_000),
+            ..execute_request("")
+        },
+    )
+    .await;
+
+    match response {
+        RuntimeResponse::Result {
+            error_text: Some(error_text),
+            ..
+        } => {
+            assert!(
+                error_text.contains("too many active timeouts"),
+                "expected active timeout cap error, got: {error_text}"
+            );
+        }
+        other => panic!("expected timeout cap failure, got {other:?}"),
+    }
+    service.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn store_rolls_back_on_uncaught_exception() {
+    let service = InProcessCodeModeSession::new();
+
+    let baseline = execute(
+        &service,
+        ExecuteRequest {
+            source: r#"store("existing", "original");"#.to_string(),
+            yield_time_ms: Some(5_000),
+            ..execute_request("")
+        },
+    )
+    .await;
+    assert!(matches!(
+        baseline,
+        RuntimeResponse::Result {
+            error_text: None,
+            ..
+        }
+    ));
+
+    let failed = execute(
+        &service,
+        ExecuteRequest {
+            source: r#"
+store("existing", "mutated");
+store("ephemeral", "should-rollback");
+throw new Error("boom");
+"#
+            .to_string(),
+            yield_time_ms: Some(5_000),
+            ..execute_request("")
+        },
+    )
+    .await;
+    assert!(matches!(
+        failed,
+        RuntimeResponse::Result {
+            error_text: Some(ref msg),
+            ..
+        } if msg.contains("boom")
+    ));
+
+    let probe = execute(
+        &service,
+        ExecuteRequest {
+            source: r#"text(JSON.stringify({ existing: load("existing"), ephemeral: load("ephemeral") === undefined }));"#.to_string(),
+            yield_time_ms: Some(5_000),
+            ..execute_request("")
+        },
+    )
+    .await;
+    assert_eq!(
+        probe,
+        RuntimeResponse::Result {
+            cell_id: cell_id("3"),
+            content_items: vec![FunctionCallOutputContentItem::InputText {
+                text: r#"{"existing":"original","ephemeral":true}"#.to_string(),
+            }],
+            error_text: None,
+        }
+    );
+}
+
+#[tokio::test]
+async fn store_image_and_notify_enforce_bounds() {
+    let service = InProcessCodeModeSession::new();
+
+    // 1. store() entry count cap
+    let too_many_keys = execute(
+        &service,
+        ExecuteRequest {
+            source: r#"
+for (let i = 0; i < 300; i++) {
+  store("k" + i, i);
+}
+"#
+            .to_string(),
+            yield_time_ms: Some(5_000),
+            ..execute_request("")
+        },
+    )
+    .await;
+    assert!(matches!(
+        too_many_keys,
+        RuntimeResponse::Result {
+            error_text: Some(ref msg),
+            ..
+        } if msg.contains("store entry limit exceeded")
+    ));
+
+    // 2. image() count cap
+    let too_many_images = execute(
+        &service,
+        ExecuteRequest {
+            source: r#"
+for (let i = 0; i < 20; i++) {
+  image("data:image/png;base64,AA==");
+}
+"#
+            .to_string(),
+            yield_time_ms: Some(5_000),
+            ..execute_request("")
+        },
+    )
+    .await;
+    assert!(matches!(
+        too_many_images,
+        RuntimeResponse::Result {
+            error_text: Some(ref msg),
+            ..
+        } if msg.contains("image count limit exceeded")
+    ));
+
+    // 3. notify() payload size cap
+    let oversized_notify = execute(
+        &service,
+        ExecuteRequest {
+            source: r#"notify("x".repeat(70000));"#.to_string(),
+            yield_time_ms: Some(5_000),
+            ..execute_request("")
+        },
+    )
+    .await;
+    assert!(matches!(
+        oversized_notify,
+        RuntimeResponse::Result {
+            error_text: Some(ref msg),
+            ..
+        } if msg.contains("notify payload limit exceeded")
+    ));
+
+    // 4. notify() count cap
+    let too_many_notifies = execute(
+        &service,
+        ExecuteRequest {
+            source: r#"
+for (let i = 0; i < 70; i++) {
+  notify("msg-" + i);
+}
+"#
+            .to_string(),
+            yield_time_ms: Some(5_000),
+            ..execute_request("")
+        },
+    )
+    .await;
+    assert!(matches!(
+        too_many_notifies,
+        RuntimeResponse::Result {
+            error_text: Some(ref msg),
+            ..
+        } if msg.contains("notify count limit exceeded")
+    ));
+
+    service.shutdown().await.unwrap();
+}

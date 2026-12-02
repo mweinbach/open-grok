@@ -694,3 +694,54 @@ fn dropped_pending_observation_preserves_the_initial_yield_boundary() {
     ));
     assert_eq!(response_rx.try_recv(), Ok(Ok(completion)));
 }
+
+#[tokio::test]
+async fn concurrent_observe_and_terminate_deliver_buffered_content_at_most_once() {
+    let host = Arc::new(RecordingHost::default());
+    let harness = spawn_cell_actor_harness_with_host(
+        ObserveMode::YieldAfter(Duration::from_secs(60)),
+        Arc::clone(&host),
+    );
+    harness
+        .event_tx
+        .send(RuntimeEvent::ContentItem(
+            FunctionCallOutputContentItem::InputText {
+                text: "chunk".to_string(),
+            },
+        ))
+        .unwrap();
+    harness
+        .event_tx
+        .send(RuntimeEvent::Notify {
+            call_id: "sync".to_string(),
+            text: "barrier".to_string(),
+        })
+        .unwrap();
+    wait_for_notification(&host).await;
+
+    let termination = harness.handle.terminate();
+    drop(harness.event_tx);
+
+    let terminated_result = termination.await.expect("terminator result");
+    let observer_result = harness
+        .initial_event_rx
+        .await
+        .expect("observer channel")
+        .expect("observer result");
+
+    assert_eq!(
+        terminated_result,
+        CellEvent::Terminated {
+            content_items: vec![OutputItem::Text {
+                text: "chunk".to_string(),
+            }],
+        }
+    );
+    assert_eq!(
+        observer_result,
+        CellEvent::Terminated {
+            content_items: Vec::new(),
+        }
+    );
+    harness.task.await.unwrap();
+}

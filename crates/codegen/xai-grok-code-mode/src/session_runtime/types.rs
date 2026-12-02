@@ -141,6 +141,7 @@ pub(crate) trait SessionRuntimeDelegate: Send + Sync + 'static {
 pub(crate) enum Error {
     ShuttingDown,
     CellIdSpaceExhausted,
+    TooManyActiveCells { limit: usize },
     DuplicateCell(CellId),
     MissingCell(CellId),
     BusyObserver(CellId),
@@ -155,6 +156,12 @@ impl fmt::Display for Error {
             Self::ShuttingDown => formatter.write_str("code mode session is shutting down"),
             Self::CellIdSpaceExhausted => {
                 formatter.write_str("code mode session exhausted its cell ID space")
+            }
+            Self::TooManyActiveCells { limit } => {
+                write!(
+                    formatter,
+                    "code mode session reached maximum concurrent cell limit ({limit})"
+                )
             }
             Self::DuplicateCell(cell_id) => write!(formatter, "exec cell {cell_id} already exists"),
             Self::MissingCell(cell_id) => write!(formatter, "exec cell {cell_id} not found"),

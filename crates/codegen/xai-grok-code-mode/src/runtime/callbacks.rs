@@ -1,9 +1,15 @@
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
 use std::sync::Arc;
+use std::sync::Condvar;
 use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
+use std::sync::mpsc as std_mpsc;
 use std::thread;
 use std::time::Duration;
+use std::time::Instant;
 
 use psychoscript::Failure;
 use psychoscript::HostFunction;
@@ -12,17 +18,129 @@ use psychoscript::HostValue;
 use psychoscript::Returned;
 use serde_json::Value as JsonValue;
 use tokio::sync::oneshot;
+use tokio_util::sync::CancellationToken;
 use xai_grok_code_mode_protocol::FunctionCallOutputContentItem;
 use xai_grok_code_mode_protocol::NESTED_TOOL_PROGRESS_CAPACITY;
 use xai_grok_code_mode_protocol::NestedToolProgress;
 
+use super::MAX_ACTIVE_TIMEOUTS_PER_CELL;
+use super::MAX_IMAGE_ITEM_BYTES;
+use super::MAX_IMAGE_ITEMS_PER_CELL;
+use super::MAX_NOTIFICATIONS_PER_CELL;
+use super::MAX_NOTIFY_TEXT_BYTES;
+use super::MAX_STORED_ENTRIES;
+use super::MAX_STORED_TOTAL_BYTES;
+use super::MAX_TEXT_OUTPUT_BYTES_PER_CELL;
+use super::MAX_TIMEOUT_DELAY_MS;
+use super::MAX_TOTAL_IMAGE_BYTES_PER_CELL;
+use super::MAX_TOTAL_NOTIFY_BYTES_PER_CELL;
 use super::PendingToolCall;
 use super::RuntimeCommand;
 use super::RuntimeEvent;
 use super::RuntimeState;
+use super::stored_entry_bytes;
 use super::value::generated_image_output_hint;
 use super::value::normalize_output_image;
 use super::value::parse_image_detail_arg;
+
+/// Single-thread condvar timer wheel used only when `spawn_runtime` is invoked
+/// outside a Tokio runtime. Cancelled timers and cell shutdown wake the thread
+/// immediately so no sleeping OS threads can leak.
+pub(super) struct FallbackTimerWheel {
+    state: Mutex<FallbackTimerState>,
+    condvar: Condvar,
+}
+
+struct FallbackTimerState {
+    heap: BinaryHeap<Reverse<(Instant, u64)>>,
+    shutdown: bool,
+}
+
+impl FallbackTimerWheel {
+    fn start(
+        runtime_command_tx: std_mpsc::Sender<RuntimeCommand>,
+        cell_cancel: CancellationToken,
+    ) -> Arc<Self> {
+        let wheel = Arc::new(Self {
+            state: Mutex::new(FallbackTimerState {
+                heap: BinaryHeap::new(),
+                shutdown: false,
+            }),
+            condvar: Condvar::new(),
+        });
+        let worker_wheel = Arc::clone(&wheel);
+        let _ = thread::Builder::new()
+            .name("code-mode-fallback-timer".to_string())
+            .spawn(move || {
+                let mut state = worker_wheel.state.lock().unwrap_or_else(|e| e.into_inner());
+                loop {
+                    if state.shutdown || cell_cancel.is_cancelled() {
+                        break;
+                    }
+                    let Some(&Reverse((deadline, timeout_id))) = state.heap.peek() else {
+                        state = worker_wheel
+                            .condvar
+                            .wait(state)
+                            .unwrap_or_else(|e| e.into_inner());
+                        continue;
+                    };
+                    let now = Instant::now();
+                    if deadline <= now {
+                        state.heap.pop();
+                        drop(state);
+                        let _ = runtime_command_tx
+                            .send(RuntimeCommand::TimeoutFired { id: timeout_id });
+                        state = worker_wheel.state.lock().unwrap_or_else(|e| e.into_inner());
+                        continue;
+                    }
+                    let wait_for = deadline
+                        .saturating_duration_since(now)
+                        .min(Duration::from_millis(50));
+                    let (guard, _) = worker_wheel
+                        .condvar
+                        .wait_timeout(state, wait_for)
+                        .unwrap_or_else(|e| e.into_inner());
+                    state = guard;
+                }
+            });
+        wheel
+    }
+
+    fn schedule(&self, timeout_id: u64, delay_ms: u64) {
+        let deadline = Instant::now() + Duration::from_millis(delay_ms);
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.heap.push(Reverse((deadline, timeout_id)));
+        self.condvar.notify_all();
+    }
+
+    fn shutdown(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.shutdown = true;
+        state.heap.clear();
+        self.condvar.notify_all();
+    }
+}
+
+impl Drop for FallbackTimerWheel {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+struct ActiveTimerGuard(Arc<AtomicUsize>);
+
+impl ActiveTimerGuard {
+    fn enter(counter: Arc<AtomicUsize>) -> Self {
+        counter.fetch_add(1, Ordering::AcqRel);
+        Self(counter)
+    }
+}
+
+impl Drop for ActiveTimerGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
 
 fn host_fail(message: impl Into<String>) -> HostValue {
     Failure::new("ExecutionFailure", message.into()).into()
@@ -275,24 +393,70 @@ fn make_schedule_timeout_fn(state: Arc<Mutex<RuntimeState>>) -> HostFunction {
             .and_then(HostValue::as_f64)
             .map(normalize_delay_ms)
             .unwrap_or(0);
-        let (timeout_id, runtime_command_tx) = {
+        let (
+            timeout_id,
+            runtime_command_tx,
+            timer_cancel,
+            active_timer_tasks,
+            tokio_handle,
+            fallback_timer,
+        ) = {
             let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.pending_timeouts.len() >= MAX_ACTIVE_TIMEOUTS_PER_CELL {
+                return Err(host_fail(format!(
+                    "too many active timeouts (limit {MAX_ACTIVE_TIMEOUTS_PER_CELL})"
+                )));
+            }
             let timeout_id = guard.next_timeout_id;
             guard.next_timeout_id = guard.next_timeout_id.saturating_add(1);
             let (tx, rx) = oneshot::channel();
+            let cancel_token = guard.timer_cancel.child_token();
             guard.pending_timeouts.insert(
                 timeout_id,
                 super::ScheduledTimeout {
                     tx: Some(tx),
                     rx: Some(rx),
+                    cancel_token: cancel_token.clone(),
                 },
             );
-            (timeout_id, guard.runtime_command_tx.clone())
+            let tokio_handle = guard.tokio_handle.clone();
+            let runtime_command_tx = guard.runtime_command_tx.clone();
+            let active_timer_tasks = Arc::clone(&guard.active_timer_tasks);
+            let fallback_timer = if tokio_handle.is_none() {
+                let fallback_cmd_tx = runtime_command_tx.clone();
+                let cell_cancel = guard.timer_cancel.clone();
+                let wheel = guard
+                    .fallback_timer
+                    .get_or_insert_with(|| FallbackTimerWheel::start(fallback_cmd_tx, cell_cancel))
+                    .clone();
+                Some(wheel)
+            } else {
+                None
+            };
+            (
+                timeout_id,
+                runtime_command_tx,
+                cancel_token,
+                active_timer_tasks,
+                tokio_handle,
+                fallback_timer,
+            )
         };
-        thread::spawn(move || {
-            thread::sleep(Duration::from_millis(delay_ms));
-            let _ = runtime_command_tx.send(RuntimeCommand::TimeoutFired { id: timeout_id });
-        });
+        if let Some(handle) = tokio_handle {
+            let active_guard = ActiveTimerGuard::enter(active_timer_tasks);
+            handle.spawn(async move {
+                let _active_guard = active_guard;
+                tokio::select! {
+                    biased;
+                    _ = timer_cancel.cancelled() => {}
+                    _ = tokio::time::sleep(Duration::from_millis(delay_ms)) => {
+                        let _ = runtime_command_tx.send(RuntimeCommand::TimeoutFired { id: timeout_id });
+                    }
+                }
+            });
+        } else if let Some(wheel) = fallback_timer {
+            wheel.schedule(timeout_id, delay_ms);
+        }
         Ok(HostValue::Number(timeout_id as f64))
     })
 }
@@ -334,10 +498,11 @@ fn make_clear_timeout_fn(state: Arc<Mutex<RuntimeState>>) -> HostFunction {
             let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
             guard.pending_timeouts.remove(&timeout_id)
         };
-        if let Some(mut timeout) = removed
-            && let Some(tx) = timeout.tx.take()
-        {
-            let _ = tx.send(false);
+        if let Some(mut timeout) = removed {
+            timeout.cancel_token.cancel();
+            if let Some(tx) = timeout.tx.take() {
+                let _ = tx.send(false);
+            }
         }
         Ok(HostValue::Undefined)
     })
@@ -362,11 +527,17 @@ fn make_text_fn(state: Arc<Mutex<RuntimeState>>) -> HostFunction {
                     })
                     .unwrap_or_else(|| "undefined".to_owned())
             });
-        let event_tx = state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .event_tx
-            .clone();
+        let event_tx = {
+            let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+            let next_bytes = guard.text_output_bytes.saturating_add(text.len());
+            if next_bytes > MAX_TEXT_OUTPUT_BYTES_PER_CELL {
+                return Err(host_fail(format!(
+                    "text output limit exceeded (max {MAX_TEXT_OUTPUT_BYTES_PER_CELL} bytes per cell)"
+                )));
+            }
+            guard.text_output_bytes = next_bytes;
+            guard.event_tx.clone()
+        };
         let _ = event_tx.send(RuntimeEvent::ContentItem(
             FunctionCallOutputContentItem::InputText { text },
         ));
@@ -374,16 +545,46 @@ fn make_text_fn(state: Arc<Mutex<RuntimeState>>) -> HostFunction {
     })
 }
 
+fn check_and_account_image(
+    guard: &mut RuntimeState,
+    image_item: &FunctionCallOutputContentItem,
+) -> Result<(), HostValue> {
+    let image_bytes = match image_item {
+        FunctionCallOutputContentItem::InputImage { image_url, .. } => image_url.len(),
+        FunctionCallOutputContentItem::InputText { text } => text.len(),
+    };
+    if image_bytes > MAX_IMAGE_ITEM_BYTES {
+        return Err(host_fail(format!(
+            "image payload limit exceeded (max {MAX_IMAGE_ITEM_BYTES} bytes per image)"
+        )));
+    }
+    let next_count = guard.image_item_count.saturating_add(1);
+    if next_count > MAX_IMAGE_ITEMS_PER_CELL {
+        return Err(host_fail(format!(
+            "image count limit exceeded (max {MAX_IMAGE_ITEMS_PER_CELL} images per cell)"
+        )));
+    }
+    let next_bytes = guard.image_output_bytes.saturating_add(image_bytes);
+    if next_bytes > MAX_TOTAL_IMAGE_BYTES_PER_CELL {
+        return Err(host_fail(format!(
+            "total image output limit exceeded (max {MAX_TOTAL_IMAGE_BYTES_PER_CELL} bytes per cell)"
+        )));
+    }
+    guard.image_item_count = next_count;
+    guard.image_output_bytes = next_bytes;
+    Ok(())
+}
+
 fn make_image_fn(state: Arc<Mutex<RuntimeState>>) -> HostFunction {
     HostFunction::new(move |args, _call| -> HostResult {
         let value = args.first().unwrap_or(&HostValue::Undefined);
         let detail_override = parse_image_detail_arg(args.get(1)).map_err(host_fail)?;
         let image_item = normalize_output_image(value, detail_override).map_err(host_fail)?;
-        let event_tx = state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .event_tx
-            .clone();
+        let event_tx = {
+            let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+            check_and_account_image(&mut guard, &image_item)?;
+            guard.event_tx.clone()
+        };
         let _ = event_tx.send(RuntimeEvent::ContentItem(image_item));
         Ok(HostValue::Undefined)
     })
@@ -394,11 +595,22 @@ fn make_generated_image_fn(state: Arc<Mutex<RuntimeState>>) -> HostFunction {
         let value = args.first().unwrap_or(&HostValue::Undefined);
         let output_hint = generated_image_output_hint(value).map_err(host_fail)?;
         let image_item = normalize_output_image(value, None).map_err(host_fail)?;
-        let event_tx = state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .event_tx
-            .clone();
+        let event_tx = {
+            let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(hint) = output_hint.as_ref() {
+                let next_text = guard.text_output_bytes.saturating_add(hint.len());
+                if next_text > MAX_TEXT_OUTPUT_BYTES_PER_CELL {
+                    return Err(host_fail(format!(
+                        "text output limit exceeded (max {MAX_TEXT_OUTPUT_BYTES_PER_CELL} bytes per cell)"
+                    )));
+                }
+            }
+            check_and_account_image(&mut guard, &image_item)?;
+            if let Some(hint) = output_hint.as_ref() {
+                guard.text_output_bytes = guard.text_output_bytes.saturating_add(hint.len());
+            }
+            guard.event_tx.clone()
+        };
         let _ = event_tx.send(RuntimeEvent::ContentItem(image_item));
         if let Some(text) = output_hint {
             let _ = event_tx.send(RuntimeEvent::ContentItem(
@@ -415,12 +627,14 @@ fn make_store_fn(state: Arc<Mutex<RuntimeState>>) -> HostFunction {
             Some(HostValue::String(s)) => s.to_string_lossy().into_owned(),
             _ => return Err(host_fail("store key must be a string")),
         };
-        let serialized = match args.get(1) {
+        let (serialized, serialized_len) = match args.get(1) {
             Some(HostValue::String(json_text)) => {
                 let raw = json_text.to_string_lossy();
-                serde_json::from_str::<JsonValue>(&raw).map_err(|err| {
+                let value = serde_json::from_str::<JsonValue>(&raw).map_err(|err| {
                     host_fail(format!("failed to serialize JavaScript value: {err}"))
-                })?
+                })?;
+                let len = key.len().saturating_add(raw.len());
+                (value, len)
             }
             _ => {
                 return Err(host_fail(format!(
@@ -429,6 +643,30 @@ fn make_store_fn(state: Arc<Mutex<RuntimeState>>) -> HostFunction {
             }
         };
         let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+        let previous_bytes = guard
+            .stored_values
+            .get(&key)
+            .map(|prev| stored_entry_bytes(&key, prev));
+        let next_entries = if previous_bytes.is_some() {
+            guard.stored_values.len()
+        } else {
+            guard.stored_values.len().saturating_add(1)
+        };
+        if next_entries > MAX_STORED_ENTRIES {
+            return Err(host_fail(format!(
+                "store entry limit exceeded (max {MAX_STORED_ENTRIES} entries)"
+            )));
+        }
+        let next_total_bytes = guard
+            .stored_total_bytes
+            .saturating_sub(previous_bytes.unwrap_or(0))
+            .saturating_add(serialized_len);
+        if next_total_bytes > MAX_STORED_TOTAL_BYTES {
+            return Err(host_fail(format!(
+                "store size limit exceeded (max {MAX_STORED_TOTAL_BYTES} bytes)"
+            )));
+        }
+        guard.stored_total_bytes = next_total_bytes;
         guard.stored_values.insert(key.clone(), serialized.clone());
         guard.stored_value_writes.insert(key, serialized);
         Ok(HostValue::Undefined)
@@ -463,8 +701,27 @@ fn make_notify_fn(state: Arc<Mutex<RuntimeState>>) -> HostFunction {
         if text.trim().is_empty() {
             return Err(host_fail("notify expects non-empty text"));
         }
+        if text.len() > MAX_NOTIFY_TEXT_BYTES {
+            return Err(host_fail(format!(
+                "notify payload limit exceeded (max {MAX_NOTIFY_TEXT_BYTES} bytes per notification)"
+            )));
+        }
         let (event_tx, call_id) = {
-            let guard = state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+            let next_count = guard.notify_count.saturating_add(1);
+            if next_count > MAX_NOTIFICATIONS_PER_CELL {
+                return Err(host_fail(format!(
+                    "notify count limit exceeded (max {MAX_NOTIFICATIONS_PER_CELL} notifications per cell)"
+                )));
+            }
+            let next_bytes = guard.notify_output_bytes.saturating_add(text.len());
+            if next_bytes > MAX_TOTAL_NOTIFY_BYTES_PER_CELL {
+                return Err(host_fail(format!(
+                    "total notify output limit exceeded (max {MAX_TOTAL_NOTIFY_BYTES_PER_CELL} bytes per cell)"
+                )));
+            }
+            guard.notify_count = next_count;
+            guard.notify_output_bytes = next_bytes;
             (guard.event_tx.clone(), guard.tool_call_id.clone())
         };
         let _ = event_tx.send(RuntimeEvent::Notify { call_id, text });
@@ -577,11 +834,12 @@ pub(super) fn fire_timeout(state: &Arc<Mutex<RuntimeState>>, timeout_id: u64) ->
         .unwrap_or_else(|e| e.into_inner())
         .pending_timeouts
         .remove(&timeout_id);
-    if let Some(mut timeout) = removed
-        && let Some(tx) = timeout.tx.take()
-    {
-        let _ = tx.send(true);
-        return true;
+    if let Some(mut timeout) = removed {
+        timeout.cancel_token.cancel();
+        if let Some(tx) = timeout.tx.take() {
+            let _ = tx.send(true);
+            return true;
+        }
     }
     false
 }
@@ -604,6 +862,6 @@ fn normalize_delay_ms(delay_ms: f64) -> u64 {
     if !delay_ms.is_finite() || delay_ms <= 0.0 {
         0
     } else {
-        delay_ms.trunc().min(u64::MAX as f64) as u64
+        delay_ms.trunc().min(MAX_TIMEOUT_DELAY_MS as f64) as u64
     }
 }

@@ -34,6 +34,12 @@ use crate::cell_actor::CellHost;
 use crate::cell_actor::CellState;
 use crate::cell_actor::CellToolCall;
 use crate::cell_actor::CompletionCommit;
+use crate::runtime::MAX_STORED_ENTRIES;
+use crate::runtime::MAX_STORED_TOTAL_BYTES;
+use crate::runtime::stored_writes_fit;
+
+/// Maximum number of concurrently active cells per session.
+pub(crate) const MAX_CONCURRENT_CELLS: usize = 16;
 
 type RuntimeEventFuture = Pin<Box<dyn Future<Output = Result<CellEvent, Error>> + Send + 'static>>;
 
@@ -172,6 +178,11 @@ impl<D: SessionRuntimeDelegate> SessionRuntime<D> {
         if cells.contains_key(&cell_id) {
             return Err(Error::DuplicateCell(cell_id));
         }
+        if cells.len() >= MAX_CONCURRENT_CELLS {
+            return Err(Error::TooManyActiveCells {
+                limit: MAX_CONCURRENT_CELLS,
+            });
+        }
         let cell_state = Arc::new(CellState::new(self.inner.shutdown_token.child_token()));
         let (handle, initial_event, task) = CellActor::prepare(
             request,
@@ -288,8 +299,36 @@ impl<D: SessionRuntimeDelegate> CellHost for RuntimeCellHost<D> {
             }
             stored_values = self.inner.stored_values.lock() => stored_values,
         };
+        let is_clean_completion = matches!(
+            &event,
+            CellEvent::Completed {
+                error_text: None,
+                ..
+            }
+        );
+        if is_clean_completion
+            && !stored_value_writes.is_empty()
+            && !stored_writes_fit(&stored_values, &stored_value_writes)
+        {
+            let overflow_event = match event {
+                CellEvent::Completed { content_items, .. } => CellEvent::Completed {
+                    content_items,
+                    error_text: Some(format!(
+                        "code mode store limit exceeded (max {MAX_STORED_ENTRIES} entries, {MAX_STORED_TOTAL_BYTES} bytes)"
+                    )),
+                },
+                other => other,
+            };
+            return cell_state.commit_completion(
+                overflow_event,
+                pending_initial_yield_items,
+                || {},
+            );
+        }
         cell_state.commit_completion(event, pending_initial_yield_items, || {
-            stored_values.extend(stored_value_writes);
+            if is_clean_completion {
+                stored_values.extend(stored_value_writes);
+            }
         })
     }
 

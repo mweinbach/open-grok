@@ -266,3 +266,72 @@ async fn drop_terminates_cells_when_the_registry_is_locked() {
         .unwrap();
     assert!(inner.cell_tasks.is_empty());
 }
+
+#[tokio::test]
+async fn concurrent_cell_limit_rejects_excess_cells() {
+    let runtime = SessionRuntime::new(Arc::new(RecordingDelegate));
+    let mut cell_ids = Vec::new();
+    for _ in 0..super::MAX_CONCURRENT_CELLS {
+        let started = runtime
+            .execute(
+                execute_request("await new Promise(() => {});"),
+                ObserveMode::YieldAfter(Duration::from_millis(1)),
+            )
+            .await
+            .unwrap();
+        cell_ids.push(started.cell_id.clone());
+        assert_eq!(
+            started.initial_event().await,
+            Ok(CellEvent::Yielded {
+                content_items: Vec::new(),
+            })
+        );
+    }
+
+    let overflow = runtime
+        .execute(
+            execute_request(r#"text("blocked");"#),
+            ObserveMode::YieldAfter(Duration::from_secs(1)),
+        )
+        .await
+        .err();
+    assert_eq!(
+        overflow,
+        Some(Error::TooManyActiveCells {
+            limit: super::MAX_CONCURRENT_CELLS,
+        })
+    );
+
+    let freed = cell_ids.pop().unwrap();
+    assert!(matches!(
+        runtime.terminate(&freed).await,
+        Ok(CellEvent::Terminated { .. })
+    ));
+    // Wait until the terminated cell unregisters itself from `cells`.
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while runtime.inner.cells.lock().await.contains_key(&freed) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let replacement = runtime
+        .execute(
+            execute_request(r#"text("ok");"#),
+            ObserveMode::YieldAfter(Duration::from_secs(1)),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        replacement.initial_event().await,
+        Ok(CellEvent::Completed {
+            content_items: vec![OutputItem::Text {
+                text: "ok".to_string(),
+            }],
+            error_text: None,
+        })
+    );
+
+    runtime.shutdown().await.unwrap();
+}
