@@ -545,9 +545,10 @@ fn headless_session_notification_unknown_tag_is_clean_ignore() {
 }
 
 /// Call `reply_headless_ext_method` and return what landed on the oneshot.
-fn ext_method_reply(
+fn ext_method_reply_with_plan_mode(
     method: &str,
     params: serde_json::Value,
+    plan_mode_confined: bool,
 ) -> xai_acp_lib::AcpResult<acp::ExtResponse> {
     let raw = serde_json::value::to_raw_value(&params).unwrap();
     let (tx, mut rx) = tokio::sync::oneshot::channel();
@@ -557,9 +558,17 @@ fn ext_method_reply(
             response_tx: tx,
         }
         .boxed(),
+        plan_mode_confined,
     );
     rx.try_recv()
         .expect("ext_method must be answered, never dropped")
+}
+
+fn ext_method_reply(
+    method: &str,
+    params: serde_json::Value,
+) -> xai_acp_lib::AcpResult<acp::ExtResponse> {
+    ext_method_reply_with_plan_mode(method, params, false)
 }
 
 /// `x.ai/ask_user_question` gets a typed `cancelled` reply on the wire;
@@ -590,7 +599,7 @@ fn ask_user_question_replies_cancelled() {
     }
 }
 
-/// `x.ai/exit_plan_mode` is approved (no feedback) so the shell executes the exit and the model proceeds to implement.
+/// `x.ai/exit_plan_mode` is approved when NOT confined by `--permission-mode plan`.
 #[test]
 fn exit_plan_mode_replies_approved() {
     use xai_grok_tools::implementations::grok_build::exit_plan_mode::ExitPlanModeExtResponse;
@@ -603,6 +612,30 @@ fn exit_plan_mode_replies_approved() {
         .expect("wire reply must deserialize as the typed response");
     assert_eq!(parsed.outcome, "approved");
     assert!(parsed.feedback.is_none());
+}
+
+/// Under `--permission-mode plan`, `x.ai/exit_plan_mode` MUST fail closed (`cancelled`)
+/// so the model cannot unilaterally disable `plan_mode_edit_gate` in headless mode.
+#[test]
+fn exit_plan_mode_replies_cancelled_when_plan_mode_confined() {
+    use xai_grok_tools::implementations::grok_build::exit_plan_mode::ExitPlanModeExtResponse;
+    let resp = ext_method_reply_with_plan_mode(
+        "x.ai/exit_plan_mode",
+        serde_json::json!({"sessionId": "s", "toolCallId": "t"}),
+        true,
+    )
+    .expect("policy reply, not an error");
+    let parsed: ExitPlanModeExtResponse = serde_json::from_str(resp.0.get())
+        .expect("wire reply must deserialize as the typed response");
+    assert_eq!(parsed.outcome, "cancelled");
+    assert!(
+        parsed
+            .feedback
+            .as_deref()
+            .is_some_and(|msg| msg.contains("--permission-mode plan")),
+        "expected plan-mode confinement feedback, got {:?}",
+        parsed.feedback
+    );
 }
 
 /// Unknown methods (including lookalikes of the known ones) get a MethodNotFound error carrying the method name, never a dropped channel.
@@ -637,6 +670,7 @@ fn dropped_receiver_does_not_panic() {
             response_tx: tx,
         }
         .boxed(),
+        false,
     );
 }
 

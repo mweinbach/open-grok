@@ -317,3 +317,43 @@ fn messages_result_counts_web_search_requests() {
     assert_eq!(result["usage"]["server_tool_use"]["web_search_requests"], 2);
     assert!(result["usage"]["server_tool_use"]["web_fetch_requests"].is_null());
 }
+
+#[test]
+fn messages_backend_web_search_flushes_pending_client_tool_results_first() {
+    let mut r = messages(false);
+    // Round 1: client tool call completes, queuing a user tool_result.
+    let mut lines = r.reduce(StreamEvent::ToolCall(tool_call_ev()));
+    lines.extend(r.reduce(StreamEvent::ToolCallUpdate(tool_update(
+        "completed",
+        json!("tool-ok"),
+    ))));
+    // Round 2 starts immediately with a backend_web_search (no intervening text or ResponseStarted).
+    lines.extend(r.reduce(StreamEvent::ToolCall(web_search_call("ws-after-tool"))));
+    lines.extend(r.reduce(StreamEvent::ToolCallUpdate(web_search_done(
+        "ws-after-tool",
+    ))));
+    lines.extend(r.finish(&end_turn()));
+
+    let roles: Vec<&str> = lines
+        .iter()
+        .filter_map(|v| v["type"].as_str())
+        .filter(|t| matches!(*t, "assistant" | "user"))
+        .collect();
+    assert_eq!(
+        roles,
+        vec!["assistant", "user", "assistant"],
+        "pending client tool_result must flush before round-2 web_search assistant frame: {lines:?}"
+    );
+    let second_assistant = lines
+        .iter()
+        .filter(|v| v["type"] == "assistant")
+        .nth(1)
+        .expect("second assistant frame");
+    let content = second_assistant["message"]["content"].as_array().unwrap();
+    assert!(
+        content
+            .iter()
+            .any(|b| b["type"] == "server_tool_use" && b["id"] == "ws-after-tool"),
+        "round-2 assistant frame must carry server_tool_use: {content:?}"
+    );
+}

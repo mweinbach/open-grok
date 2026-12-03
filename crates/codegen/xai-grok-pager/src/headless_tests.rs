@@ -1243,3 +1243,208 @@ fn delivery_wait_signal_starts_a_bounded_headless_handshake() {
         std::time::Duration::from_secs(2)
     );
 }
+
+#[test]
+fn handler_rejects_exit_plan_mode_when_plan_mode_confined() {
+    use agent_client_protocol as acp;
+    use xai_grok_tools::implementations::grok_build::exit_plan_mode::ExitPlanModeExtResponse;
+
+    let raw = serde_json::value::to_raw_value(&serde_json::json!({"sessionId": "s"})).unwrap();
+    let (tx, mut rx) = tokio::sync::oneshot::channel();
+    let msg = xai_acp_lib::AcpClientMessage::ExtMethod(xai_acp_lib::AcpArgs {
+        request: acp::ExtRequest::new("x.ai/exit_plan_mode", raw.into()),
+        response_tx: tx,
+    });
+    let mut emitter = super::HeadlessEmitter::new_capturing(super::OutputFormat::Json, false);
+    emitter.set_plan_mode_confined(true);
+    let mut pending = std::collections::HashSet::new();
+    let mut completed = std::collections::HashSet::new();
+    let mut ttf_logged = false;
+    super::handle_headless_acp_message(
+        msg.boxed(),
+        &mut emitter,
+        std::time::Instant::now(),
+        &mut ttf_logged,
+        true, // even with --yolo, --permission-mode plan must stay confined
+        &mut pending,
+        &mut completed,
+    );
+    let resp = rx
+        .try_recv()
+        .expect("ExtMethod must be answered")
+        .expect("policy reply, not error");
+    let parsed: ExitPlanModeExtResponse =
+        serde_json::from_str(resp.0.get()).expect("typed exit_plan_mode reply");
+    assert_eq!(parsed.outcome, "cancelled");
+}
+
+#[tokio::test]
+async fn memory_flush_emits_before_end_in_streaming_json() {
+    use agent_client_protocol as acp;
+    use xai_acp_lib::{AcpAgentMessage, AcpArgs, AcpClientMessage};
+
+    let (acp_tx, mut agent_rx) = tokio::sync::mpsc::unbounded_channel::<AcpAgentMessage>();
+    let (client_tx, mut acp_rx) = tokio::sync::mpsc::unbounded_channel::<AcpClientMessage>();
+    let _keep_client_tx = client_tx.clone();
+    let session_id = acp::SessionId::new("sess-flush-1");
+
+    let agent_task = tokio::spawn(async move {
+        let Some(AcpAgentMessage::ExtMethod(req)) = agent_rx.recv().await else {
+            panic!("expected x.ai/memory/flush ext request");
+        };
+        assert_eq!(req.request.method.as_ref(), "x.ai/memory/flush");
+        for update in [
+            serde_json::json!({"update": {"sessionUpdate": "memory_flush_started"}}),
+            serde_json::json!({"update": {"sessionUpdate": "memory_flush_completed", "result": "written", "path": "/tmp/m.md"}}),
+        ] {
+            let raw = serde_json::value::to_raw_value(&update).unwrap();
+            let (tx, _rx) = tokio::sync::oneshot::channel();
+            client_tx
+                .send(AcpClientMessage::ExtNotification(AcpArgs {
+                    request: acp::ExtNotification::new("x.ai/session/update", raw.into()),
+                    response_tx: tx,
+                }))
+                .unwrap();
+        }
+        let resp_raw = serde_json::value::to_raw_value(
+            &serde_json::json!({"flushed": true, "disposition": "flushed"}),
+        )
+        .unwrap();
+        let _ = req
+            .response_tx
+            .send(Ok(acp::ExtResponse::new(resp_raw.into())));
+    });
+
+    let mut emitter =
+        super::HeadlessEmitter::new_capturing(super::OutputFormat::StreamingJson, false);
+    emitter.on_text_chunk("hello");
+    let prompt_resp = acp::PromptResponse::new(acp::StopReason::EndTurn);
+
+    super::finalize_headless_run(
+        Some(Ok(prompt_resp)),
+        true,
+        false,
+        false,
+        &acp_tx,
+        &mut acp_rx,
+        &session_id,
+        &mut emitter,
+    )
+    .await
+    .expect("finalize succeeds");
+    agent_task.await.unwrap();
+
+    let lines: Vec<serde_json::Value> = emitter
+        .captured_output()
+        .lines()
+        .map(|l| serde_json::from_str(l).expect("valid NDJSON line"))
+        .collect();
+    let types: Vec<&str> = lines.iter().filter_map(|v| v["type"].as_str()).collect();
+    assert_eq!(
+        types.last().copied(),
+        Some("end"),
+        "`end` must be the final NDJSON line in streaming-json: {types:?}"
+    );
+    let flush_started = types
+        .iter()
+        .position(|t| *t == "memory_flush_started")
+        .expect("memory_flush_started emitted");
+    let flush_completed = types
+        .iter()
+        .position(|t| *t == "memory_flush_completed")
+        .expect("memory_flush_completed emitted");
+    let end_pos = types.iter().position(|t| *t == "end").expect("end emitted");
+    assert!(flush_started < flush_completed && flush_completed < end_pos);
+}
+
+#[tokio::test]
+async fn resume_memory_flush_without_prompt_emits_valid_json_and_messages_result() {
+    use agent_client_protocol as acp;
+    use xai_acp_lib::{AcpAgentMessage, AcpArgs, AcpClientMessage};
+
+    for format in [
+        super::OutputFormat::Json,
+        super::OutputFormat::StreamingMessagesJson,
+    ] {
+        let (acp_tx, mut agent_rx) = tokio::sync::mpsc::unbounded_channel::<AcpAgentMessage>();
+        let (client_tx, mut acp_rx) = tokio::sync::mpsc::unbounded_channel::<AcpClientMessage>();
+        let _keep_client_tx = client_tx.clone();
+        let session_id = acp::SessionId::new("sess-resume-flush");
+
+        let agent_task = tokio::spawn(async move {
+            let Some(AcpAgentMessage::ExtMethod(req)) = agent_rx.recv().await else {
+                panic!("expected x.ai/memory/flush ext request");
+            };
+            let update = serde_json::json!({"update": {"sessionUpdate": "memory_flush_started"}});
+            let raw = serde_json::value::to_raw_value(&update).unwrap();
+            let (tx, _rx) = tokio::sync::oneshot::channel();
+            client_tx
+                .send(AcpClientMessage::ExtNotification(AcpArgs {
+                    request: acp::ExtNotification::new("x.ai/session/update", raw.into()),
+                    response_tx: tx,
+                }))
+                .unwrap();
+            let resp_raw = serde_json::value::to_raw_value(
+                &serde_json::json!({"flushed": true, "disposition": "flushed"}),
+            )
+            .unwrap();
+            let _ = req
+                .response_tx
+                .send(Ok(acp::ExtResponse::new(resp_raw.into())));
+        });
+
+        let mut emitter = super::HeadlessEmitter::new_capturing(format, false);
+        emitter.begin_session(super::SessionContext {
+            session_id: "sess-resume-flush".into(),
+            model: Some("grok-4".into()),
+            cwd: "/tmp".into(),
+            permission_mode: None,
+            mcp_servers: Vec::new(),
+            include_partial_messages: false,
+            api_key_auth: true,
+            context_window: None,
+        });
+
+        super::finalize_headless_run(
+            None,
+            true,
+            false,
+            false,
+            &acp_tx,
+            &mut acp_rx,
+            &session_id,
+            &mut emitter,
+        )
+        .await
+        .expect("resume memory-flush succeeds");
+        agent_task.await.unwrap();
+
+        let output = emitter.captured_output();
+        match format {
+            super::OutputFormat::Json => {
+                let doc: serde_json::Value =
+                    serde_json::from_str(&output).expect("valid single JSON document");
+                assert_eq!(doc["sessionId"], "sess-resume-flush");
+                assert_eq!(doc["stopReason"], "end_turn");
+            }
+            super::OutputFormat::StreamingMessagesJson => {
+                let lines: Vec<serde_json::Value> = output
+                    .lines()
+                    .map(|l| serde_json::from_str(l).expect("valid NDJSON"))
+                    .collect();
+                assert!(
+                    lines
+                        .iter()
+                        .any(|v| v["type"] == "system" && v["subtype"] == "init"),
+                    "system/init emitted: {lines:?}"
+                );
+                assert_eq!(
+                    lines.last().and_then(|v| v["type"].as_str()),
+                    Some("result"),
+                    "terminal result must close streaming-messages-json: {lines:?}"
+                );
+            }
+            _ => unreachable!(),
+        }
+    }
+}

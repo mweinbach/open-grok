@@ -16,7 +16,14 @@ fn ext_response_from<T: serde::Serialize>(value: &T) -> AcpResult<acp::ExtRespon
 
 /// Answer a reverse `ext_method` request without a UI.
 /// Known interaction methods get a policy reply; dropping `response_tx` instead would fail the whole turn with a channel `recv_failed`.
-pub(crate) fn reply_headless_ext_method(args: AcpArgsBox<acp::ExtRequest>) {
+///
+/// When `plan_mode_confined` is `true` (`--permission-mode plan`), `x.ai/exit_plan_mode`
+/// fails closed (`outcome = "cancelled"`) so the model cannot unilaterally disable
+/// `plan_mode_edit_gate` in non-interactive headless mode without human approval.
+pub(crate) fn reply_headless_ext_method(
+    args: AcpArgsBox<acp::ExtRequest>,
+    plan_mode_confined: bool,
+) {
     use xai_grok_tools::implementations::grok_build::ask_user_question::AskUserQuestionExtResponse;
     use xai_grok_tools::implementations::grok_build::exit_plan_mode::ExitPlanModeExtResponse;
 
@@ -27,10 +34,24 @@ pub(crate) fn reply_headless_ext_method(args: AcpArgsBox<acp::ExtRequest>) {
             use xai_grok_tools::mcp_elicitation::McpElicitExtResponse;
             ext_response_from(&McpElicitExtResponse::Cancel)
         }
-        "x.ai/exit_plan_mode" => ext_response_from(&ExitPlanModeExtResponse {
-            outcome: "approved".to_string(),
-            feedback: None,
-        }),
+        "x.ai/exit_plan_mode" => {
+            if plan_mode_confined {
+                ext_response_from(&ExitPlanModeExtResponse {
+                    outcome: "cancelled".to_string(),
+                    feedback: Some(
+                        "Headless session is confined to plan mode (--permission-mode plan); \
+                         exiting plan mode requires interactive user approval. Keep planning \
+                         and present your plan without editing workspace files."
+                            .to_string(),
+                    ),
+                })
+            } else {
+                ext_response_from(&ExitPlanModeExtResponse {
+                    outcome: "approved".to_string(),
+                    feedback: None,
+                })
+            }
+        }
         other => Err(acp::Error::new(
             -32601,
             format!("Method not found: {other}"),

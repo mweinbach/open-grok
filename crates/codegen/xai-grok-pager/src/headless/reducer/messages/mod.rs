@@ -556,6 +556,7 @@ impl Reducer for MessagesReducer {
                 }
             }
             StreamEvent::ToolCall(tc) if tc.backend_web_search => {
+                self.flush_boundary(&mut out);
                 let order = self.take_tool_use_order();
                 self.backend_web_search_calls
                     .insert(tc.tool_call_id.clone(), (order, tc));

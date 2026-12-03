@@ -104,6 +104,13 @@ struct HeadlessEmitter {
     output_closed: bool,
     /// First hard stdout IO error (not a broken pipe), surfaced so the process exits non-zero.
     write_error: Option<std::io::Error>,
+    /// True when headless was launched with `--permission-mode plan`, so
+    /// reverse `x.ai/exit_plan_mode` requests must fail closed instead of
+    /// unilaterally disabling `plan_mode_edit_gate`.
+    plan_mode_confined: bool,
+    /// In-memory output sink used by unit tests to assert exact framed output.
+    #[cfg(test)]
+    captured: Option<Vec<u8>>,
 }
 
 impl HeadlessEmitter {
@@ -120,12 +127,36 @@ impl HeadlessEmitter {
             out: std::io::stdout(),
             output_closed: false,
             write_error: None,
+            plan_mode_confined: false,
+            #[cfg(test)]
+            captured: None,
         }
+    }
+
+    fn set_plan_mode_confined(&mut self, confined: bool) {
+        self.plan_mode_confined = confined;
+    }
+
+    #[cfg(test)]
+    fn new_capturing(format: OutputFormat, parse_structured_output: bool) -> Self {
+        let mut emitter = Self::new(format, parse_structured_output);
+        emitter.captured = Some(Vec::new());
+        emitter
+    }
+
+    #[cfg(test)]
+    fn captured_output(&self) -> String {
+        String::from_utf8_lossy(self.captured.as_deref().unwrap_or(&[])).into_owned()
     }
 
     /// Checked write to stdout: broken pipe latches a clean stop, any other error is latched and returned.
     fn write_out(&mut self, bytes: &[u8], flush: bool) -> std::io::Result<()> {
         if self.output_closed {
+            return Ok(());
+        }
+        #[cfg(test)]
+        if let Some(captured) = self.captured.as_mut() {
+            captured.extend_from_slice(bytes);
             return Ok(());
         }
         use std::io::Write as _;
@@ -919,6 +950,12 @@ pub async fn run_single_turn(
     };
 
     let mut emitter = HeadlessEmitter::new(options.output_format, options.json_schema.is_some());
+    emitter.set_plan_mode_confined(
+        options
+            .permission_mode_flag
+            .as_deref()
+            .is_some_and(|mode| mode.eq_ignore_ascii_case("plan")),
+    );
 
     if options.include_partial_messages
         && options.output_format != OutputFormat::StreamingMessagesJson
@@ -1597,94 +1634,131 @@ pub async fn run_single_turn(
         }
         return Err(error);
     }
-    let outcome: Result<()> = match prompt_result {
-        Some(Ok(resp)) => {
-            let stop_reason = stop_reason_wire(resp.stop_reason);
-            emitter.set_structured_output_from_meta(resp.meta.as_ref());
-            emitter.set_usage_from_meta(resp.meta.as_ref());
-            // Prefer the response `_meta` ids, falling back to the typed session id rather than "".
-            let sid = resp
-                .meta
-                .as_ref()
-                .and_then(|m| m.get("sessionId"))
-                .and_then(|v| v.as_str())
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| session_id.0.as_ref());
-            let rid = match resp
-                .meta
-                .as_ref()
-                .and_then(|m| m.get("requestId"))
-                .and_then(|v| v.as_str())
-                .filter(|s| !s.is_empty())
-            {
-                Some(r) => r,
-                None => {
-                    tracing::warn!(
-                        "headless: prompt response carried no requestId; emitting an empty requestId"
-                    );
-                    ""
-                }
-            };
-            let is_max_turns = resp
-                .meta
-                .as_ref()
-                .and_then(|m| m.get("cancellationCategory"))
-                .and_then(|v| v.as_str())
-                == Some("max_turns_reached");
-            if is_max_turns {
-                emitter.on_max_turns();
-                emitter.on_end(&stop_reason, sid, rid);
-                Err(anyhow::anyhow!("max turns reached"))
-            } else {
-                emitter.on_end(&stop_reason, sid, rid);
-                Ok(())
-            }
-        }
-        Some(Err(err)) => {
-            let msg = if i32::from(err.code) == RATE_LIMITED_ERROR_CODE {
-                let detail = err.data.as_ref().and_then(error_detail_from_data);
-                crate::app::sanitize_user_error(&format_rate_limited_user_message(
-                    detail.as_deref(),
-                    is_api_key_auth,
-                ))
-            } else {
-                err.to_string()
-            };
-            if let Some(usage) = xai_grok_shell::sampling::error::prompt_usage_from_error(&err) {
-                match serde_json::to_value(&usage) {
-                    Ok(v) => emitter.usage = Some(v),
-                    Err(e) => {
+    finalize_headless_run(
+        prompt_result,
+        options.memory_flush,
+        options.yolo,
+        is_api_key_auth,
+        &acp_tx,
+        &mut acp_rx,
+        &session_id,
+        &mut emitter,
+    )
+    .await
+}
+
+/// Complete a headless run: process the prompt result, run any requested
+/// `--memory-flush` **before** emitting the terminal `end` / `result` frame,
+/// and ensure `--resume --memory-flush` (where `prompt_result` is `None`)
+/// always emits a valid terminal `on_end` frame.
+#[allow(clippy::too_many_arguments)]
+async fn finalize_headless_run(
+    prompt_result: Option<xai_acp_lib::AcpResult<acp::PromptResponse>>,
+    memory_flush: bool,
+    yolo: bool,
+    is_api_key_auth: bool,
+    acp_tx: &AcpAgentTx,
+    acp_rx: &mut AcpClientRx,
+    session_id: &acp::SessionId,
+    emitter: &mut HeadlessEmitter,
+) -> Result<()> {
+    let (mut outcome, mut pending_end): (Result<()>, Option<(String, String, String)>) =
+        match prompt_result {
+            Some(Ok(resp)) => {
+                let stop_reason = stop_reason_wire(resp.stop_reason);
+                emitter.set_structured_output_from_meta(resp.meta.as_ref());
+                emitter.set_usage_from_meta(resp.meta.as_ref());
+                // Prefer the response `_meta` ids, falling back to the typed session id rather than "".
+                let sid = resp
+                    .meta
+                    .as_ref()
+                    .and_then(|m| m.get("sessionId"))
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| session_id.0.as_ref())
+                    .to_owned();
+                let rid = match resp
+                    .meta
+                    .as_ref()
+                    .and_then(|m| m.get("requestId"))
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                {
+                    Some(r) => r.to_owned(),
+                    None => {
                         tracing::warn!(
-                            error = %e,
-                            "headless: failed to serialize prompt-error usage; spend fields dropped"
-                        )
+                            "headless: prompt response carried no requestId; emitting an empty requestId"
+                        );
+                        String::new()
+                    }
+                };
+                let is_max_turns = resp
+                    .meta
+                    .as_ref()
+                    .and_then(|m| m.get("cancellationCategory"))
+                    .and_then(|v| v.as_str())
+                    == Some("max_turns_reached");
+                if is_max_turns {
+                    emitter.on_max_turns();
+                    emitter.on_end(&stop_reason, &sid, &rid);
+                    (Err(anyhow::anyhow!("max turns reached")), None)
+                } else {
+                    (Ok(()), Some((stop_reason, sid, rid)))
+                }
+            }
+            Some(Err(err)) => {
+                let msg = if i32::from(err.code) == RATE_LIMITED_ERROR_CODE {
+                    let detail = err.data.as_ref().and_then(error_detail_from_data);
+                    crate::app::sanitize_user_error(&format_rate_limited_user_message(
+                        detail.as_deref(),
+                        is_api_key_auth,
+                    ))
+                } else {
+                    err.to_string()
+                };
+                if let Some(usage) = xai_grok_shell::sampling::error::prompt_usage_from_error(&err)
+                {
+                    match serde_json::to_value(&usage) {
+                        Ok(v) => emitter.usage = Some(v),
+                        Err(e) => {
+                            tracing::warn!(
+                                error = %e,
+                                "headless: failed to serialize prompt-error usage; spend fields dropped"
+                            )
+                        }
                     }
                 }
+                let stop_reason_override =
+                    (xai_grok_shell::sampling::error::stop_reason_for_turn_error(&err)
+                        == "MaxTokens")
+                        .then_some("max_tokens");
+                emitter.on_error(&msg, stop_reason_override);
+                (Err(anyhow::anyhow!("{msg}")), None)
             }
-            let stop_reason_override =
-                (xai_grok_shell::sampling::error::stop_reason_for_turn_error(&err) == "MaxTokens")
-                    .then_some("max_tokens");
-            emitter.on_error(&msg, stop_reason_override);
-            Err(anyhow::anyhow!("{msg}"))
-        }
-        None => Ok(()),
-    };
+            None => (
+                Ok(()),
+                Some((
+                    "end_turn".to_string(),
+                    session_id.0.to_string(),
+                    String::new(),
+                )),
+            ),
+        };
 
-    if options.memory_flush
-        && outcome.is_ok()
-        && let Err(error) = run_headless_memory_flush(
-            &acp_tx,
-            &mut acp_rx,
-            &session_id,
-            &mut emitter,
-            options.yolo,
-        )
-        .await
-    {
-        if let Some(err) = emitter.take_output_error() {
-            return Err(anyhow::Error::new(err).context("headless: stdout write failed"));
+    // Run `--memory-flush` strictly BEFORE emitting `on_end` so `memory_flush_*`
+    // lifecycle events always precede the terminal `end`/`result` line.
+    if memory_flush && outcome.is_ok() {
+        if let Err(error) =
+            run_headless_memory_flush(acp_tx, acp_rx, session_id, emitter, yolo).await
+        {
+            pending_end = None;
+            emitter.on_error(&error.to_string(), None);
+            outcome = Err(error);
         }
-        return Err(error);
+    }
+
+    if let Some((stop_reason, sid, rid)) = pending_end {
+        emitter.on_end(&stop_reason, &sid, &rid);
     }
 
     // A hard stdout write error outranks the normal outcome: output is dead, so exit non-zero.
@@ -2255,7 +2329,9 @@ fn handle_headless_acp_message(
                 )))
                 .ok();
         }
-        AcpClientMessageBox::ExtMethod(args) => reply_headless_ext_method(args),
+        AcpClientMessageBox::ExtMethod(args) => {
+            reply_headless_ext_method(args, emitter.plan_mode_confined)
+        }
         _ => {}
     }
 }

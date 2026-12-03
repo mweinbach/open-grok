@@ -20,6 +20,7 @@ impl MessagesReducer {
         tc: ToolCallEvent,
         u: ToolCallUpdateEvent,
     ) {
+        self.flush_boundary(out);
         let failed = u.status == Some(acp::ToolCallStatus::Failed);
         let (query, hits) = parse_web_search(&u.raw_output);
         let has_hits = hits.as_array().is_some_and(|a| !a.is_empty());
