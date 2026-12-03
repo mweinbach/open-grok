@@ -63,16 +63,28 @@ impl HunkTrackerActor {
         prompt_index: usize,
         previous_content: Option<String>,
     ) {
+        let path = self.normalize_tracked_path(&path, true);
         let source = HunkSource::AgentEdit { prompt_index };
 
-        // Classify current content into FileContentState (single classification, cloned for file_states)
-        let current_state = classify_string(content.clone());
+        // Classify current content into FileContentState (single classification, cloned for file_states).
+        // When an agent tool deletes a file (e.g. `apply_patch` Delete or Move source),
+        // `FileWritten` carries an empty string while the file no longer exists on disk:
+        // classify that as `FileContentState::Missing` rather than `Full("")`.
+        let current_state = if content.is_empty()
+            && std::fs::symlink_metadata(&path)
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+        {
+            missing_content()
+        } else {
+            classify_string(content)
+        };
         let current_state_for_hunks = current_state.clone(); // Used by recompute_hunks below
 
         // Binary or TooLarge content: still track as an agent file (so
         // `get_all_tracked_paths` reports it for worktree replication)
         // but skip hunk computation — we don't diff these.
-        if !current_state.is_diffable() {
+        // (`Missing` IS diffable against a `Full` baseline to produce a deletion hunk.)
+        if !current_state.is_diffable() && !matches!(current_state, FileContentState::Missing) {
             if !self.file_states.contains_key(&path) {
                 // For new files, establish baseline from git or previous_content
                 // Preserve previous_content when supplied (don't throw away available baseline)
@@ -150,6 +162,7 @@ impl HunkTrackerActor {
 
     /// Handle a file change notification from fs_notify.
     pub(super) async fn handle_file_change(&mut self, path: PathBuf) {
+        let path = self.normalize_tracked_path(&path, false);
         self.process_file_change(path, None).await;
     }
 
@@ -160,6 +173,10 @@ impl HunkTrackerActor {
         if paths.is_empty() {
             return;
         }
+        let paths: Vec<PathBuf> = paths
+            .into_iter()
+            .map(|p| self.normalize_tracked_path(&p, false))
+            .collect();
 
         // Collect paths that need baseline reads:
         // - Untracked paths (need initial baseline)
@@ -350,6 +367,7 @@ impl HunkTrackerActor {
     /// # Arguments
     /// * `path` - Absolute path to the deleted file
     pub(super) async fn handle_file_deleted(&mut self, path: PathBuf) {
+        let path = self.normalize_tracked_path(&path, false);
         if !self.file_states.contains_key(&path) {
             // File not tracked by hunk tracker.
             // In AgentOnly mode, skip untracked files (same as handle_file_change).
@@ -420,7 +438,13 @@ impl HunkTrackerActor {
 
     /// Reset baseline for a file (typically after commit).
     pub(super) fn reset_baseline(&mut self, path: &Path) {
-        if let Some(state) = self.file_states.get_mut(path) {
+        let normalized = self.normalize_tracked_path(path, false);
+        let key = if self.file_states.contains_key(&normalized) {
+            normalized
+        } else {
+            self.normalize_tracked_path(path, true)
+        };
+        if let Some(state) = self.file_states.get_mut(&key) {
             // Update baseline to current content
             state.baseline = state.current_content.clone();
             state.baseline_accepted = false;

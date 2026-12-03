@@ -591,14 +591,9 @@ impl xai_tool_runtime::Tool for ApplyPatchTool {
                                 e.to_string(),
                             )
                         })?;
-                    fs.delete_file(source_path).await.map_err(|e| {
-                        xai_tool_runtime::ToolError::execution(
-                            xai_tool_protocol::ToolId::new("apply_patch").expect("valid"),
-                            e.to_string(),
-                        )
-                    })?;
-
-                    // Notify destination (new file at new location).
+                    // Notify destination immediately after writing it so that if deleting
+                    // `source_path` fails, `dest_path` is still attributed as an agent write
+                    // rather than orphaned as an `External` edit.
                     notification_handle.send_file_written(FileWritten {
                         tool_call_id: tool_call_id.clone(),
                         absolute_path: dest_path.clone(),
@@ -606,6 +601,14 @@ impl xai_tool_runtime::Tool for ApplyPatchTool {
                         previous_content: None,
                         is_new_file: true,
                     });
+
+                    fs.delete_file(source_path).await.map_err(|e| {
+                        xai_tool_runtime::ToolError::execution(
+                            xai_tool_protocol::ToolId::new("apply_patch").expect("valid"),
+                            e.to_string(),
+                        )
+                    })?;
+
                     // Notify source (deleted).
                     notification_handle.send_file_written(FileWritten {
                         tool_call_id: tool_call_id.clone(),
@@ -1259,5 +1262,79 @@ mod tests {
             }
             other => panic!("Expected EmptyPatch, got: {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn inv_sec_19_move_emits_dest_file_written_even_if_source_delete_fails() {
+        use crate::computer::types::{AsyncFileSystem, ComputerError};
+        use crate::notification::types::ToolNotification;
+
+        struct FailDeleteFs;
+
+        #[async_trait::async_trait]
+        impl AsyncFileSystem for FailDeleteFs {
+            async fn read_file(&self, path: &std::path::Path) -> Result<Vec<u8>, ComputerError> {
+                LocalFs.read_file(path).await
+            }
+
+            async fn write_file(
+                &self,
+                path: &std::path::Path,
+                data: &[u8],
+            ) -> Result<(), ComputerError> {
+                LocalFs.write_file(path, data).await
+            }
+
+            async fn delete_file(&self, path: &std::path::Path) -> Result<(), ComputerError> {
+                Err(ComputerError::IOError(
+                    format!("simulated delete failure for {}", path.display()),
+                    Some(std::io::ErrorKind::PermissionDenied),
+                ))
+            }
+
+            async fn file_exists(&self, path: &std::path::Path) -> Result<bool, ComputerError> {
+                LocalFs.file_exists(path).await
+            }
+        }
+
+        let tmp = TempDir::new().unwrap();
+        let src = tmp.path().join("src.txt");
+        let dst = tmp.path().join("dst.txt");
+        std::fs::write(&src, "hello\n").unwrap();
+
+        let (notif_handle, mut notif_rx) = ToolNotificationHandle::channel();
+        let mut resources = Resources::new();
+        resources.insert(Cwd(tmp.path().to_path_buf()));
+        resources.insert(FileSystem(Arc::new(FailDeleteFs)));
+        resources.insert(NotificationHandle(notif_handle));
+        let shared = resources.into_shared();
+
+        let patch =
+            wrap_patch("*** Update File: src.txt\n*** Move to: dst.txt\n@@\n-hello\n+moved");
+        let err =
+            xai_tool_runtime::Tool::run(&ApplyPatchTool, test_ctx(shared), make_input(&patch))
+                .await
+                .expect_err("move must return error when delete_file fails");
+        assert!(
+            err.to_string().contains("simulated delete failure"),
+            "unexpected error: {err}"
+        );
+
+        // Destination was written on disk AND its FileWritten notification must have been emitted
+        // before delete_file failed, preventing hunk tracker from classifying dst.txt as External.
+        assert_eq!(std::fs::read_to_string(&dst).unwrap(), "moved\n");
+        let mut saw_dst_written = false;
+        while let Ok(notif) = notif_rx.try_recv() {
+            if let ToolNotification::FileWritten(fw) = notif
+                && fw.absolute_path == dst
+            {
+                assert_eq!(fw.content, "moved\n");
+                saw_dst_written = true;
+            }
+        }
+        assert!(
+            saw_dst_written,
+            "expected FileWritten notification for destination before source delete failure"
+        );
     }
 }

@@ -174,6 +174,22 @@ impl HunkTrackerActor {
             let exact_match = old_hunks.iter().find(|o| hunks_match_content(o, new_hunk));
 
             match exact_match {
+                Some(old_hunk) if old_hunk.source != new_hunk.source => {
+                    // Attribution changed (e.g. `fs_notify` raced ahead of
+                    // `record_agent_write` and initially emitted `External`, then
+                    // the late `FileWritten` reconciled it to `AgentEdit`).
+                    // Supersede the stale hunk and emit the reconciled hunk so
+                    // downstream UI and LOC subscribers update attribution cleanly.
+                    self.send_event(HunkEvent::HunkRemoved {
+                        path: path.to_path_buf(),
+                        hunk_id: old_hunk.id.clone(),
+                        reason: HunkRemovalReason::Superseded,
+                    });
+                    self.send_event(HunkEvent::HunkAdded {
+                        path: path.to_path_buf(),
+                        hunk: new_hunk.clone(),
+                    });
+                }
                 Some(old_hunk) if hunk_moved(old_hunk, new_hunk) => {
                     self.send_event(HunkEvent::HunkMoved {
                         path: path.to_path_buf(),
@@ -182,7 +198,7 @@ impl HunkTrackerActor {
                     });
                 }
                 Some(_) => {
-                    // Same content, same position - no event needed
+                    // Same content, same position, same source - no event needed
                 }
                 None => {
                     // No exact match - check if there's any overlap

@@ -6068,3 +6068,140 @@ async fn writes_after_remount_keep_agent_attribution_and_new_root() {
     );
     cancellation.cancel();
 }
+
+#[tokio::test]
+async fn inv_sec_19_late_record_agent_write_reconciles_fs_notify_external_event() {
+    use crate::{HunkRemovalReason, HunkSource};
+
+    let mut harness = TestHarness::with_mode(TrackingMode::AllDirty);
+    harness.write_baseline("race.rs", "line 1\nline 2\n");
+
+    let abs_path = harness.abs_path("race.rs");
+    let new_content = "line 1\nline 2 agent\n";
+    std::fs::write(&abs_path, new_content).unwrap();
+
+    // Simulate fs_notify arriving BEFORE record_agent_write (Trace 19A).
+    harness.handle.handle_file_change(abs_path.clone());
+    harness.settle().await;
+    let initial_events = harness.drain_events();
+    let initial_added = initial_events.iter().find_map(|ev| match ev {
+        HunkEvent::HunkAdded { hunk, .. } => Some(hunk.clone()),
+        _ => None,
+    });
+    let initial_hunk = initial_added.expect("fs_notify should emit initial HunkAdded");
+    assert_eq!(initial_hunk.source, HunkSource::External);
+
+    // Late FileWritten / record_agent_write arrives with identical content.
+    harness
+        .handle
+        .record_agent_write(abs_path.clone(), new_content.to_string(), 3, None);
+    harness.settle().await;
+    let reconcile_events = harness.drain_events();
+
+    let removed_superseded = reconcile_events.iter().any(|ev| {
+        matches!(
+            ev,
+            HunkEvent::HunkRemoved {
+                hunk_id,
+                reason: HunkRemovalReason::Superseded,
+                ..
+            } if *hunk_id == initial_hunk.id
+        )
+    });
+    let added_agent = reconcile_events.iter().any(|ev| {
+        matches!(
+            ev,
+            HunkEvent::HunkAdded { hunk, .. }
+                if hunk.source == HunkSource::AgentEdit { prompt_index: 3 }
+        )
+    });
+    assert!(
+        removed_superseded && added_agent,
+        "late record_agent_write must supersede External hunk and emit AgentEdit HunkAdded, got: {reconcile_events:?}"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn inv_sec_19_symlink_and_canonical_paths_share_single_agent_state() {
+    use crate::HunkSource;
+
+    let temp = tempfile::tempdir().unwrap();
+    let real_dir = temp.path().join("real_ws");
+    let link_dir = temp.path().join("link_ws");
+    std::fs::create_dir_all(&real_dir).unwrap();
+    std::os::unix::fs::symlink(&real_dir, &link_dir).unwrap();
+
+    let real_file = real_dir.join("mod.rs");
+    let link_file = link_dir.join("mod.rs");
+    std::fs::write(&real_file, "fn a() {}\n").unwrap();
+
+    // Actor working_dir uses the symlink alias (just like macOS /var -> /private/var).
+    let mut actor = direct_actor(&link_dir, TrackingMode::AllDirty);
+    actor.git_repo_state = super::state::GitRepoState::NotARepo;
+
+    let updated = "fn a() { 1 }\n";
+    std::fs::write(&real_file, updated).unwrap();
+
+    // Agent writes via symlinked path; fs_notify reports canonical real path (Trace 19C).
+    actor
+        .record_agent_write(
+            link_file.clone(),
+            updated.to_string(),
+            2,
+            Some("fn a() {}\n".into()),
+        )
+        .await;
+    let canonical_real_file = dunce::canonicalize(&real_file).unwrap();
+    actor.handle_file_change(canonical_real_file.clone()).await;
+
+    assert_eq!(
+        actor.file_states.len(),
+        1,
+        "symlink alias and canonical path must map to one file_states entry, got keys: {:?}",
+        actor.file_states.keys().collect::<Vec<_>>()
+    );
+    let state = actor.file_states.values().next().unwrap();
+    assert!(state.is_agent_file);
+    assert!(
+        !state.hunks.is_empty()
+            && state
+                .hunks
+                .iter()
+                .all(|h| h.source == HunkSource::AgentEdit { prompt_index: 2 }),
+        "canonical fs_notify must not create duplicate External entry: {:?}",
+        state.hunks
+    );
+}
+
+#[tokio::test]
+async fn inv_sec_19_deleted_file_record_agent_write_sets_missing_state() {
+    use crate::HunkSource;
+
+    let mut harness = TestHarness::new();
+    harness.write_baseline("gone.rs", "fn gone() {}\n");
+
+    let abs_path = harness.abs_path("gone.rs");
+    std::fs::remove_file(&abs_path).unwrap();
+
+    // Simulates apply_patch Delete emitting FileWritten { content: "" } after removing file.
+    harness.handle.record_agent_write(
+        abs_path.clone(),
+        String::new(),
+        4,
+        Some("fn gone() {}\n".into()),
+    );
+    harness.settle().await;
+
+    let data = harness.get_file_hunk_data("gone.rs").await;
+    assert_eq!(
+        data.current.status,
+        crate::types::FileContentStatus::Missing,
+        "deleted file must be tracked as Missing, not Full(\"\")"
+    );
+    assert_eq!(data.hunks.len(), 1);
+    assert_eq!(
+        data.hunks[0].source,
+        HunkSource::AgentEdit { prompt_index: 4 }
+    );
+}

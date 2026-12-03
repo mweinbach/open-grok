@@ -23,8 +23,13 @@ impl HunkTrackerActor {
 
     /// Get hunks for a specific path.
     pub(super) fn get_hunks_for_path(&self, path: &Path) -> Vec<Arc<Hunk>> {
+        let normalized = self.normalize_tracked_path(path, false);
         self.file_states
-            .get(path)
+            .get(&normalized)
+            .or_else(|| {
+                let followed = self.normalize_tracked_path(path, true);
+                self.file_states.get(&followed)
+            })
             .map(|state| state.hunks.clone())
             .unwrap_or_default()
     }
@@ -35,8 +40,13 @@ impl HunkTrackerActor {
     /// baseline and current content, plus legacy Option<String> fields for
     /// backward compatibility.
     pub(super) fn get_file_hunk_data(&self, path: &Path) -> FileHunkData {
+        let normalized = self.normalize_tracked_path(path, false);
         self.file_states
-            .get(path)
+            .get(&normalized)
+            .or_else(|| {
+                let followed = self.normalize_tracked_path(path, true);
+                self.file_states.get(&followed)
+            })
             .map(|state| {
                 // Extract text content for patching (only Full states)
                 let baseline_text = state.baseline.as_str();

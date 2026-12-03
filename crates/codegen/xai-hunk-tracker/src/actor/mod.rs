@@ -158,6 +158,59 @@ impl HunkTrackerActor {
         }
     }
 
+    /// Canonicalize a path (or its nearest existing ancestor if the leaf does not
+    /// exist). When `follow_leaf_symlink` is `false` and the leaf itself is a
+    /// symlink, only its parent directory is canonicalized so git-tracked leaf
+    /// symlinks continue to be detected as `FileContentState::Symlink`.
+    fn canonicalize_or_ancestor(path: &std::path::Path, follow_leaf_symlink: bool) -> PathBuf {
+        if !follow_leaf_symlink
+            && std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_symlink())
+            && let (Some(parent), Some(file_name)) = (path.parent(), path.file_name())
+        {
+            return Self::canonicalize_or_ancestor(parent, true).join(file_name);
+        }
+
+        if let Ok(canon) = dunce::canonicalize(path) {
+            return canon;
+        }
+
+        let mut missing_suffix = Vec::new();
+        let mut cursor = path;
+        while let Some(name) = cursor.file_name() {
+            missing_suffix.push(name.to_os_string());
+            let Some(parent) = cursor.parent() else {
+                break;
+            };
+            if let Ok(canon_parent) = dunce::canonicalize(parent) {
+                let mut resolved = canon_parent;
+                for part in missing_suffix.into_iter().rev() {
+                    resolved.push(part);
+                }
+                return resolved;
+            }
+            cursor = parent;
+        }
+
+        path.to_path_buf()
+    }
+
+    /// Normalize a tracked path key so symlink aliases (e.g. macOS `/var` vs
+    /// `/private/var`, or symlinked workspace directories) map to one consistent
+    /// `file_states` key anchored to `self.working_dir` when inside it.
+    pub(super) fn normalize_tracked_path(
+        &self,
+        path: &std::path::Path,
+        follow_leaf_symlink: bool,
+    ) -> PathBuf {
+        let canon = Self::canonicalize_or_ancestor(path, follow_leaf_symlink);
+        let canon_wd = Self::canonicalize_or_ancestor(&self.working_dir, true);
+        if let Ok(rel) = canon.strip_prefix(&canon_wd) {
+            self.working_dir.join(rel)
+        } else {
+            canon
+        }
+    }
+
     /// Construct an actor with its initial state. The single construction
     /// site shared by [`spawn`](Self::spawn) and tests, so tests exercise
     /// exactly the state production starts from.
@@ -261,7 +314,8 @@ impl HunkTrackerActor {
 
         if batch.refresh_all {
             let mut already_processed = std::collections::HashSet::new();
-            for (path, action) in batch.file_actions {
+            for (raw_path, action) in batch.file_actions {
+                let path = self.normalize_tracked_path(&raw_path, false);
                 match action {
                     CoalescedPathAction::Changed | CoalescedPathAction::DeletedThenChanged => {
                         if !self.file_states.contains_key(&path) {
@@ -379,7 +433,13 @@ impl HunkTrackerActor {
                 action,
                 reply,
             } => {
-                let affected = self.apply_file_action(&path, action).await;
+                let normalized = self.normalize_tracked_path(&path, false);
+                let key = if self.file_states.contains_key(&normalized) {
+                    normalized
+                } else {
+                    self.normalize_tracked_path(&path, true)
+                };
+                let affected = self.apply_file_action(&key, action).await;
                 if reply.send(affected).is_err() {
                     debug!("FileAction reply channel dropped");
                 }
