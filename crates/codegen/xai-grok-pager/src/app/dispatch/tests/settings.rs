@@ -365,6 +365,8 @@ fn model_switch_pending_resets_correctly_across_success_and_failure() {
     dispatch(
         Action::TaskComplete(TaskResult::SwitchModelComplete {
             agent_id: id,
+            session_id: None,
+            request_id: 0,
             model_id: model_a,
             effort: None,
             service_tier: None,
@@ -386,6 +388,8 @@ fn model_switch_pending_resets_correctly_across_success_and_failure() {
     dispatch(
         Action::TaskComplete(TaskResult::SwitchModelComplete {
             agent_id: id,
+            session_id: None,
+            request_id: 0,
             model_id: model_b,
             effort: None,
             service_tier: None,

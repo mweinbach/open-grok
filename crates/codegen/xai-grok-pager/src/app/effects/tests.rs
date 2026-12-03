@@ -3066,3 +3066,31 @@ async fn persist_setting_deepseek_web_search_source_round_trips_without_kimi_ble
         "xai"
     );
 }
+
+#[tokio::test]
+async fn model_switch_ticket_serializes_same_session_fifo() {
+    let sid = acp::SessionId::new("inv-ui-02-fifo-session");
+    let (ticket1, gen1) = model_switch_ticket(&sid);
+    let (mut ticket2, gen2) = model_switch_ticket(&sid);
+    assert!(gen2 > gen1);
+    assert!(!is_latest_model_switch_generation(&sid, gen1));
+    assert!(is_latest_model_switch_generation(&sid, gen2));
+
+    let entered_second = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let entered_second_task = entered_second.clone();
+    let second_task = tokio::spawn(async move {
+        ticket2.wait_turn().await;
+        entered_second_task.store(true, std::sync::atomic::Ordering::SeqCst);
+        drop(ticket2);
+    });
+
+    tokio::task::yield_now().await;
+    assert!(
+        !entered_second.load(std::sync::atomic::Ordering::SeqCst),
+        "second SwitchModel for the same session must wait until first ticket drops"
+    );
+
+    drop(ticket1);
+    second_task.await.unwrap();
+    assert!(entered_second.load(std::sync::atomic::Ordering::SeqCst));
+}

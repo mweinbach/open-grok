@@ -1876,6 +1876,8 @@ mod resume_queue_tests {
         let switched = dispatch(
             Action::TaskComplete(TaskResult::SwitchModelComplete {
                 agent_id: id,
+                session_id: None,
+                request_id: 0,
                 model_id,
                 effort: None,
                 service_tier: None,

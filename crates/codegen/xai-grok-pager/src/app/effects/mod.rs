@@ -330,6 +330,56 @@ pub(crate) fn is_latest_setting_persist_generation(key: &'static str, generation
     latest.get(key).copied() == Some(generation)
 }
 
+static MODEL_SWITCH_LATEST_GEN: LazyLock<Mutex<std::collections::HashMap<String, u64>>> =
+    LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
+static NEXT_MODEL_SWITCH_GEN: AtomicU64 = AtomicU64::new(1);
+
+/// Mint and record a monotonic model-switch generation for `session_id` so
+/// stale completions cannot clear `model_switch_pending`, overwrite newer
+/// models, or prematurely drain held prompts.
+pub(crate) fn next_model_switch_generation(session_id: &acp::SessionId) -> u64 {
+    let generation = NEXT_MODEL_SWITCH_GEN.fetch_add(1, Ordering::Relaxed);
+    {
+        let mut latest = MODEL_SWITCH_LATEST_GEN
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        latest.insert(session_id.0.to_string(), generation);
+    }
+    generation
+}
+
+/// Whether `request_id` is still the latest model-switch generation for `session_id`.
+pub(crate) fn is_latest_model_switch_generation(
+    session_id: &acp::SessionId,
+    request_id: u64,
+) -> bool {
+    let latest = MODEL_SWITCH_LATEST_GEN
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    latest.get(session_id.0.as_ref()).copied() == Some(request_id)
+}
+
+/// Admit `Effect::SwitchModel` RPCs synchronously in FIFO order per session and
+/// mint a monotonic generation token.
+fn model_switch_ticket(session_id: &acp::SessionId) -> (KimiMutationTicket, u64) {
+    static QUEUES: LazyLock<
+        Mutex<std::collections::HashMap<String, std::sync::Weak<KimiMutationQueueInner>>>,
+    > = LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
+    let mut queues = QUEUES.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    queues.retain(|_, queue| queue.strong_count() > 0);
+    let key = session_id.0.to_string();
+    let inner = queues
+        .get(&key)
+        .and_then(std::sync::Weak::upgrade)
+        .unwrap_or_else(|| {
+            let queue = KimiMutationQueue::new();
+            queues.insert(key, Arc::downgrade(&queue.inner));
+            queue.inner
+        });
+    let request_id = next_model_switch_generation(session_id);
+    (KimiMutationQueue { inner }.enqueue(), request_id)
+}
+
 fn latest_kimi_key_transport_token(endpoint: KimiApiEndpoint) -> &'static AtomicU64 {
     match endpoint {
         KimiApiEndpoint::Platform => &LATEST_KIMI_PLATFORM_KEY,
@@ -5346,8 +5396,11 @@ pub(crate) fn execute(
             prev_model_id,
         } => {
             let tx = acp_tx.clone();
+            let (mut ticket, request_id) = model_switch_ticket(&session_id);
             tasks
                 .spawn(async move {
+                    ticket.wait_turn().await;
+                    let _ticket = ticket;
                     use xai_grok_shell::sampling::types::{
                         REASONING_EFFORT_META_KEY, SERVICE_TIER_META_KEY,
                         reasoning_effort_meta_value, service_tier_meta_value,
@@ -5366,8 +5419,9 @@ pub(crate) fn execute(
                         );
                     }
                     let meta = (!meta.is_empty()).then_some(meta);
-                    let req = acp::SetSessionModelRequest::new(session_id, model_id.clone())
-                        .meta(meta);
+                    let req =
+                        acp::SetSessionModelRequest::new(session_id.clone(), model_id.clone())
+                            .meta(meta);
                     let result = acp_send(req, &tx)
                         .await
                         .map(|_| ())
@@ -5386,6 +5440,8 @@ pub(crate) fn execute(
                         });
                     TaskResult::SwitchModelComplete {
                         agent_id,
+                        session_id: Some(session_id),
+                        request_id,
                         model_id,
                         effort,
                         service_tier,

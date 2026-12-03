@@ -3630,6 +3630,13 @@ pub enum TaskResult {
     /// Model switch completed (effort, if any, was applied in the same request).
     SwitchModelComplete {
         agent_id: AgentId,
+        /// Originating session id for staleness verification (`None` for
+        /// untagged synthetic tests).
+        session_id: Option<acp::SessionId>,
+        /// Monotonic per-session switch generation (`0` for untagged synthetic
+        /// tests). Stale completions must not clear `model_switch_pending`,
+        /// overwrite `models.current`, or drain held prompts.
+        request_id: u64,
         model_id: acp::ModelId,
         effort: Option<ReasoningEffort>,
         /// See [`Action::SwitchModel::service_tier`].

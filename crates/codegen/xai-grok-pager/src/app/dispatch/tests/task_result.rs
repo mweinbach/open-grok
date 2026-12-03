@@ -36,6 +36,8 @@ fn pending_perplexity_reload_holds_a_session_that_switches_into_kimi() {
 
     let _ = dispatch(
         Action::TaskComplete(TaskResult::SwitchModelComplete {
+            session_id: None,
+            request_id: 0,
             agent_id,
             model_id: kimi_id,
             effort: None,
@@ -75,6 +77,8 @@ fn pending_perplexity_reload_releases_a_session_that_switches_out_of_kimi() {
 
     let _ = dispatch(
         Action::TaskComplete(TaskResult::SwitchModelComplete {
+            session_id: None,
+            request_id: 0,
             agent_id,
             model_id: codex_id,
             effort: None,
@@ -823,6 +827,8 @@ fn failed_correction_after_cancelled_late_kimi_rebind_keeps_queue_fail_closed() 
 
     let effects = dispatch(
         Action::TaskComplete(TaskResult::SwitchModelComplete {
+            session_id: None,
+            request_id: 0,
             agent_id,
             model_id: grok_id,
             effort: None,
@@ -1851,6 +1857,8 @@ fn switch_model_complete_success_updates_model_and_pushes_message() {
 
     let effects = dispatch(
         Action::TaskComplete(TaskResult::SwitchModelComplete {
+            session_id: None,
+            request_id: 0,
             agent_id: id,
             model_id: model_id.clone(),
             effort: None,
@@ -1909,6 +1917,8 @@ fn successful_model_switch_updates_provider_and_round_trips_xai_access_state() {
 
     let codex_effects = dispatch(
         Action::TaskComplete(TaskResult::SwitchModelComplete {
+            session_id: None,
+            request_id: 0,
             agent_id: id,
             model_id: codex_model,
             effort: None,
@@ -1937,6 +1947,8 @@ fn successful_model_switch_updates_provider_and_round_trips_xai_access_state() {
         .model_switch_pending = true;
     let xai_effects = dispatch(
         Action::TaskComplete(TaskResult::SwitchModelComplete {
+            session_id: None,
+            request_id: 0,
             agent_id: id,
             model_id: xai_model,
             effort: None,
@@ -2077,6 +2089,8 @@ fn switch_model_complete_skips_message_and_persist_when_unchanged() {
     let before = app.agents[&id].scrollback.len();
     let effects = dispatch(
         Action::TaskComplete(TaskResult::SwitchModelComplete {
+            session_id: None,
+            request_id: 0,
             agent_id: id,
             model_id: model_id.clone(),
             effort: None,
@@ -2132,6 +2146,8 @@ fn switch_model_complete_persists_resolved_effort_from_catalog_meta() {
 
     let effects = dispatch(
         Action::TaskComplete(TaskResult::SwitchModelComplete {
+            session_id: None,
+            request_id: 0,
             agent_id: id,
             model_id: model_id.clone(),
             effort: None, // user typed `/model Blackbox 4.7` with no effort
@@ -2199,6 +2215,8 @@ fn switch_to_non_reasoning_model_clears_persisted_effort() {
 
     let effects = dispatch(
         Action::TaskComplete(TaskResult::SwitchModelComplete {
+            session_id: None,
+            request_id: 0,
             agent_id: id,
             model_id: model_id.clone(),
             effort: None,
@@ -2244,6 +2262,8 @@ fn switch_model_complete_failure_pushes_error_and_clears_pending() {
 
     let effects = dispatch(
         Action::TaskComplete(TaskResult::SwitchModelComplete {
+            session_id: None,
+            request_id: 0,
             agent_id: id,
             model_id,
             effort: None,
@@ -2285,6 +2305,8 @@ fn switch_model_incompatible_agent_shows_question_modal() {
     };
     let effects = dispatch(
         Action::TaskComplete(TaskResult::SwitchModelComplete {
+            session_id: None,
+            request_id: 0,
             agent_id: id,
             model_id,
             effort: None,
@@ -2349,6 +2371,8 @@ fn incompatible_agent_rollback_restores_previous_model() {
     };
     dispatch(
         Action::TaskComplete(TaskResult::SwitchModelComplete {
+            session_id: None,
+            request_id: 0,
             agent_id: id,
             model_id: new_model,
             effort: None,
@@ -2396,6 +2420,8 @@ fn incompatible_agent_closes_active_modal() {
     };
     dispatch(
         Action::TaskComplete(TaskResult::SwitchModelComplete {
+            session_id: None,
+            request_id: 0,
             agent_id: id,
             model_id,
             effort: None,
@@ -2446,6 +2472,8 @@ fn same_agent_type_switch_no_modal() {
     // Shell returns Ok (same agent type, no mismatch).
     let effects = dispatch(
         Action::TaskComplete(TaskResult::SwitchModelComplete {
+            session_id: None,
+            request_id: 0,
             agent_id: id,
             model_id: model_b.clone(),
             effort: None,
@@ -2491,6 +2519,8 @@ fn switch_model_pending_lifecycle() {
     // TaskResult clears pending.
     dispatch(
         Action::TaskComplete(TaskResult::SwitchModelComplete {
+            session_id: None,
+            request_id: 0,
             agent_id: id,
             model_id,
             effort: None,

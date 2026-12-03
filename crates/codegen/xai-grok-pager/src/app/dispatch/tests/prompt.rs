@@ -2849,6 +2849,8 @@ fn switch_model_holds_prompt_until_complete() {
     let effects = dispatch(
         Action::TaskComplete(TaskResult::SwitchModelComplete {
             agent_id: id,
+            session_id: None,
+            request_id: 0,
             model_id,
             effort: None,
             service_tier: None,

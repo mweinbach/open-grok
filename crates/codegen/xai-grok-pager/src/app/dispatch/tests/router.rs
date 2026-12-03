@@ -3202,3 +3202,175 @@ fn skills_toggle_finishing_after_reload_refetches_committed_state() {
         fetch
     );
 }
+
+#[test]
+fn concurrent_switch_model_and_set_default_model_are_blocked_while_pending() {
+    let mut app = test_app_with_agent();
+    let id = AgentId(0);
+    let m1 = acp::ModelId::new("model-1");
+    let m2 = acp::ModelId::new("model-2");
+    {
+        let agent = app.agents.get_mut(&id).unwrap();
+        agent
+            .session
+            .models
+            .available
+            .insert(m1.clone(), acp::ModelInfo::new(m1.clone(), "Model 1"));
+        agent
+            .session
+            .models
+            .available
+            .insert(m2.clone(), acp::ModelInfo::new(m2.clone(), "Model 2"));
+    }
+
+    // 1. Start SwitchModel(M1) while provider_rebind_pending == false.
+    let effects1 = dispatch(
+        Action::SwitchModel {
+            model_id: m1.clone(),
+            effort: None,
+            service_tier: None,
+        },
+        &mut app,
+    );
+    assert!(matches!(
+        effects1.as_slice(),
+        [Effect::SwitchModel { model_id, .. }] if model_id == &m1
+    ));
+    assert!(app.agents[&id].session.model_switch_pending);
+    assert!(!app.agents[&id].session.provider_rebind_pending);
+
+    // 2. Concurrent SwitchModel(M2) MUST be blocked (gated with ||, not &&).
+    let effects2 = dispatch(
+        Action::SwitchModel {
+            model_id: m2.clone(),
+            effort: None,
+            service_tier: None,
+        },
+        &mut app,
+    );
+    assert!(
+        effects2.is_empty(),
+        "concurrent SwitchModel must be rejected while model_switch_pending, got {effects2:?}"
+    );
+
+    // 3. Concurrent SetDefaultModel(M2) MUST ALSO be blocked.
+    let effects3 = dispatch(Action::SetDefaultModel(m2), &mut app);
+    assert!(
+        effects3.is_empty(),
+        "concurrent SetDefaultModel must be rejected while model_switch_pending, got {effects3:?}"
+    );
+}
+
+#[test]
+fn stale_switch_model_complete_does_not_drain_queue_or_overwrite_newer_model() {
+    let mut app = test_app_with_agent();
+    let id = AgentId(0);
+    let sid = acp::SessionId::new("inv-ui-02-stale-session");
+    let m0 = acp::ModelId::new("model-0");
+    let m1 = acp::ModelId::new("model-1");
+    let m2 = acp::ModelId::new("model-2");
+    {
+        let agent = app.agents.get_mut(&id).unwrap();
+        agent.session.session_id = Some(sid.clone());
+        agent.session.models.current = Some(m0.clone());
+        agent
+            .session
+            .models
+            .available
+            .insert(m1.clone(), acp::ModelInfo::new(m1.clone(), "Model 1"));
+        agent
+            .session
+            .models
+            .available
+            .insert(m2.clone(), acp::ModelInfo::new(m2.clone(), "Model 2"));
+        agent.session.model_switch_pending = true;
+    }
+
+    // Enqueue a prompt while the switch is pending; it must stay held until M2 settles.
+    let send_effects = dispatch(Action::SendPrompt("prompt for M2".into()), &mut app);
+    assert!(send_effects.is_empty());
+    assert_eq!(app.agents[&id].session.pending_prompts.len(), 1);
+
+    // Mint two sequential generations for this session (M1 then M2).
+    let gen1 = crate::app::effects::next_model_switch_generation(&sid);
+    let gen2 = crate::app::effects::next_model_switch_generation(&sid);
+    assert!(gen2 > gen1);
+
+    // Stale M1 completion arrives while M2 is still in flight: must be ignored.
+    let stale_effects = dispatch(
+        Action::TaskComplete(TaskResult::SwitchModelComplete {
+            agent_id: id,
+            session_id: Some(sid.clone()),
+            request_id: gen1,
+            model_id: m1.clone(),
+            effort: None,
+            service_tier: None,
+            result: Ok(()),
+            prev_model_id: None,
+        }),
+        &mut app,
+    );
+    assert!(
+        stale_effects.is_empty(),
+        "stale SwitchModelComplete must not emit PersistPreferredModel or drain prompt, got {stale_effects:?}"
+    );
+    assert!(
+        app.agents[&id].session.model_switch_pending,
+        "stale completion must leave model_switch_pending armed"
+    );
+    assert_eq!(
+        app.agents[&id].session.models.current.as_ref(),
+        Some(&m0),
+        "stale completion must not overwrite models.current"
+    );
+    assert_eq!(
+        app.agents[&id].session.pending_prompts.len(),
+        1,
+        "held prompt must stay queued while M2 is in flight"
+    );
+
+    // Latest M2 completion arrives: clears hold, updates model to M2, and drains prompt.
+    let final_effects = dispatch(
+        Action::TaskComplete(TaskResult::SwitchModelComplete {
+            agent_id: id,
+            session_id: Some(sid.clone()),
+            request_id: gen2,
+            model_id: m2.clone(),
+            effort: None,
+            service_tier: None,
+            result: Ok(()),
+            prev_model_id: None,
+        }),
+        &mut app,
+    );
+    assert!(!app.agents[&id].session.model_switch_pending);
+    assert_eq!(app.agents[&id].session.models.current.as_ref(), Some(&m2));
+    assert!(app.agents[&id].session.pending_prompts.is_empty());
+    assert!(
+        final_effects
+            .iter()
+            .any(|e| matches!(e, Effect::SendPrompt { .. })),
+        "held prompt must drain once latest M2 settles, got {final_effects:?}"
+    );
+
+    // Out-of-order late M1 completion AFTER M2 settled must NOT overwrite M2 back to M1.
+    let late_effects = dispatch(
+        Action::TaskComplete(TaskResult::SwitchModelComplete {
+            agent_id: id,
+            session_id: Some(sid),
+            request_id: gen1,
+            model_id: m1,
+            effort: None,
+            service_tier: None,
+            result: Ok(()),
+            prev_model_id: None,
+        }),
+        &mut app,
+    );
+    assert!(late_effects.is_empty());
+    assert_eq!(
+        app.agents[&id].session.models.current.as_ref(),
+        Some(&m2),
+        "late M1 completion must never overwrite settled M2"
+    );
+}

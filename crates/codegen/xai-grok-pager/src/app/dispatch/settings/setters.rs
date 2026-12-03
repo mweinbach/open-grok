@@ -2942,15 +2942,21 @@ pub(in crate::app::dispatch) fn set_default_model(
         );
         return vec![];
     };
-    if app.agents.get(&aid).is_some_and(|agent| {
-        agent.session.model_switch_pending && agent.session.provider_rebind_pending
-    }) {
-        app.show_toast(if app.pending_fireworks_rebind_agents.contains(&aid) {
-            "Finishing the Fireworks AI credential change before switching models…"
-        } else {
-            "Finishing the Kimi service change before switching models…"
-        });
-        return vec![];
+    if let Some(agent) = app.agents.get(&aid) {
+        if agent.session.pending_context_switch.is_some() {
+            app.show_toast("Finishing the context-window change before switching models…");
+            return vec![];
+        }
+        if agent.session.model_switch_pending || agent.session.provider_rebind_pending {
+            app.show_toast(if !agent.session.provider_rebind_pending {
+                "Wait for the current model change to finish."
+            } else if app.pending_fireworks_rebind_agents.contains(&aid) {
+                "Finishing the Fireworks AI credential change before switching models…"
+            } else {
+                "Finishing the provider service change before switching models…"
+            });
+            return vec![];
+        }
     }
 
     // Snapshot previous id + display name from the active agent's

@@ -1037,8 +1037,12 @@ fn dispatch_inner(action: Action, app: &mut AppView) -> Vec<Effect> {
                 agent.show_toast("Finishing the context-window change before switching models…");
                 return vec![];
             }
-            if agent.session.model_switch_pending && agent.session.provider_rebind_pending {
-                agent.show_toast("Finishing the Kimi service change before switching models…");
+            if agent.session.model_switch_pending || agent.session.provider_rebind_pending {
+                agent.show_toast(if agent.session.provider_rebind_pending {
+                    "Finishing the provider service change before switching models…"
+                } else {
+                    "Wait for the current model change to finish."
+                });
                 return vec![];
             }
             let Some(session_id) = agent.session.session_id.clone() else {

@@ -3900,6 +3900,8 @@ pub(super) fn dispatch_task_result(result: TaskResult, app: &mut AppView) -> Vec
             let effects = dispatch_task_result(
                 TaskResult::SwitchModelComplete {
                     agent_id,
+                    session_id: None,
+                    request_id: 0,
                     model_id: model_id.clone(),
                     effort,
                     service_tier: None,
@@ -3965,6 +3967,8 @@ pub(super) fn dispatch_task_result(result: TaskResult, app: &mut AppView) -> Vec
             dispatch_task_result(
                 TaskResult::SwitchModelComplete {
                     agent_id,
+                    session_id: None,
+                    request_id: 0,
                     model_id,
                     effort,
                     service_tier: None,
@@ -3976,12 +3980,34 @@ pub(super) fn dispatch_task_result(result: TaskResult, app: &mut AppView) -> Vec
         }
         TaskResult::SwitchModelComplete {
             agent_id,
+            session_id,
+            request_id,
             model_id,
             effort,
             service_tier,
             result,
             prev_model_id,
         } => {
+            if request_id != 0 {
+                let Some(ref sid) = session_id else {
+                    return vec![];
+                };
+                let session_matches = app
+                    .agents
+                    .get(&agent_id)
+                    .is_some_and(|agent| agent.session.session_id.as_ref() == Some(sid));
+                if !session_matches
+                    || !crate::app::effects::is_latest_model_switch_generation(sid, request_id)
+                {
+                    tracing::info!(
+                        target: "model_switch",
+                        ?agent_id,
+                        request_id,
+                        "ignoring stale SwitchModelComplete; newer switch or session superseded it"
+                    );
+                    return vec![];
+                }
+            }
             let switch_succeeded = result.is_ok();
             let target_provider = app
                 .agents
