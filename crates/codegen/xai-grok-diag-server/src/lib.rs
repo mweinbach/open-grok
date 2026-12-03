@@ -682,7 +682,7 @@ pub async fn serve_with(
     match listener {
         #[cfg(unix)]
         DiagListener::Unix(path) => {
-            let listener = bind_owner_only_unix_socket(&path)?;
+            let listener = SameUidUnixListener::new(bind_owner_only_unix_socket(&path)?);
             let task = tokio::spawn(async move {
                 if let Err(e) = axum::serve(listener, app).await {
                     tracing::warn!(error = %e, "diagnostics server exited");
@@ -710,6 +710,73 @@ pub async fn serve_with(
                 task,
             })
         }
+    }
+}
+
+/// Unix listener wrapper that enforces same-UID peer credentials
+/// (`SO_PEERCRED` / `getpeereid`) before handing any accepted connection to
+/// `axum::serve`, closing `INV-SEC-12` on the live diagnostics server.
+#[cfg(unix)]
+struct SameUidUnixListener {
+    inner: UnixListener,
+    expected_uid: u32,
+}
+
+#[cfg(unix)]
+impl SameUidUnixListener {
+    fn new(inner: UnixListener) -> Self {
+        let expected_uid = unsafe { libc::geteuid() };
+        Self {
+            inner,
+            expected_uid,
+        }
+    }
+
+    #[cfg(test)]
+    fn with_expected_uid(inner: UnixListener, expected_uid: u32) -> Self {
+        Self {
+            inner,
+            expected_uid,
+        }
+    }
+}
+
+#[cfg(unix)]
+impl axum::serve::Listener for SameUidUnixListener {
+    type Io = tokio::net::UnixStream;
+    type Addr = tokio::net::unix::SocketAddr;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        loop {
+            match self.inner.accept().await {
+                Ok((stream, addr)) => match stream.peer_cred() {
+                    Ok(cred) if cred.uid() == self.expected_uid => return (stream, addr),
+                    Ok(cred) => {
+                        tracing::warn!(
+                            peer_uid = cred.uid(),
+                            expected_uid = self.expected_uid,
+                            "rejecting diagnostics Unix socket peer with mismatched UID"
+                        );
+                        drop(stream);
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            error = %e,
+                            "rejecting diagnostics Unix socket peer: peer_cred failed"
+                        );
+                        drop(stream);
+                    }
+                },
+                Err(e) => {
+                    tracing::warn!(error = %e, "diagnostics Unix socket accept error");
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+            }
+        }
+    }
+
+    fn local_addr(&self) -> io::Result<Self::Addr> {
+        self.inner.local_addr()
     }
 }
 
@@ -936,6 +1003,7 @@ pub async fn serve_private_routes(path: PathBuf, routes: Router) -> anyhow::Resu
     if !socket.file_type().is_socket() || socket.uid() != uid || socket.mode() & 0o077 != 0 {
         return Err(anyhow!("private socket is not owner-only"));
     }
+    let listener = SameUidUnixListener::new(listener);
     let task = tokio::spawn(async move {
         let _lock = lock;
         if let Err(error) = axum::serve(listener, routes).await {
@@ -1684,5 +1752,36 @@ mod tests {
             0o600,
             "socket must be 0o600"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unix_socket_rejects_peer_with_mismatched_uid() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sock = dir.path().join("uid-check.sock");
+        let raw_listener = bind_owner_only_unix_socket(&sock).expect("bind");
+        let my_uid = unsafe { libc::geteuid() };
+        let listener = SameUidUnixListener::with_expected_uid(raw_listener, my_uid.wrapping_add(1));
+        let app = Router::new().route("/ready", get(|| async { "ok" }));
+        let task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let mut stream = tokio::net::UnixStream::connect(&sock)
+            .await
+            .expect("connect");
+        let _ = stream
+            .write_all(b"GET /ready HTTP/1.1\r\nHost: ws\r\nConnection: close\r\n\r\n")
+            .await;
+        let mut response = Vec::new();
+        let _ = stream.read_to_end(&mut response).await;
+        assert!(
+            response.is_empty(),
+            "mismatched-UID peer must be dropped without HTTP response, got: {}",
+            String::from_utf8_lossy(&response)
+        );
+        task.abort();
     }
 }
