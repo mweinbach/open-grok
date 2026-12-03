@@ -23,8 +23,15 @@ impl SanitizedText {
         let (clean, mut links) = extract_osc8_links(&clamp_lines(&expanded));
         let mut lines = match clean.as_str().into_text() {
             Ok(parsed) if !parsed.lines.is_empty() => parsed.lines,
-            _ => vec![Line::from(Span::raw(clean))],
+            _ => vec![Line::from(Span::raw(strip_unsafe_chars(&clean)))],
         };
+        for line in &mut lines {
+            for span in &mut line.spans {
+                if span.content.chars().any(is_disallowed_cell_char) {
+                    span.content = Cow::Owned(strip_unsafe_chars(span.content.as_ref()));
+                }
+            }
+        }
         lines.truncate(MAX_STATUS_LINE_LINES as usize);
         links.retain(|link| usize::from(link.line) < lines.len());
         Self { lines, links }
@@ -33,6 +40,31 @@ impl SanitizedText {
     pub(super) fn line_count(&self) -> u16 {
         self.lines.len().max(1) as u16
     }
+}
+
+/// Bidi directional override, embedding, and isolate format characters that can
+/// visually spoof terminal status text.
+pub(super) fn is_disallowed_bidi(c: char) -> bool {
+    matches!(
+        c,
+        '\u{061C}' // ARABIC LETTER MARK
+            | '\u{200E}'..='\u{200F}' // LRM, RLM
+            | '\u{202A}'..='\u{202E}' // LRE, RLE, PDF, LRO, RLO
+            | '\u{2066}'..='\u{2069}' // LRI, RLI, FSI, PDI
+    )
+}
+
+/// Characters that must never reach a rendered status-line buffer cell: C0/C1
+/// controls (including `\x1b`, `\r`, `\x07`, `\u{009B}`, `\u{009D}`), DEL, and
+/// Unicode Bidi overrides/isolates.
+pub(super) fn is_disallowed_cell_char(c: char) -> bool {
+    c.is_control() || is_disallowed_bidi(c)
+}
+
+pub(super) fn strip_unsafe_chars(text: &str) -> String {
+    text.chars()
+        .filter(|&c| !is_disallowed_cell_char(c))
+        .collect()
 }
 
 fn clamp_lines(text: &str) -> Cow<'_, str> {
@@ -123,9 +155,17 @@ fn extract_osc8_links(text: &str) -> (String, Vec<CommandLink>) {
                 Some('[') => {
                     let mut j = i + 2;
                     let mut final_byte = None;
+                    let mut valid_sgr_params = true;
                     while j < chars.len() {
                         let cc = chars[j];
                         if cc == '\n' {
+                            break;
+                        }
+                        if cc == '\x1b' {
+                            // Embedded ESC aborts this malformed CSI; leave `j`
+                            // pointing at ESC so the next loop iteration parses
+                            // it rather than smuggling it into SGR output.
+                            valid_sgr_params = false;
                             break;
                         }
                         j += 1;
@@ -133,8 +173,13 @@ fn extract_osc8_links(text: &str) -> (String, Vec<CommandLink>) {
                             final_byte = Some(cc);
                             break;
                         }
+                        // Valid SGR parameter bytes are strictly ASCII digits,
+                        // `;`, and `:` (colon subparameters for truecolor/underline).
+                        if !matches!(cc, '0'..='9' | ';' | ':') {
+                            valid_sgr_params = false;
+                        }
                     }
-                    if final_byte == Some('m') {
+                    if final_byte == Some('m') && valid_sgr_params {
                         out.extend(&chars[i..j]);
                     }
                     i = j;
@@ -153,12 +198,42 @@ fn extract_osc8_links(text: &str) -> (String, Vec<CommandLink>) {
             }
             continue;
         }
+        // 8-bit C1 CSI (`U+009B`): consume and drop the entire CSI sequence so
+        // it cannot smuggle terminal commands or leave stray parameter bytes.
+        if c == '\u{009b}' {
+            let mut j = i + 1;
+            while j < chars.len() {
+                let cc = chars[j];
+                if cc == '\n' || cc == '\x1b' {
+                    break;
+                }
+                j += 1;
+                if matches!(cc, '\u{40}'..='\u{7e}') {
+                    break;
+                }
+            }
+            i = j;
+            continue;
+        }
+        // 8-bit C1 string sequences: DCS (`U+0090`), SOS (`U+0098`),
+        // OSC (`U+009D`), PM (`U+009E`), APC (`U+009F`).
+        if matches!(
+            c,
+            '\u{0090}' | '\u{0098}' | '\u{009d}' | '\u{009e}' | '\u{009f}'
+        ) {
+            i = string_sequence(&chars, i + 1).1;
+            continue;
+        }
         if c == '\n' {
             close_link(&visible, &mut links, &mut open, line_start, line);
             out.push('\n');
             visible.push('\n');
             line = line.saturating_add(1);
             line_start = visible.len();
+            i += 1;
+            continue;
+        }
+        if is_disallowed_cell_char(c) {
             i += 1;
             continue;
         }
@@ -194,7 +269,7 @@ fn string_sequence(chars: &[char], start: usize) -> (usize, usize) {
     let mut i = start;
     while i < chars.len() {
         match chars[i] {
-            '\x07' => return (i, i + 1),
+            '\x07' | '\u{009c}' => return (i, i + 1),
             '\x1b' if chars.get(i + 1) == Some(&'\\') => return (i, i + 2),
             '\n' => return (i, i),
             _ => i += 1,

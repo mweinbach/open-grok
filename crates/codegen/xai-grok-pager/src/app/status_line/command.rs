@@ -79,6 +79,12 @@ impl GroupGuard {
             .is_none_or(|group| group.has_live_members() != Some(false))
     }
 
+    fn kill_survivors(&self) {
+        if let Some(group) = &self.0 {
+            let _ = group.kill();
+        }
+    }
+
     fn disarm(mut self) {
         self.0 = None;
     }
@@ -95,6 +101,7 @@ impl Drop for GroupGuard {
 async fn pump(
     child: &mut tokio::process::Child,
     json: &str,
+    guard: &GroupGuard,
 ) -> Result<(Option<std::process::ExitStatus>, Vec<u8>), RunError> {
     let mut stdin = child.stdin.take();
     let mut stdout = child.stdout.take();
@@ -145,6 +152,7 @@ async fn pump(
         let mut writing = true;
         let mut draining = true;
         let mut reading = true;
+        let mut exit_status: Option<std::process::ExitStatus> = None;
         loop {
             tokio::select! {
                 biased;
@@ -164,8 +172,24 @@ async fn pump(
                             tracing::debug!(%error, "status_line: reading the script's output failed");
                         }
                     }
+                    if exit_status.is_some() {
+                        break exit_status;
+                    }
                 }
-                waited = child.wait() => break Some(waited.map_err(RunError::Wait)?),
+                waited = child.wait(), if exit_status.is_none() => {
+                    let status = waited.map_err(RunError::Wait)?;
+                    exit_status = Some(status);
+                    if !reading {
+                        break exit_status;
+                    }
+                    // The direct child exited before stdout reached EOF. If
+                    // background grandchildren hold stdout open, kill the
+                    // process group now so their inherited pipe closes while
+                    // all buffered stdout bytes still drain cleanly to EOF.
+                    if guard.holds_survivors() {
+                        guard.kill_survivors();
+                    }
+                }
             }
         }
     };
@@ -175,6 +199,53 @@ async fn pump(
         return Ok((None, buf));
     }
     Ok((status, buf))
+}
+
+#[cfg(unix)]
+fn posix_shell_quote(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('\'');
+    for ch in s.chars() {
+        if ch == '\'' {
+            out.push_str("'\\''");
+        } else {
+            out.push(ch);
+        }
+    }
+    out.push('\'');
+    out
+}
+
+/// Expand a leading `~/` into a literal direct-exec path and a shell-safe
+/// command string whose `$HOME` prefix is safely quoted against spaces and
+/// shell metacharacters.
+fn expand_tilde_for_exec(command: &str, home: Option<&std::path::Path>) -> (String, String) {
+    let Some(rest) = command.strip_prefix("~/") else {
+        return (command.to_string(), command.to_string());
+    };
+    let Some(home) = home else {
+        return (command.to_string(), command.to_string());
+    };
+    let home_str = home.to_string_lossy();
+    let trimmed = if home_str == "/" {
+        "/"
+    } else {
+        home_str.trim_end_matches(['/', '\\'])
+    };
+    let sep = if trimmed.ends_with('/') { "" } else { "/" };
+    let direct = format!("{trimmed}{sep}{rest}");
+    #[cfg(unix)]
+    let shell = format!("{}{sep}{rest}", posix_shell_quote(trimmed));
+    #[cfg(not(unix))]
+    let shell = {
+        if trimmed.contains(char::is_whitespace) {
+            let escaped = trimmed.replace('"', "\\\"");
+            format!("\"{escaped}\"{sep}{rest}")
+        } else {
+            direct.clone()
+        }
+    };
+    (direct, shell)
 }
 
 fn is_shell_script(error: &std::io::Error) -> bool {
@@ -202,13 +273,8 @@ async fn run_command(
     let mut json = serde_json::to_string(ctx).map_err(RunError::Json)?;
     json.push('\n');
 
-    let expanded = match command.strip_prefix("~/") {
-        Some(rest) => match xai_dirs::home_dir() {
-            Some(home) => format!("{}/{rest}", home.display()),
-            None => command.to_string(),
-        },
-        None => command.to_string(),
-    };
+    let home = xai_dirs::home_dir();
+    let (direct_path, shell_command) = expand_tilde_for_exec(command, home.as_deref());
 
     let repo_root = ctx.workspace.repo_root.clone().unwrap_or_default();
     let mut local_cwd = None;
@@ -241,7 +307,7 @@ async fn run_command(
         xai_grok_sandbox::child_net::restrict_child_network(cmd);
     };
 
-    let mut direct = Command::new(&expanded);
+    let mut direct = Command::new(&direct_path);
     configure(&mut direct);
     #[allow(clippy::disallowed_methods)] // enrolled in the session scope below
     let mut child = match direct.spawn() {
@@ -253,12 +319,12 @@ async fn run_command(
             #[cfg(unix)]
             let mut shell = {
                 let mut c = Command::new("sh");
-                c.args(["-c", expanded.as_str()]);
+                c.args(["-c", shell_command.as_str()]);
                 c
             };
             #[cfg(not(unix))]
             let mut shell = {
-                let inv = xai_grok_config::shell::shell_command_argv(&expanded);
+                let inv = xai_grok_config::shell::shell_command_argv(&shell_command);
                 let mut c = Command::new(&inv.program);
                 c.args(&inv.args).envs(inv.env);
                 c
@@ -276,7 +342,7 @@ async fn run_command(
     };
 
     let guard = GroupGuard(group);
-    let (status, out) = match tokio::time::timeout(timeout, pump(&mut child, &json)).await {
+    let (status, out) = match tokio::time::timeout(timeout, pump(&mut child, &json, &guard)).await {
         Ok(pumped) => pumped?,
         Err(_) => return Err(RunError::TimedOut),
     };

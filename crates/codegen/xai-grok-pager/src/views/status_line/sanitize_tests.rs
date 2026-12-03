@@ -136,3 +136,58 @@ fn script_cannot_smuggle_a_scheme_past_the_link_allowlist() {
         extract_osc8_links("\x1b]8;;https://x.ai\x1b]52;c;cHduZWQ=\x07ok\x1b]8;;\x07");
     assert!(smuggled.is_empty());
 }
+
+#[test]
+fn strips_c0_c1_bidi_and_malformed_esc_in_sgr() {
+    let cases = [
+        ("8-bit CSI erase + ok", "\u{009B}2J\u{009B}Hok", "ok"),
+        ("8-bit OSC title + ok", "\u{009D}0;evil\x07ok", "ok"),
+        (
+            "C0 cr/bel + Bidi RLO",
+            "\r\x07\u{202E}spoof\u{2066}x",
+            "spoofx",
+        ),
+        ("malformed ESC inside SGR", "\x1b[\x1b7m", "m"),
+        ("control byte inside SGR", "\x1b[31\x07mok", "ok"),
+        ("raw ESC without terminator", "a\x1b", "a"),
+    ];
+    for (label, input, expected) in cases {
+        let sanitized = SanitizedText::new(input);
+        let combined: String = sanitized
+            .lines
+            .iter()
+            .flat_map(|l| l.spans.iter())
+            .map(|s| s.content.as_ref())
+            .collect();
+        assert_eq!(combined, expected, "{label}");
+        assert!(
+            !combined.chars().any(is_disallowed_cell_char),
+            "{label}: unsafe char leaked into {combined:?}"
+        );
+    }
+}
+
+#[test]
+fn elide_sanitizes_control_and_bidi_chars_even_when_width_fits() {
+    use super::super::{SegmentTone, StatusLineDisplay, StatusSegment, render_status_line};
+    use ratatui::buffer::Buffer;
+    use ratatui::layout::Rect;
+
+    let display = StatusLineDisplay::Segments(vec![StatusSegment {
+        text: "ok\r\x07\u{009B}2J\u{202E}end".to_string(),
+        tone: SegmentTone::Dim,
+    }]);
+    let mut buf = Buffer::empty(Rect::new(0, 0, 80, 1));
+    let theme = crate::theme::Theme::groknight();
+    let _ = render_status_line(&mut buf, Rect::new(0, 0, 80, 1), &display, 0, &theme);
+
+    let rendered: String = (0..80).map(|x| buf[(x, 0)].symbol()).collect::<String>();
+    assert!(
+        !rendered.chars().any(is_disallowed_cell_char),
+        "disallowed control/bidi char reached rendered cells: {rendered:?}"
+    );
+    assert!(
+        rendered.trim_end().starts_with("ok") && rendered.trim_end().ends_with("end"),
+        "visible text preserved: {rendered:?}"
+    );
+}

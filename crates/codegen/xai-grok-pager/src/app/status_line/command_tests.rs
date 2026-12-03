@@ -159,3 +159,50 @@ async fn capped_runaway_still_has_its_process_group_killed() {
 
     assert!(!survived, "a grandchild outlived the capped run");
 }
+
+#[test]
+fn expand_tilde_quotes_home_for_shell_without_word_splitting_or_injection() {
+    use std::path::Path;
+    let home = Path::new("/Users/Alice O'Reilly $(touch /tmp/pwned)");
+    let (direct, shell) = expand_tilde_for_exec("~/bin/status.sh --short", Some(home));
+    assert_eq!(
+        direct,
+        "/Users/Alice O'Reilly $(touch /tmp/pwned)/bin/status.sh --short"
+    );
+    assert_eq!(
+        shell,
+        "'/Users/Alice O'\\''Reilly $(touch /tmp/pwned)'/bin/status.sh --short"
+    );
+}
+
+#[tokio::test]
+async fn expand_tilde_executes_script_under_home_with_spaces_and_metachars() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let base = tempfile::tempdir().expect("tempdir");
+    let tricky_home = base.path().join("Alice O'Reilly $(exit 99)");
+    let bin_dir = tricky_home.join("bin");
+    std::fs::create_dir_all(&bin_dir).expect("create bin");
+    let script = bin_dir.join("status.sh");
+    std::fs::write(&script, "#!/bin/sh\nprintf 'arg=%s' \"$1\"\n").expect("write script");
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+
+    let (_, shell_cmd) = expand_tilde_for_exec("~/bin/status.sh --short", Some(&tricky_home));
+    let row = run_command(&shell_cmd, &ctx(), ROW, COMMAND_TIMEOUT)
+        .await
+        .expect("shell-quoted home command must succeed");
+    assert_eq!(row, "arg=--short");
+}
+
+#[tokio::test]
+async fn pump_drains_full_stdout_after_fast_child_exit() {
+    // Emit a large (< 64 KiB) payload and exit immediately across multiple
+    // iterations to verify buffered stdout is drained to EOF even if SIGCHLD /
+    // child.wait() resolves ahead of pipe readability.
+    for _ in 0..10 {
+        let row = run_command("printf '%040000d' 0", &ctx(), ROW, COMMAND_TIMEOUT)
+            .await
+            .expect("fast child output");
+        assert_eq!(row.len(), 40_000);
+    }
+}

@@ -20,7 +20,7 @@ pub use segments::{SEGMENT_SEPARATOR, SegmentTone, StatusSegment, compose_builti
 
 fn painted_clusters(text: &str) -> impl Iterator<Item = (&str, usize)> {
     text.graphemes(true)
-        .filter(|cluster| !cluster.contains(char::is_control))
+        .filter(|cluster| !cluster.chars().any(sanitize::is_disallowed_cell_char))
         .map(|cluster| (cluster, UnicodeWidthStr::width(cluster)))
         .filter(|(_, columns)| *columns > 0)
 }
@@ -55,7 +55,29 @@ fn fit_columns(text: &str, columns: usize) -> Cow<'_, str> {
 
 fn elide<'a>(line: &Line<'a>, width: usize) -> (Line<'a>, usize) {
     if painted_line_width(line) <= width {
-        return (line.clone(), width);
+        let needs_sanitize = line
+            .spans
+            .iter()
+            .any(|span| span.content.chars().any(sanitize::is_disallowed_cell_char));
+        if !needs_sanitize {
+            return (line.clone(), width);
+        }
+        let spans = line
+            .spans
+            .iter()
+            .filter_map(|span| {
+                let clean = sanitize::strip_unsafe_chars(span.content.as_ref());
+                (!clean.is_empty()).then(|| Span::styled(clean, span.style))
+            })
+            .collect();
+        return (
+            Line {
+                spans,
+                style: line.style,
+                alignment: line.alignment,
+            },
+            width,
+        );
     }
     if width == 0 {
         return (Line::default(), 0);
