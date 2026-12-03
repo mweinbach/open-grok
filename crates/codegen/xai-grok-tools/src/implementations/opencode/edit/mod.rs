@@ -360,11 +360,35 @@ async fn handle_replacement(
             ));
         }
     };
-    let old_text = String::from_utf8_lossy(&bytes).into_owned();
+    let old_text = match String::from_utf8(bytes) {
+        Ok(text) => text,
+        Err(_) => {
+            return Ok(SearchReplaceOutput::InvalidInput(format!(
+                "Error: {} is not valid UTF-8; no changes were made.",
+                input.file_path
+            )));
+        }
+    };
+    let has_crlf = old_text.contains("\r\n");
+    let match_text: std::borrow::Cow<'_, str> = if has_crlf {
+        std::borrow::Cow::Owned(old_text.replace("\r\n", "\n"))
+    } else {
+        std::borrow::Cow::Borrowed(&old_text)
+    };
+    let match_old_string: std::borrow::Cow<'_, str> = if has_crlf {
+        std::borrow::Cow::Owned(input.old_string.replace("\r\n", "\n"))
+    } else {
+        std::borrow::Cow::Borrowed(&input.old_string)
+    };
+    let match_new_string: std::borrow::Cow<'_, str> = if has_crlf {
+        std::borrow::Cow::Owned(input.new_string.replace("\r\n", "\n"))
+    } else {
+        std::borrow::Cow::Borrowed(&input.new_string)
+    };
 
     // Find all match positions.
-    let positions: Vec<usize> = old_text
-        .match_indices(&input.old_string)
+    let positions: Vec<usize> = match_text
+        .match_indices(match_old_string.as_ref())
         .map(|(index, _)| index)
         .collect();
 
@@ -400,14 +424,19 @@ async fn handle_replacement(
 
     // Perform the replacement using the shared helpers.
     let (new_text, new_positions) = replace_using_positions(
-        &old_text,
+        &match_text,
         replace_positions,
-        &input.old_string,
-        &input.new_string,
+        match_old_string.as_ref(),
+        match_new_string.as_ref(),
     );
+    let write_text = if has_crlf {
+        new_text.replace("\r\n", "\n").replace('\n', "\r\n")
+    } else {
+        new_text.clone()
+    };
 
     // Write the updated file.
-    fs.write_file(path, new_text.as_bytes())
+    fs.write_file(path, write_text.as_bytes())
         .await
         .map_err(|e| {
             xai_tool_runtime::ToolError::execution(
@@ -420,16 +449,16 @@ async fn handle_replacement(
     notification_handle.send_file_written(FileWritten {
         tool_call_id: tool_call_id.to_string(),
         absolute_path: path.to_path_buf(),
-        content: new_text.clone(),
-        previous_content: Some(old_text.clone()),
+        content: write_text,
+        previous_content: Some(old_text),
         is_new_file: false,
     });
 
     // Build edit details using shared helpers.
     let edits = build_edit_details(
         &new_text,
-        &input.old_string,
-        &input.new_string,
+        match_old_string.as_ref(),
+        match_new_string.as_ref(),
         &new_positions,
         CONTEXT_LINES,
     );
@@ -438,7 +467,7 @@ async fn handle_replacement(
     let (tool_output_for_prompt, tool_output_for_prompt_concise) = if new_positions.len() == 1 {
         let (snippet, _, _) = render_snippet(
             &new_text,
-            &input.new_string,
+            match_new_string.as_ref(),
             new_positions[0],
             CONTEXT_LINES,
         );
@@ -1131,4 +1160,54 @@ mod tests {
 
     // Notification verification requires a capturing handle not available
     // in unit tests. Covered at integration layer.
+
+    #[tokio::test]
+    async fn inv_sec_20_opencode_edit_rejects_non_utf8_without_modifying_file() {
+        let tmp = TempDir::new().unwrap();
+        let raw_bytes: &[u8] = b"hello \xff\xfe world\n";
+        let file_path = tmp.path().join("binary.txt");
+        std::fs::write(&file_path, raw_bytes).unwrap();
+
+        let tool = EditTool;
+        let resources = test_resources(tmp.path());
+        let input = make_input("binary.txt", "hello", "goodbye");
+        let result = xai_tool_runtime::Tool::run(&tool, test_ctx(resources.into_shared()), input)
+            .await
+            .unwrap();
+
+        match result {
+            SearchReplaceOutput::InvalidInput(msg) => {
+                assert!(msg.contains("not valid UTF-8"), "unexpected message: {msg}");
+            }
+            other => panic!("Expected InvalidInput for non-UTF-8 file, got {other:?}"),
+        }
+        assert_eq!(
+            std::fs::read(&file_path).unwrap(),
+            raw_bytes,
+            "non-UTF-8 file must remain completely untouched"
+        );
+    }
+
+    #[tokio::test]
+    async fn inv_sec_20_opencode_edit_preserves_crlf_line_endings() {
+        let tmp = TempDir::new().unwrap();
+        let file_path = tmp.path().join("windows.txt");
+        std::fs::write(&file_path, "first\r\nsecond\r\nthird\r\n").unwrap();
+
+        let tool = EditTool;
+        let resources = test_resources(tmp.path());
+        let input = make_input("windows.txt", "second\nthird", "SECOND\ninserted\nthird");
+        let result = xai_tool_runtime::Tool::run(&tool, test_ctx(resources.into_shared()), input)
+            .await
+            .unwrap();
+
+        match result {
+            SearchReplaceOutput::EditsApplied(_) => {}
+            other => panic!("Expected EditsApplied, got {other:?}"),
+        }
+        assert_eq!(
+            std::fs::read(&file_path).unwrap(),
+            b"first\r\nSECOND\r\ninserted\r\nthird\r\n"
+        );
+    }
 }

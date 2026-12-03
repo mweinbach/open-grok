@@ -152,6 +152,11 @@ pub(crate) fn apply_edits(
     file_path: &Path,
     scheme: &dyn AnchorScheme,
 ) -> ApplyResult {
+    let line_ending = if content.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
     let lines = split_lines(content);
 
     if ops.len() == 1
@@ -280,7 +285,7 @@ pub(crate) fn apply_edits(
         result_lines.splice(op.start..op.end, op.new_lines.iter().cloned());
     }
 
-    let new_content = result_lines.join("\n");
+    let new_content = result_lines.join(line_ending);
     let total_new_lines = split_lines(&new_content).len();
 
     // Sort edit regions top-down and merge nearby ones.
@@ -2233,5 +2238,31 @@ mod tests {
             }
             other => panic!("Expected error, got: {other:?}"),
         }
+    }
+
+    #[test]
+    fn inv_sec_20_hashline_edit_preserves_crlf_line_endings() {
+        let crlf_content = "alpha\r\nbeta\r\ngamma\r\n";
+        let anchors = anchors_for(crlf_content);
+        let ops = vec![
+            HashlineOp::Replace {
+                anchor: anchors[1].clone(),
+                end_anchor: None,
+                content: "BETA_UPDATED".to_owned(),
+            },
+            HashlineOp::InsertAfter {
+                anchor: anchors[2].clone(),
+                content: "delta".to_owned(),
+            },
+        ];
+        let applied = apply_edits(crlf_content, &ops, &test_path(), &*test_scheme());
+        match applied.output {
+            HashlineEditOutput::EditsApplied(_) => {}
+            other => panic!("Expected EditsApplied, got: {other:?}"),
+        }
+        assert_eq!(
+            applied.new_content.as_deref(),
+            Some("alpha\r\nBETA_UPDATED\r\ngamma\r\ndelta\r\n")
+        );
     }
 }

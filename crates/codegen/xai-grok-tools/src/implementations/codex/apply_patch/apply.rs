@@ -21,7 +21,18 @@ pub fn derive_new_contents(
     path: &Path,
     chunks: &[UpdateFileChunk],
 ) -> Result<String, ApplyPatchError> {
-    let mut original_lines: Vec<String> = original_content.split('\n').map(String::from).collect();
+    let has_crlf = original_content.contains("\r\n");
+    let line_ending = if has_crlf { "\r\n" } else { "\n" };
+    let mut original_lines: Vec<String> = original_content
+        .split('\n')
+        .map(|line| {
+            if has_crlf {
+                line.strip_suffix('\r').unwrap_or(line).to_string()
+            } else {
+                line.to_string()
+            }
+        })
+        .collect();
 
     // Drop the trailing empty element that results from the final newline so
     // that line counts match the behaviour of standard `diff`.
@@ -32,12 +43,22 @@ pub fn derive_new_contents(
     let replacements = compute_replacements(&original_lines, path, chunks)?;
     let mut new_lines = apply_replacements(original_lines, &replacements);
 
+    // Strip any trailing `\r` from replacement lines when joining with CRLF so
+    // we never emit `\r\r\n`.
+    if has_crlf {
+        for line in &mut new_lines {
+            if let Some(stripped) = line.strip_suffix('\r') {
+                *line = stripped.to_string();
+            }
+        }
+    }
+
     // Ensure the file ends with a trailing newline.
     if !new_lines.last().is_some_and(String::is_empty) {
         new_lines.push(String::new());
     }
 
-    Ok(new_lines.join("\n"))
+    Ok(new_lines.join(line_ending))
 }
 
 /// Compute a list of replacements needed to transform `original_lines` into the
@@ -417,5 +438,22 @@ mod tests {
         };
         let result = derive_new_contents(original, &path, chunks).unwrap();
         assert_eq!(result, "foo\nbar\nbaz\nquux\n");
+    }
+
+    #[test]
+    fn inv_sec_20_derive_new_contents_preserves_crlf_line_endings() {
+        let original = "foo\r\nbar\r\nbaz\r\n";
+        let path = PathBuf::from("windows.txt");
+        let patch = wrap_patch(&format!(
+            "*** Update File: {}\n@@\n foo\n-bar\n+BAR\n+inserted\n baz",
+            path.display()
+        ));
+        let parsed = parse_patch(&patch).unwrap();
+        let chunks = match &parsed.hunks[0] {
+            Hunk::UpdateFile { chunks, .. } => chunks,
+            _ => panic!("expected UpdateFile"),
+        };
+        let result = derive_new_contents(original, &path, chunks).unwrap();
+        assert_eq!(result, "foo\r\nBAR\r\ninserted\r\nbaz\r\n");
     }
 }
