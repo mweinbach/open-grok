@@ -70,15 +70,21 @@ struct SessionSearchKey {
 
 enum SearchIndexJob {
     Upsert(SessionSearchKey),
-    BootstrapAll,
+    BootstrapAll(BootstrappingGuard),
     /// Re-verify the on-disk completed-bootstrap marker; re-run the full
     /// bootstrap when it is missing.
-    RecheckBootstrap,
+    RecheckBootstrap(BootstrappingGuard),
 }
 
 enum SearchManagerCmd {
-    Enqueue { root: PathBuf, job: SearchIndexJob },
-    BootstrapOnce { root: PathBuf },
+    Enqueue {
+        root: PathBuf,
+        job: SearchIndexJob,
+    },
+    BootstrapOnce {
+        root: PathBuf,
+        guard: BootstrappingGuard,
+    },
 }
 
 struct SearchManagerState {
@@ -125,13 +131,17 @@ impl SearchIndexManager {
                     SearchManagerCmd::Enqueue { root, job } => {
                         Self::dispatch(&mut state, root, job);
                     }
-                    SearchManagerCmd::BootstrapOnce { root } => {
+                    SearchManagerCmd::BootstrapOnce { root, guard } => {
                         if state.bootstrapped.insert(root.clone()) {
-                            Self::dispatch(&mut state, root, SearchIndexJob::BootstrapAll);
+                            Self::dispatch(&mut state, root, SearchIndexJob::BootstrapAll(guard));
                         } else {
                             // The DB is shared: re-verify the on-disk marker,
                             // sequenced after any in-flight BootstrapAll.
-                            Self::dispatch(&mut state, root, SearchIndexJob::RecheckBootstrap);
+                            Self::dispatch(
+                                &mut state,
+                                root,
+                                SearchIndexJob::RecheckBootstrap(guard),
+                            );
                         }
                     }
                 }
@@ -149,8 +159,10 @@ impl SearchIndexManager {
         if !super::search_gate::is_index_enabled() {
             return;
         }
-        self.progress.begin_bootstrapping();
-        let _ = self.tx.send(SearchManagerCmd::BootstrapOnce { root });
+        let guard = BootstrappingGuard::new(&self.progress);
+        let _ = self
+            .tx
+            .send(SearchManagerCmd::BootstrapOnce { root, guard });
     }
 
     pub fn status(&self) -> SearchIndexStatus {
@@ -326,11 +338,10 @@ async fn handle_job(
         SearchIndexJob::Upsert(key) => {
             pending.insert(key, Instant::now() + debounce);
         }
-        SearchIndexJob::BootstrapAll => {
+        SearchIndexJob::BootstrapAll(_bootstrapping) => {
             if !super::search_gate::is_index_enabled() {
                 return;
             }
-            let _bootstrapping = BootstrappingGuard::new(&SEARCH_INDEX_MANAGER.progress);
             match bootstrap_with_lease(root_dir, storage, &SEARCH_INDEX_MANAGER.progress).await {
                 Ok(BootstrapOutcome::Done) => {}
                 Ok(BootstrapOutcome::RunAgain) => {
@@ -344,11 +355,10 @@ async fn handle_job(
                 ),
             }
         }
-        SearchIndexJob::RecheckBootstrap => {
+        SearchIndexJob::RecheckBootstrap(_bootstrapping) => {
             if !super::search_gate::is_index_enabled() {
                 return;
             }
-            let _bootstrapping = BootstrappingGuard::new(&SEARCH_INDEX_MANAGER.progress);
             match has_completed_bootstrap_marker(root_dir).await {
                 Some(true) => {}
                 Some(false) => {
@@ -595,7 +605,9 @@ mod tests {
             root,
             storage.as_ref(),
             &mut pending,
-            SearchIndexJob::RecheckBootstrap,
+            SearchIndexJob::RecheckBootstrap(BootstrappingGuard::new(
+                &SEARCH_INDEX_MANAGER.progress,
+            )),
             Duration::from_millis(1),
         )
         .await;

@@ -940,3 +940,43 @@ fn long_cwd_marker_publication_is_atomic_and_retryable() {
         assert_eq!(fs::read_to_string(marker).unwrap(), target);
     }
 }
+
+#[test]
+fn inv_stor_33_sweep_stale_leases_preserves_live_lease_and_acquire_verifies_inode() {
+    let temp = tempfile::tempdir().unwrap();
+    let storage = RelocationStorage::new(temp.path().into());
+    let lease = storage.acquire("live-session").unwrap();
+    let lease_path = temp.path().join("relocations").join("live-session.lock");
+    assert!(lease_path.exists());
+
+    // Backdate mtime to simulate an old live lease: sweep_stale_leases must
+    // never unlink a currently locked lease file.
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(7200);
+    let _ = fs::OpenOptions::new()
+        .write(true)
+        .open(&lease_path)
+        .and_then(|f| f.set_modified(old));
+    super::journal::sweep_stale_leases(temp.path());
+    assert!(
+        lease_path.exists(),
+        "live locked lease file must never be unlinked by stale sweep"
+    );
+
+    // Concurrent acquire must see LeaseBusy while live lease is held.
+    assert!(matches!(
+        storage.acquire("live-session"),
+        Err(RelocationError::LeaseBusy(_))
+    ));
+
+    // After releasing the lease, sweep_stale_leases cleans up the idle old file
+    // and subsequent acquire succeeds on a fresh inode.
+    drop(lease);
+    let _ = fs::OpenOptions::new()
+        .write(true)
+        .open(&lease_path)
+        .and_then(|f| f.set_modified(old));
+    super::journal::sweep_stale_leases(temp.path());
+    let reacquired = storage.acquire("live-session").unwrap();
+    assert!(lease_path.exists());
+    drop(reacquired);
+}

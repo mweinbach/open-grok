@@ -17,8 +17,18 @@ pub(super) fn is_history(path: &Path) -> bool {
     )
 }
 
+const REWIND_POINTS_FILE: &str = "rewind_points.jsonl";
+
+fn uses_jsonl_lock(path: &Path) -> bool {
+    is_history(path)
+        || matches!(
+            path.file_name().and_then(|name| name.to_str()),
+            Some(REWIND_POINTS_FILE)
+        )
+}
+
 pub(super) fn lock_history(path: &Path) -> io::Result<Option<File>> {
-    if !is_history(path) {
+    if !uses_jsonl_lock(path) {
         return Ok(None);
     }
     let lock = OpenOptions::new()

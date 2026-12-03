@@ -689,7 +689,23 @@ impl JsonlStorageAdapter {
                             if relative.parent() != Some(Path::new("compaction_checkpoints")) || relative.file_name().is_none() {
                                 return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid checkpoint path"));
                             }
-                            let bytes = std::fs::read(source_dir.join(relative))?;
+                            let checkpoint_dir = source_dir.join("compaction_checkpoints");
+                            let dir_meta = std::fs::symlink_metadata(&checkpoint_dir)?;
+                            if !dir_meta.file_type().is_dir() {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::InvalidData,
+                                    "compaction_checkpoints must be a real directory",
+                                ));
+                            }
+                            let checkpoint_path = source_dir.join(relative);
+                            let meta = std::fs::symlink_metadata(&checkpoint_path)?;
+                            if !meta.file_type().is_file() {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::InvalidData,
+                                    "checkpoint file must be a regular non-symlink file",
+                                ));
+                            }
+                            let bytes = std::fs::read(&checkpoint_path)?;
                             let value: serde_json::Value = serde_json::from_slice(&bytes).map_err(invalid_data)?;
                             validate_point_fork_json(&value, &source_dir, old_cwd)?;
                         }
@@ -755,21 +771,33 @@ impl JsonlStorageAdapter {
                 writer.write_all(b"\n")?;
             }
             writer.flush()?;
+            let file = writer
+                .into_inner()
+                .map_err(io::IntoInnerError::into_error)?;
+            super::super::sync_file_durable(&file)?;
         }
         drop(chat_to_copy);
 
         // A fork_filter copy (subagent context bootstrap) starts the child with
         // an empty replay transcript, so the source updates are never read.
         let copied_updates = if options.fork_filter {
-            std::fs::write(self.updates_file(target_info), b"")?;
+            let updates_file = std::fs::File::create(self.updates_file(target_info))?;
+            super::super::sync_file_durable(&updates_file)?;
             CopiedUpdates::default()
         } else {
-            copy_updates_streaming(
+            let copied = copy_updates_streaming(
                 &self.updates_file(source_info),
                 &self.updates_file(target_info),
                 &target_info.id,
                 options.target_prompt_index,
-            )?
+            )?;
+            if let Ok(file) = std::fs::OpenOptions::new()
+                .write(true)
+                .open(self.updates_file(target_info))
+            {
+                super::super::sync_file_durable(&file)?;
+            }
+            copied
         };
         let checkpoint_files = copied_updates.checkpoint_files;
         let num_messages = copied_updates.count;
@@ -897,8 +925,13 @@ impl JsonlStorageAdapter {
             &source_info.id,
         )?;
 
+        // Sync every copied sidecar/checkpoint/segment file and the target
+        // directory before atomically publishing `summary.json`, so power loss
+        // can never expose a resumable fork whose data files are still 0 bytes.
+        sync_copied_tree_durable(&target_dir)?;
+
         // A summary makes a directory discoverable as resumable; publish it
-        // only after every part of the fork has been copied successfully.
+        // only after every part of the fork has been copied and synced.
         super::super::write_bytes_atomic(&self.summary_file(target_info), &summary_bytes)?;
 
         Ok(CopySessionResult {
@@ -1246,6 +1279,27 @@ fn copy_referenced_checkpoints(
 
 fn invalid_data(error: serde_json::Error) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, error)
+}
+
+/// Recursively fsync all regular files and directories inside a freshly
+/// copied target session directory so that publishing `summary.json` afterwards
+/// never exposes unsynced 0-byte payload files after power loss.
+fn sync_copied_tree_durable(dir: &Path) -> io::Result<()> {
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        let file_type = entry.file_type()?;
+        if file_type.is_symlink() {
+            continue;
+        }
+        if file_type.is_dir() {
+            sync_copied_tree_durable(&path)?;
+        } else if file_type.is_file() {
+            let file = std::fs::OpenOptions::new().read(true).open(&path)?;
+            super::super::sync_file_durable(&file)?;
+        }
+    }
+    super::super::sync_dir_durable(dir)
 }
 
 #[cfg(test)]

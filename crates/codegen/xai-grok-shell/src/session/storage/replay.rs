@@ -272,7 +272,9 @@ pub fn replay_would_emit(
     };
     let contents = xai_file_utils::session_file::read_to_string(&path)?;
     let live = rewind_filtered_live(&contents);
-    let transport_ids = super::code_mode_transport_call_ids(live.iter().copied(), &HashSet::new());
+    let known_transport_ids = load_known_transport_ids_for_updates(&path);
+    let transport_ids =
+        super::code_mode_transport_call_ids(live.iter().copied(), &known_transport_ids);
     for line in live {
         if line_is_dropped_on_replay(line)
             || super::line_is_code_mode_transport_update(line, &transport_ids)
@@ -311,7 +313,9 @@ pub fn stream_replay_updates_at_hinted<F: FnMut(ReplayedUpdate)>(
     };
     let raw_contents = xai_file_utils::session_file::read_to_string(&updates_path)?;
     let live = rewind_filtered_live(&raw_contents);
-    let transport_ids = super::code_mode_transport_call_ids(live.iter().copied(), &HashSet::new());
+    let known_transport_ids = load_known_transport_ids_for_updates(&updates_path);
+    let transport_ids =
+        super::code_mode_transport_call_ids(live.iter().copied(), &known_transport_ids);
     let mut collapser = ReplayToolCollapser::new();
     let mut forwarded = false;
     for line in live {
@@ -352,7 +356,9 @@ pub(crate) fn for_each_replay_update_in_file<F: FnMut(acp::SessionUpdate)>(
 ) -> std::io::Result<bool> {
     let raw_contents = xai_file_utils::session_file::read_to_string(updates_path)?;
     let live = rewind_filtered_live(&raw_contents);
-    let transport_ids = super::code_mode_transport_call_ids(live.iter().copied(), &HashSet::new());
+    let known_transport_ids = load_known_transport_ids_for_updates(updates_path);
+    let transport_ids =
+        super::code_mode_transport_call_ids(live.iter().copied(), &known_transport_ids);
     let mut forwarded = false;
     for line in live {
         if super::line_is_code_mode_transport_update(line, &transport_ids) {
@@ -372,6 +378,118 @@ pub(crate) fn for_each_replay_update_in_file<F: FnMut(acp::SessionUpdate)>(
 
 fn rewind_filtered_live(raw: &str) -> Vec<&str> {
     filter_rewind_lines(raw.lines().filter(|l| !l.trim().is_empty()).collect())
+}
+
+/// Recover Code Mode transport call IDs from sibling persisted model history
+/// (`chat_history.jsonl`, `compaction_requests/*.json`, and
+/// `compaction_checkpoints/*.json`) so legacy unmarked `exec`/`wait` wrappers
+/// are suppressed consistently across all replay paths without guessing by title.
+fn load_known_transport_ids_for_updates(updates_path: &Path) -> HashSet<acp::ToolCallId> {
+    let mut ids = HashSet::new();
+    let Some(session_dir) = updates_path.parent() else {
+        return ids;
+    };
+
+    let chat_path = session_dir.join(super::CHAT_HISTORY_FILE);
+    if let Ok(raw) = xai_file_utils::session_file::read_to_string(&chat_path) {
+        let items: Vec<xai_grok_sampling_types::ConversationItem> = raw
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .filter_map(|l| serde_json::from_str(l).ok())
+            .collect();
+        collect_transport_ids_from_history(&items, &mut ids);
+    }
+
+    #[derive(serde::Deserialize)]
+    struct RequestHistory {
+        #[serde(default)]
+        chat_history: Vec<xai_grok_sampling_types::ConversationItem>,
+    }
+    if let Ok(entries) = std::fs::read_dir(session_dir.join("compaction_requests")) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if entry.file_type().is_ok_and(|t| t.is_file())
+                && path.extension().is_some_and(|ext| ext == "json")
+                && let Ok(file) = std::fs::File::open(&path)
+                && let Ok(req) =
+                    serde_json::from_reader::<_, RequestHistory>(std::io::BufReader::new(file))
+            {
+                collect_transport_ids_from_history(&req.chat_history, &mut ids);
+            }
+        }
+    }
+
+    if let Ok(entries) = std::fs::read_dir(session_dir.join("compaction_checkpoints")) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if entry.file_type().is_ok_and(|t| t.is_file())
+                && path.extension().is_some_and(|ext| ext == "json")
+                && let Ok(file) = std::fs::File::open(&path)
+                && let Ok(cp) = serde_json::from_reader::<
+                    _,
+                    crate::extensions::notification::CompactionCheckpointFile,
+                >(std::io::BufReader::new(file))
+            {
+                collect_transport_ids_from_history(&cp.compacted_history, &mut ids);
+            }
+        }
+    }
+
+    ids
+}
+
+fn collect_transport_ids_from_history(
+    conversation: &[xai_grok_sampling_types::ConversationItem],
+    ids: &mut HashSet<acp::ToolCallId>,
+) {
+    let mut code_mode_turn = false;
+    for item in conversation {
+        match item {
+            xai_grok_sampling_types::ConversationItem::User(user)
+                if user.synthetic_reason.is_none() =>
+            {
+                code_mode_turn = false;
+            }
+            xai_grok_sampling_types::ConversationItem::Assistant(assistant) => {
+                let is_exec = |call: &xai_grok_sampling_types::ToolCall| {
+                    if call.name != xai_grok_code_mode_protocol::PUBLIC_TOOL_NAME {
+                        return false;
+                    }
+                    if call.is_custom() {
+                        return true;
+                    }
+                    serde_json::from_str::<serde_json::Value>(&call.arguments)
+                        .ok()
+                        .and_then(|v| v.as_object().cloned())
+                        .is_some_and(|obj| {
+                            obj.get("source").is_some_and(serde_json::Value::is_string)
+                                && obj.keys().all(|k| {
+                                    matches!(k.as_str(), "source" | "yield_time_ms" | "max_tokens")
+                                })
+                        })
+                };
+                if assistant.tool_calls.iter().any(is_exec) {
+                    code_mode_turn = true;
+                }
+                for call in &assistant.tool_calls {
+                    let is_wait = code_mode_turn
+                        && !call.is_custom()
+                        && call.name == xai_grok_code_mode_protocol::WAIT_TOOL_NAME
+                        && serde_json::from_str::<serde_json::Value>(&call.arguments)
+                            .ok()
+                            .is_some_and(|v| {
+                                v.get("cell_id").is_some_and(serde_json::Value::is_string)
+                            });
+                    if is_exec(call) || is_wait {
+                        ids.insert(acp::ToolCallId::new(std::sync::Arc::from(
+                            call.call_id().to_string(),
+                        )));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 /// Unpaired spawns across the rewind-filtered timeline. Substring pre-filter

@@ -667,6 +667,39 @@ impl JsonlStorageAdapter {
         }
         Ok(items)
     }
+    /// Read `rewind_points.jsonl`, tolerating a torn trailing line left by a
+    /// buffered crash append so session resume is never permanently bricked.
+    fn read_rewind_points_sync(&self, path: &Path) -> io::Result<Vec<RewindPoint>> {
+        if !path.exists() {
+            return Ok(Vec::new());
+        }
+        let mut file = OpenOptions::new().read(true).open(path)?;
+        let mut contents = String::new();
+        file.read_to_string(&mut contents)?;
+        let has_trailing_newline = contents.ends_with('\n');
+        let non_empty: Vec<&str> = contents
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .collect();
+        let last_idx = non_empty.len().saturating_sub(1);
+        let mut items = Vec::with_capacity(non_empty.len());
+        for (idx, line) in non_empty.into_iter().enumerate() {
+            match serde_json::from_str::<RewindPoint>(line) {
+                Ok(item) => items.push(item),
+                Err(err) if idx == last_idx && !has_trailing_newline => {
+                    tracing::warn!(
+                        path = %path.display(),
+                        error = %err,
+                        "skipping torn trailing line in rewind_points.jsonl"
+                    );
+                }
+                Err(err) => {
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, err));
+                }
+            }
+        }
+        Ok(items)
+    }
     /// Append a session update to the updates.jsonl file, wrapping it in an envelope with timestamp.
     pub(super) async fn append_update_to_file(
         &self,
@@ -1230,16 +1263,16 @@ fn transform_session_id_in_update(
 }
 /// Next `segment_NNN` index in `compaction_dir`: one past the highest existing
 /// segment, or 0 when none exist. Resume-safe — derived from disk, not memory.
-async fn next_compaction_segment_index(compaction_dir: &std::path::Path) -> u64 {
-    let Ok(mut entries) = tokio::fs::read_dir(compaction_dir).await else {
+fn next_compaction_segment_index_sync(compaction_dir: &std::path::Path) -> u64 {
+    let Ok(entries) = std::fs::read_dir(compaction_dir) else {
         return 0;
     };
     let mut next = 0u64;
-    while let Ok(Some(entry)) = entries.next_entry().await {
+    for entry in entries.flatten() {
         if let Some(n) = entry
             .file_name()
             .to_str()
-            .and_then(xai_chat_state::compaction_transcript::parse_segment_index)
+            .and_then(xai_compaction_transcript::parse_segment_index)
         {
             next = next.max(n + 1);
         }
@@ -1251,14 +1284,29 @@ impl StorageAdapter for JsonlStorageAdapter {
     async fn init_session(&self, info: &Info, model_id: acp::ModelId) -> io::Result<Summary> {
         self.create_session_dir_owner_only(info)?;
         let summary_path = self.summary_file(info);
-        if Path::new(&summary_path).exists() {
+        let lock_path = self.summary_lock_file(info);
+        let info_clone = info.clone();
+        let summary_path_for_init = summary_path.clone();
+        let lock_path_for_init = lock_path.clone();
+        let (mut summary, existed) = tokio::task::spawn_blocking(move || {
+            super::summary_write::init_or_load_summary_locked(
+                &summary_path_for_init,
+                &lock_path_for_init,
+                || {
+                    let mut summary = Summary::new(&info_clone, model_id)?;
+                    summary.sandbox_profile =
+                        xai_grok_sandbox::configured_profile_name().map(String::from);
+                    Ok(summary)
+                },
+            )
+        })
+        .await
+        .map_err(io::Error::other)??;
+
+        if existed {
             self.sync_parent_if_first_create_summary(info, &summary_path)?;
             tracing::info!("Loading existing session from JSONL");
-            let bytes = tokio::fs::read(&summary_path).await?;
-            let mut summary = serde_json::from_slice::<Summary>(&bytes)
-                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
             if summary.session_kind.is_none() || summary.worktree_label.is_none() {
-                let lock_path = self.summary_lock_file(info);
                 summary = tokio::task::spawn_blocking(move || {
                     super::summary_write::repair_untagged_worktree_summary(
                         &mut summary,
@@ -1270,14 +1318,10 @@ impl StorageAdapter for JsonlStorageAdapter {
                 .await
                 .map_err(io::Error::other)?;
             }
-            Ok(summary)
         } else {
             tracing::info!("Creating new session in JSONL");
-            let mut summary = Summary::new(info, model_id)?;
-            summary.sandbox_profile = xai_grok_sandbox::configured_profile_name().map(String::from);
-            self.write_summary_sync(info, &summary)?;
-            Ok(summary)
         }
+        Ok(summary)
     }
     async fn update_session_title(&self, info: &Info, session_title: String) -> io::Result<()> {
         self.apply_summary_patch(
@@ -1641,48 +1685,49 @@ impl StorageAdapter for JsonlStorageAdapter {
         let json = serde_json::to_vec_pretty(manifest)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         let target = self.workflow_run_state_file(info, &manifest.state.run_id)?;
-        if let Some(parent) = target.parent() {
-            tokio::fs::create_dir_all(parent).await?;
-            if parent.join("cleared").is_file() {
-                return Ok(());
+        let run_id = manifest.state.run_id.clone();
+        let incoming_revision = manifest.state.revision;
+        tokio::task::spawn_blocking(move || -> io::Result<()> {
+            if let Some(parent) = target.parent() {
+                std::fs::create_dir_all(parent)?;
             }
-        }
-        if target.is_file()
-            && let Ok(existing) = tokio::fs::read(&target).await
-            && let Ok(on_disk) = serde_json::from_slice::<
-                crate::session::workflow::store::WorkflowRunManifest,
-            >(&existing)
-            && on_disk.state.run_id == manifest.state.run_id
-            && on_disk.state.revision > manifest.state.revision
-        {
-            tracing::debug!(
-                run_id = %manifest.state.run_id,
-                on_disk_revision = on_disk.state.revision,
-                incoming_revision = manifest.state.revision,
-                "skipping stale workflow manifest write"
-            );
-            return Ok(());
-        }
-        let tmp = target.with_extension(format!(
-            "json.{}.{}.tmp",
-            std::process::id(),
-            uuid::Uuid::now_v7().simple()
-        ));
-        tokio::fs::write(&tmp, json).await?;
-        #[cfg(windows)]
-        match tokio::fs::remove_file(&target).await {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => {
-                let _ = tokio::fs::remove_file(&tmp).await;
-                return Err(error);
-            }
-        }
-        if let Err(error) = tokio::fs::rename(&tmp, &target).await {
-            let _ = tokio::fs::remove_file(&tmp).await;
-            return Err(error);
-        }
-        Ok(())
+            let lock_path = target.with_extension("json.lock");
+            let lock = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&lock_path)?;
+            lock.lock_exclusive()?;
+            let result = (|| -> io::Result<()> {
+                if let Some(parent) = target.parent()
+                    && parent.join("cleared").is_file()
+                {
+                    return Ok(());
+                }
+                if target.is_file()
+                    && let Ok(existing) = std::fs::read(&target)
+                    && let Ok(on_disk) = serde_json::from_slice::<
+                        crate::session::workflow::store::WorkflowRunManifest,
+                    >(&existing)
+                    && on_disk.state.run_id == run_id
+                    && on_disk.state.revision > incoming_revision
+                {
+                    tracing::debug!(
+                        run_id = %run_id,
+                        on_disk_revision = on_disk.state.revision,
+                        incoming_revision,
+                        "skipping stale workflow manifest write"
+                    );
+                    return Ok(());
+                }
+                super::write_bytes_atomic(&target, &json)
+            })();
+            let _ = lock.unlock();
+            result
+        })
+        .await
+        .map_err(io::Error::other)?
     }
     async fn delete_workflow_run_state(&self, info: &Info, run_id: &str) -> io::Result<()> {
         let target = self.workflow_run_state_file(info, run_id)?;
@@ -1722,7 +1767,7 @@ impl StorageAdapter for JsonlStorageAdapter {
                 &self.goal_mode_state_file(info),
             )?;
         let workflow_runs = self.load_workflow_runs_sync(info)?;
-        let rewind_points = self.read_jsonl::<RewindPoint>(self.rewind_points_file(info))?;
+        let rewind_points = self.read_rewind_points_sync(&self.rewind_points_file(info))?;
         let result = PersistedData {
             summary,
             chat_history,
@@ -1832,26 +1877,42 @@ impl StorageAdapter for JsonlStorageAdapter {
         tokio::task::spawn_blocking(move || {
             let adapter = adapter_clone;
             let path = adapter.rewind_points_file(&info_clone);
-            adapter.read_jsonl::<RewindPoint>(path)
+            adapter.read_rewind_points_sync(&path)
         })
         .await
         .map_err(io::Error::other)?
     }
     async fn truncate_rewind_points_from(&self, info: &Info, from_index: usize) -> io::Result<()> {
-        let points = self.load_rewind_points(info).await?;
-        let filtered: Vec<RewindPoint> = points
-            .into_iter()
-            .filter(|p| p.prompt_index < from_index)
-            .collect();
-        self.write_jsonl(self.rewind_points_file(info), &filtered)
-            .await
+        let path = self.rewind_points_file(info);
+        let adapter = self.clone();
+        tokio::task::spawn_blocking(move || -> io::Result<()> {
+            let _lock = super::compression::lock_history(&path)?;
+            let points = adapter.read_rewind_points_sync(&path)?;
+            let filtered: Vec<RewindPoint> = points
+                .into_iter()
+                .filter(|p| p.prompt_index < from_index)
+                .collect();
+            let bytes = super::to_jsonl_bytes(&filtered)?;
+            super::write_bytes_atomic(&path, &bytes)
+        })
+        .await
+        .map_err(io::Error::other)?
     }
     async fn merge_rewind_points_from(&self, info: &Info, target_index: usize) -> io::Result<()> {
-        let points = self.load_rewind_points(info).await?;
-        let merged =
-            xai_grok_workspace::session::file_state::merge_rewind_points_from(points, target_index);
-        self.write_jsonl(self.rewind_points_file(info), &merged)
-            .await
+        let path = self.rewind_points_file(info);
+        let adapter = self.clone();
+        tokio::task::spawn_blocking(move || -> io::Result<()> {
+            let _lock = super::compression::lock_history(&path)?;
+            let points = adapter.read_rewind_points_sync(&path)?;
+            let merged = xai_grok_workspace::session::file_state::merge_rewind_points_from(
+                points,
+                target_index,
+            );
+            let bytes = super::to_jsonl_bytes(&merged)?;
+            super::write_bytes_atomic(&path, &bytes)
+        })
+        .await
+        .map_err(io::Error::other)?
     }
     async fn compress_history(&self, info: &Info) -> io::Result<()> {
         let paths = [self.chat_file(info), self.updates_file(info)];
@@ -1907,14 +1968,40 @@ impl StorageAdapter for JsonlStorageAdapter {
     }
     async fn backup_chat_history_before_strip(&self, info: &Info) -> io::Result<()> {
         let path = self.chat_file(info);
-        let backup = path.with_extension("jsonl.pre-strip");
-        if !tokio::fs::try_exists(&path).await? || tokio::fs::try_exists(&backup).await? {
-            return Ok(());
-        }
-        let staging = path.with_extension("jsonl.pre-strip.tmp");
-        tokio::fs::copy(&path, &staging).await?;
-        tokio::fs::rename(&staging, &backup).await?;
-        Ok(())
+        tokio::task::spawn_blocking(move || -> io::Result<()> {
+            if !path.exists() {
+                return Ok(());
+            }
+            let _lock = super::compression::lock_history(&path)?;
+            let backup = path.with_extension("jsonl.pre-strip");
+            if !path.exists() || backup.exists() {
+                return Ok(());
+            }
+            let bytes = std::fs::read(&path)?;
+            let tmp = path.with_extension("jsonl.pre-strip.tmp");
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(&tmp)?;
+            if let Err(error) = (|| -> io::Result<()> {
+                file.write_all(&bytes)?;
+                file.flush()?;
+                super::sync_file_durable(&file)
+            })() {
+                drop(file);
+                let _ = std::fs::remove_file(&tmp);
+                return Err(error);
+            }
+            drop(file);
+            if let Err(error) = std::fs::rename(&tmp, &backup) {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(error);
+            }
+            super::sync_parent_dir_durable(&backup)
+        })
+        .await
+        .map_err(io::Error::other)?
     }
     async fn replace_chat_history(
         &self,
@@ -2032,11 +2119,15 @@ impl StorageAdapter for JsonlStorageAdapter {
         checkpoint: &crate::extensions::notification::CompactionCheckpointFile,
     ) -> io::Result<()> {
         let dir = self.session_dir(info).join("compaction_checkpoints");
-        tokio::fs::create_dir_all(&dir).await?;
         let path = dir.join(format!("{}.json", checkpoint.checkpoint_id));
         let bytes = serde_json::to_vec_pretty(checkpoint)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        tokio::fs::write(path, bytes).await
+        tokio::task::spawn_blocking(move || -> io::Result<()> {
+            std::fs::create_dir_all(&dir)?;
+            super::write_bytes_atomic(&path, &bytes)
+        })
+        .await
+        .map_err(io::Error::other)?
     }
     async fn write_compaction_request(
         &self,
@@ -2067,37 +2158,61 @@ impl StorageAdapter for JsonlStorageAdapter {
         info: &Info,
         segment: &crate::extensions::notification::CompactionSegmentFile,
     ) -> io::Result<()> {
-        use tokio::io::AsyncWriteExt;
-        use xai_chat_state::compaction_transcript::{
-            COMPACTION_DIR, INDEX_FILE, INDEX_HEADER, extract_keywords, render_index_row,
-            render_segment_md, segment_filename,
+        use xai_compaction_transcript::{
+            COMPACTION_DIR, CompactionDetail as TranscriptDetail, INDEX_FILE, INDEX_HEADER,
+            extract_keywords, render_index_row, render_segment_md, segment_filename,
         };
-        let base = self.session_dir(info).join(COMPACTION_DIR);
-        tokio::fs::create_dir_all(&base).await?;
-        let index = next_compaction_segment_index(&base).await;
-        let md = render_segment_md(
-            &segment.items,
-            &segment.summary,
-            index,
-            segment.detail,
-            &segment.timestamp,
-        );
-        tokio::fs::write(base.join(segment_filename(index)), md.as_bytes()).await?;
-        let index_path = base.join(INDEX_FILE);
-        let needs_header = !tokio::fs::try_exists(&index_path).await.unwrap_or(false);
-        let mut f = tokio::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&index_path)
-            .await?;
-        if needs_header {
-            f.write_all(INDEX_HEADER.as_bytes()).await?;
-        }
-        let keywords = extract_keywords(&segment.summary);
-        let row = render_index_row(index, segment.items.len(), md.len(), &keywords);
-        f.write_all(row.as_bytes()).await?;
-        f.flush().await?;
-        Ok(())
+        let session_dir = self.session_dir(info);
+        let base = session_dir.join(COMPACTION_DIR);
+        let items = segment.items.clone();
+        let summary = segment.summary.clone();
+        let timestamp = segment.timestamp.clone();
+        let detail = match segment.detail {
+            xai_chat_state::CompactionDetail::None => TranscriptDetail::None,
+            xai_chat_state::CompactionDetail::Minimal => TranscriptDetail::Minimal,
+            xai_chat_state::CompactionDetail::Balanced => TranscriptDetail::Balanced,
+            xai_chat_state::CompactionDetail::Verbose => TranscriptDetail::Verbose,
+        };
+        tokio::task::spawn_blocking(move || -> io::Result<()> {
+            std::fs::create_dir_all(&base)?;
+            let lock_path = session_dir.join("compaction.lock");
+            let lock = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&lock_path)?;
+            lock.lock_exclusive()?;
+            let result = (|| -> io::Result<()> {
+                let index = next_compaction_segment_index_sync(&base);
+                let md = render_segment_md(&items, &summary, index, detail, &timestamp);
+                let seg_path = base.join(segment_filename(index));
+                super::write_bytes_atomic(&seg_path, md.as_bytes())?;
+
+                let index_path = base.join(INDEX_FILE);
+                let needs_header = !index_path.exists();
+                let mut f = OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&index_path)?;
+                if needs_header {
+                    f.write_all(INDEX_HEADER.as_bytes())?;
+                }
+                let keywords = extract_keywords(&summary);
+                let row = render_index_row(index, items.len(), md.len(), &keywords);
+                f.write_all(row.as_bytes())?;
+                f.flush()?;
+                super::sync_file_durable(&f)?;
+                if needs_header {
+                    super::sync_parent_dir_durable(&index_path)?;
+                }
+                Ok(())
+            })();
+            let _ = lock.unlock();
+            result
+        })
+        .await
+        .map_err(io::Error::other)?
     }
     async fn read_compaction_checkpoint(
         &self,
@@ -2122,10 +2237,19 @@ const MAX_LOADED_IMAGE_BYTES: usize = 20 * 1024 * 1024;
 ///
 /// Returns the number of images stripped.
 pub(crate) fn strip_invalid_images(items: &mut [ConversationItem]) -> usize {
+    fn invalid_url(url: &str) -> bool {
+        url.starts_with("data:") && !is_valid_data_uri_image(url)
+    }
     fn invalid(part: &ContentPart) -> bool {
         match part {
-            ContentPart::Image { url } => url.starts_with("data:") && !is_valid_data_uri_image(url),
+            ContentPart::Image { url } => invalid_url(url),
             _ => false,
+        }
+    }
+    fn invalid_ordered(part: &xai_grok_sampling_types::CustomToolOutputContent) -> bool {
+        match part {
+            xai_grok_sampling_types::CustomToolOutputContent::Image { url, .. } => invalid_url(url),
+            xai_grok_sampling_types::CustomToolOutputContent::Text { .. } => false,
         }
     }
     let mut stripped = 0usize;
@@ -2144,9 +2268,18 @@ pub(crate) fn strip_invalid_images(items: &mut [ConversationItem]) -> usize {
                 }
             }
             ConversationItem::ToolResult(t) => {
-                let before = t.images.len();
+                let before_images = t.images.len();
                 t.images.retain(|part| !invalid(part));
-                stripped += before - t.images.len();
+                stripped += before_images - t.images.len();
+
+                let before_ordered = t.ordered_content.len();
+                t.ordered_content.retain(|part| !invalid_ordered(part));
+                stripped += before_ordered - t.ordered_content.len();
+            }
+            ConversationItem::CustomToolOutput(output) => {
+                let before = output.content.len();
+                output.content.retain(|part| !invalid_ordered(part));
+                stripped += before - output.content.len();
             }
             _ => {}
         }

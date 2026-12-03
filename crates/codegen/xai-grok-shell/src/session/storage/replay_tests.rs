@@ -1401,3 +1401,98 @@ fn child_lookup_hinted_only_skips_scan_when_fast_path_misses() {
         "HintedOnly miss must not stream a foreign-cwd file"
     );
 }
+
+#[test]
+fn inv_cm_15_replay_hides_legacy_codemode_exec_and_keeps_legitimate_mcp_exec() {
+    use xai_grok_sampling_types::{AssistantItem, ConversationItem, ToolCall};
+
+    let home = tempfile::tempdir().unwrap();
+    let cwd = "/tmp/inv-cm-15";
+    let encoded = xai_grok_config::encode_cwd_dirname(cwd);
+    let sid = "inv-cm-15-session";
+    let dir = home.path().join("sessions").join(&encoded).join(sid);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join(SUMMARY_FILE), "{}").unwrap();
+
+    // Seed chat_history.jsonl with a Code Mode FunctionEnvelope exec call (no _meta in updates)
+    // AND a legitimate MCP tool named "exec" with unrelated args.
+    let history = vec![
+        ConversationItem::Assistant(AssistantItem {
+            content: "".into(),
+            tool_calls: vec![
+                ToolCall {
+                    id: "cm_exec_1".into(),
+                    name: "exec".into(),
+                    arguments: serde_json::json!({"source": "await tools.read_file({path:'a'})"})
+                        .to_string()
+                        .into(),
+                    thought_signature: None,
+                },
+                ToolCall {
+                    id: "mcp_exec_1".into(),
+                    name: "exec".into(),
+                    arguments: serde_json::json!({"cmd": "ls"}).to_string().into(),
+                    thought_signature: None,
+                },
+            ],
+            model_id: None,
+            model_fingerprint: None,
+            reasoning_effort: None,
+        }),
+        ConversationItem::tool_result("cm_exec_1", "done"),
+        ConversationItem::tool_result("mcp_exec_1", "file.txt"),
+    ];
+    let mut chat_jsonl = String::new();
+    for item in &history {
+        chat_jsonl.push_str(&serde_json::to_string(item).unwrap());
+        chat_jsonl.push('\n');
+    }
+    std::fs::write(dir.join(super::CHAT_HISTORY_FILE), chat_jsonl).unwrap();
+
+    // Updates have NO explicit codeModeTransport _meta on cm_exec_1 (legacy session),
+    // plus a legitimate MCP "exec" tool call with a plain string rawInput.
+    let cm_start = acp_envelope(
+        r#"{"sessionUpdate":"tool_call","toolCallId":"cm_exec_1","title":"exec","rawInput":{"source":"await tools.read_file({path:'a'})"},"status":"pending"}"#,
+    );
+    let cm_done = acp_envelope(
+        r#"{"sessionUpdate":"tool_call_update","toolCallId":"cm_exec_1","status":"completed","rawOutput":{"cell_id":"cell_1","output":"ok"}}"#,
+    );
+    let mcp_start = acp_envelope(
+        r#"{"sessionUpdate":"tool_call","toolCallId":"mcp_exec_1","title":"exec","rawInput":"plain string arg","status":"pending"}"#,
+    );
+    let mcp_done = acp_envelope(
+        r#"{"sessionUpdate":"tool_call_update","toolCallId":"mcp_exec_1","status":"completed","rawOutput":{"stdout":"file.txt"}}"#,
+    );
+    std::fs::write(
+        dir.join(UPDATES_FILE),
+        format!("{cm_start}\n{cm_done}\n{mcp_start}\n{mcp_done}\n"),
+    )
+    .unwrap();
+
+    let updates_path = dir.join(UPDATES_FILE);
+    let hint = ReplayPathHint {
+        parent_cwd: Some(std::path::Path::new(cwd)),
+        child_cwd: None,
+        fallback: ReplayLookupFallback::HintedOnly,
+    };
+    assert!(
+        replay_would_emit(sid, home.path(), hint).unwrap(),
+        "legitimate MCP exec tool must make replay emit"
+    );
+
+    let mut emitted_ids = Vec::new();
+    for_each_replay_update_in_file(&updates_path, |u| match &u {
+        acp::SessionUpdate::ToolCall(tc) => emitted_ids.push(tc.tool_call_id.0.to_string()),
+        acp::SessionUpdate::ToolCallUpdate(tu) => emitted_ids.push(tu.tool_call_id.0.to_string()),
+        _ => {}
+    })
+    .unwrap();
+    assert!(
+        !emitted_ids.iter().any(|id| id == "cm_exec_1"),
+        "legacy Code Mode exec transport must be suppressed on replay: {emitted_ids:?}"
+    );
+    assert!(
+        emitted_ids.iter().any(|id| id == "mcp_exec_1"),
+        "legitimate MCP exec tool must survive replay: {emitted_ids:?}"
+    );
+}

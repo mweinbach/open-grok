@@ -2406,3 +2406,85 @@ fn point_fork_plan_restriction_handles_transitions_and_corruption() {
     std::fs::write(&source, b"{truncated").unwrap();
     assert!(copy_point_fork_plan_restriction(&source, &tmp.path().join("invalid.json")).is_err());
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn inv_stor_41_point_fork_rejects_symlink_compaction_checkpoint() {
+    use crate::extensions::notification::{
+        CompactionCheckpointInfo, SessionNotification as XaiNotification,
+        SessionUpdate as XaiUpdate,
+    };
+
+    let tmp = TempDir::new().unwrap();
+    let adapter = JsonlStorageAdapter::with_root(tmp.path().to_path_buf());
+    let source = Info {
+        id: acp::SessionId::new("symlink-cp-source"),
+        cwd: "/project".into(),
+    };
+    adapter
+        .init_session(&source, acp::ModelId::new("grok-4"))
+        .await
+        .unwrap();
+
+    // Plant an external secret file and symlink compaction_checkpoints/cp.json to it.
+    let outside = tmp.path().join("outside-secret.json");
+    std::fs::write(
+        &outside,
+        serde_json::json!({
+            "checkpoint_id": "cp",
+            "prompt_index_at_compaction": 1,
+            "compacted_history": [],
+            "schema_version": 1,
+            "created_at": "2026-01-01T00:00:00Z",
+            "original_user_info": null,
+            "reread_file_paths": []
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let cp_dir = adapter.session_dir(&source).join("compaction_checkpoints");
+    std::fs::create_dir_all(&cp_dir).unwrap();
+    std::os::unix::fs::symlink(&outside, cp_dir.join("cp.json")).unwrap();
+
+    let cp_update = SessionUpdate::Xai(Box::new(XaiNotification {
+        session_id: source.id.clone(),
+        update: XaiUpdate::CompactionCheckpoint(Box::new(CompactionCheckpointInfo {
+            checkpoint_id: "cp".into(),
+            prompt_index_at_compaction: 1,
+            checkpoint_file: "compaction_checkpoints/cp.json".into(),
+            auto_continue: None,
+            schema_version: 1,
+            created_at: "2026-01-01T00:00:00Z".into(),
+        })),
+        meta: None,
+    }));
+    for u in [
+        fork_user_chunk("symlink-cp-source", "P0", 0),
+        fork_agent_chunk("symlink-cp-source", "A0"),
+        cp_update,
+        fork_user_chunk("symlink-cp-source", "P1", 1),
+        fork_agent_chunk("symlink-cp-source", "A1"),
+    ] {
+        adapter.append_update(&source, &u).await.unwrap();
+    }
+    for item in [chat_user("P1", 1), ConversationItem::assistant("A1")] {
+        adapter.append_chat_message(&source, &item).await.unwrap();
+    }
+
+    let target = Info {
+        id: acp::SessionId::new("symlink-cp-target"),
+        cwd: "/project".into(),
+    };
+    let err = adapter
+        .copy_new_session_data_sync(
+            &source,
+            &target,
+            CopySessionOptions {
+                target_prompt_index: Some(1),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    assert!(!adapter.session_dir(&target).exists());
+}

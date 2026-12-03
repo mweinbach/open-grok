@@ -260,70 +260,102 @@ pub(crate) mod chat_rebuild {
 
     use agent_client_protocol as acp;
 
-    use super::{CHAT_HISTORY_FILE, SessionUpdate, UPDATES_FILE, UpdatesIterator};
+    use super::{CHAT_HISTORY_FILE, SessionUpdate, UPDATES_FILE};
     use crate::sampling::{AssistantItem, ContentPart, ConversationItem, ToolCall};
 
-    /// Rebuild `chat_history.jsonl` from `updates.jsonl` alone. Builds a temp file and
-    /// renames it over the target, so a failed rebuild leaves the existing cache intact
-    /// rather than a truncated partial that load would trust.
+    /// Rebuild `chat_history.jsonl` from `updates.jsonl` alone. Builds a temp file,
+    /// fsyncs it, and renames it atomically over the target, honoring `RewindMarker`
+    /// timeline branches and seeding from `CompactionCheckpoint` artifacts so a failed
+    /// rebuild never corrupts the existing cache and compaction checkpoints never
+    /// truncate history to 0 bytes.
     pub(crate) fn rebuild_chat_history(dir: &Path) -> io::Result<usize> {
-        use std::io::{Seek, Write};
-
         let updates_path = dir.join(UPDATES_FILE);
-        let Some(mut iter) = UpdatesIterator::open(&updates_path)? else {
-            return Ok(0);
+        let raw_updates = match xai_file_utils::session_file::read_to_string(&updates_path) {
+            Ok(s) => s,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(0),
+            Err(err) => return Err(err),
         };
+
+        let non_empty: Vec<&str> = raw_updates
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .collect();
+        let live_lines = super::filter_rewind_lines(non_empty);
+
+        let mut reducer = ChatReducer::new();
+        let mut rebuilt_items: Vec<ConversationItem> = Vec::new();
+
+        for line in live_lines {
+            let Ok(update) = super::SessionUpdateEnvelope::from_str(line) else {
+                continue;
+            };
+            if let SessionUpdate::Xai(ref notification) = update
+                && let crate::extensions::notification::SessionUpdate::CompactionCheckpoint(
+                    ref info,
+                ) = notification.update
+            {
+                reducer.reset();
+                rebuilt_items.clear();
+                match load_checkpoint_history_safe(dir, &info.checkpoint_file) {
+                    Ok(history) => rebuilt_items.extend(history),
+                    Err(err) => {
+                        tracing::warn!(
+                            path = %info.checkpoint_file,
+                            error = %err,
+                            "chat_rebuild: could not load compaction checkpoint; continuing from post-compaction updates"
+                        );
+                    }
+                }
+                continue;
+            }
+            rebuilt_items.extend(reducer.process(&update));
+        }
+        rebuilt_items.extend(reducer.flush());
 
         let chat_path = dir.join(CHAT_HISTORY_FILE);
         let _lock = super::compression::lock_history(&chat_path)?;
-        let tmp_path = dir.join(format!("{CHAT_HISTORY_FILE}.{}.tmp", uuid::Uuid::now_v7()));
-        let file = std::fs::File::create(&tmp_path)?;
-        let mut writer = std::io::BufWriter::new(file);
-        let mut reducer = ChatReducer::new();
+        let bytes = super::to_jsonl_bytes(&rebuilt_items)?;
+        super::write_bytes_atomic(&chat_path, &bytes)?;
+        Ok(rebuilt_items.len())
+    }
 
-        for result in iter.by_ref() {
-            let update = match result {
-                Ok(u) => u,
-                Err(_) => continue,
-            };
-
-            for item in reducer.process(&update) {
-                if let Ok(line) = serde_json::to_string(&item) {
-                    let _ = writer.write_all(line.as_bytes());
-                    let _ = writer.write_all(b"\n");
-                }
-            }
-
-            // CompactionCheckpoint: truncate file and reset
-            if reducer.should_truncate() {
-                reducer.clear_truncate_flag();
-                let _ = writer.seek(std::io::SeekFrom::Start(0));
-                let _ = writer.get_mut().set_len(0);
-            }
+    fn load_checkpoint_history_safe(
+        session_dir: &Path,
+        checkpoint_file: &str,
+    ) -> io::Result<Vec<ConversationItem>> {
+        let relative = Path::new(checkpoint_file);
+        if relative.parent() != Some(Path::new("compaction_checkpoints"))
+            || relative.file_name().is_none()
+            || !relative
+                .components()
+                .all(|c| matches!(c, std::path::Component::Normal(_)))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid compaction checkpoint path",
+            ));
         }
-
-        if let Err(error) = iter.finish() {
-            drop(writer);
-            let _ = std::fs::remove_file(&tmp_path);
-            return Err(error);
+        let checkpoint_dir = session_dir.join("compaction_checkpoints");
+        let dir_meta = std::fs::symlink_metadata(&checkpoint_dir)?;
+        if !dir_meta.file_type().is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "compaction_checkpoints is not a real directory",
+            ));
         }
-        for item in reducer.flush() {
-            if let Ok(line) = serde_json::to_string(&item) {
-                let _ = writer.write_all(line.as_bytes());
-                let _ = writer.write_all(b"\n");
-            }
+        let full = session_dir.join(relative);
+        let meta = std::fs::symlink_metadata(&full)?;
+        if !meta.file_type().is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "compaction checkpoint is not a regular file",
+            ));
         }
-
-        if let Err(e) = writer.flush() {
-            let _ = std::fs::remove_file(&tmp_path);
-            return Err(e);
-        }
-        drop(writer);
-        if let Err(e) = std::fs::rename(&tmp_path, &chat_path) {
-            let _ = std::fs::remove_file(&tmp_path);
-            return Err(e);
-        }
-        Ok(reducer.count())
+        let bytes = std::fs::read(&full)?;
+        let checkpoint: crate::extensions::notification::CompactionCheckpointFile =
+            serde_json::from_slice(&bytes)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        Ok(checkpoint.compacted_history)
     }
 
     /// Reduces ACP session updates into conversation items.
@@ -337,11 +369,9 @@ pub(crate) mod chat_rebuild {
 
         in_user_turn: bool,
         has_agent_content: bool,
-        needs_truncate: bool,
 
         tool_args: HashMap<String, String>,
         emitted_tool_results: HashSet<String>,
-        item_count: usize,
     }
 
     impl ChatReducer {
@@ -352,10 +382,8 @@ pub(crate) mod chat_rebuild {
                 agent_tool_calls: Vec::new(),
                 in_user_turn: false,
                 has_agent_content: false,
-                needs_truncate: false,
                 tool_args: HashMap::new(),
                 emitted_tool_results: HashSet::new(),
-                item_count: 0,
             }
         }
 
@@ -385,7 +413,6 @@ pub(crate) mod chat_rebuild {
             match update {
                 XaiUpdate::CompactionCheckpoint(_) => {
                     self.reset();
-                    self.needs_truncate = true;
                     Vec::new()
                 }
                 _ => Vec::new(), // DiffReview, MemoryFlush, etc. not needed
@@ -418,9 +445,8 @@ pub(crate) mod chat_rebuild {
                 }
                 acp::ContentBlock::Audio(audio) => {
                     if !audio.data.is_empty() {
-                        let mime = xai_grok_sampling_types::normalize_gemini_media_mime(
-                            &audio.mime_type,
-                        );
+                        let mime =
+                            xai_grok_sampling_types::normalize_gemini_media_mime(&audio.mime_type);
                         let mime_type = if mime.is_empty() {
                             "audio/wav".to_owned()
                         } else {
@@ -572,7 +598,6 @@ pub(crate) mod chat_rebuild {
 
             let content = extract_tool_result_text(fields);
             let item = ConversationItem::tool_result(id.to_string(), content);
-            self.item_count += 1;
             out.push(item);
             out
         }
@@ -582,7 +607,6 @@ pub(crate) mod chat_rebuild {
                 return None;
             }
             let item = ConversationItem::user_with_parts(std::mem::take(&mut self.user_parts));
-            self.item_count += 1;
             Some(item)
         }
 
@@ -598,7 +622,6 @@ pub(crate) mod chat_rebuild {
                 reasoning_effort: None,
             });
             self.has_agent_content = false;
-            self.item_count += 1;
             Some(item)
         }
 
@@ -617,19 +640,6 @@ pub(crate) mod chat_rebuild {
             self.emitted_tool_results.clear();
             self.in_user_turn = false;
             self.has_agent_content = false;
-            self.item_count = 0;
-        }
-
-        fn should_truncate(&self) -> bool {
-            self.needs_truncate
-        }
-
-        fn clear_truncate_flag(&mut self) {
-            self.needs_truncate = false;
-        }
-
-        fn count(&self) -> usize {
-            self.item_count
         }
     }
 
@@ -1932,16 +1942,43 @@ fn code_mode_transport_call_ids<'a>(
             _ => None,
         })
         .collect::<std::collections::HashSet<_>>();
+    let cell_id_bearing_call_ids = persisted
+        .iter()
+        .filter_map(|persisted| match &persisted.update {
+            acp::SessionUpdate::ToolCall(call)
+                if raw_cell_id(call.raw_output.as_ref()).is_some() =>
+            {
+                Some(call.tool_call_id.clone())
+            }
+            acp::SessionUpdate::ToolCallUpdate(update)
+                if raw_cell_id(update.fields.raw_output.as_ref()).is_some() =>
+            {
+                Some(update.tool_call_id.clone())
+            }
+            _ => None,
+        })
+        .collect::<std::collections::HashSet<_>>();
+
+    fn is_legacy_function_envelope_exec_input(value: &serde_json::Value) -> bool {
+        let Some(obj) = value.as_object() else {
+            return false;
+        };
+        obj.get("source").is_some_and(serde_json::Value::is_string)
+            && obj
+                .keys()
+                .all(|key| matches!(key.as_str(), "source" | "yield_time_ms" | "max_tokens"))
+    }
+
     let legacy_exec_ids = persisted
         .iter()
         .filter_map(|persisted| match &persisted.update {
             acp::SessionUpdate::ToolCall(call)
                 if call.title == xai_grok_code_mode_protocol::PUBLIC_TOOL_NAME
                     && call.kind == acp::ToolKind::Other
-                    && call
-                        .raw_input
-                        .as_ref()
-                        .is_some_and(serde_json::Value::is_string) =>
+                    && cell_id_bearing_call_ids.contains(&call.tool_call_id)
+                    && call.raw_input.as_ref().is_some_and(|v| {
+                        v.is_string() || is_legacy_function_envelope_exec_input(v)
+                    }) =>
             {
                 Some(call.tool_call_id.clone())
             }

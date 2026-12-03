@@ -1,6 +1,7 @@
 //! Relocation journal types, validation, lease, and commit-aware persistence.
 
 use std::fs::{self, File, OpenOptions};
+use std::io;
 use std::path::{Path, PathBuf};
 
 use fs2::FileExt;
@@ -116,29 +117,57 @@ impl Drop for RelocationLease {
     }
 }
 
+#[cfg(unix)]
+fn same_file_identity(file: &File, path: &Path) -> io::Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+    let fd_meta = file.metadata()?;
+    let path_meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    Ok(path_meta.is_file() && fd_meta.dev() == path_meta.dev() && fd_meta.ino() == path_meta.ino())
+}
+
+#[cfg(not(unix))]
+fn same_file_identity(_file: &File, path: &Path) -> io::Result<bool> {
+    Ok(path.is_file())
+}
+
 pub(super) fn acquire(grok_home: &Path, session_id: &str) -> Result<RelocationLease> {
     validate_component("session id", session_id)?;
     let dir = relocation_dir(grok_home);
     create_dir_durable(&dir)?;
     let path = dir.join(format!("{session_id}.lock"));
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(&path)
-        .map_err(|e| io_error("open", &path, e))?;
-    match file.try_lock_exclusive() {
-        Ok(()) => {}
-        Err(error) if is_lock_contended(&error) => {
-            return Err(RelocationError::LeaseBusy(session_id.to_owned()));
+    // Retry if `sweep_stale_leases` unlinked the inode between `open` and
+    // `try_lock_exclusive`, so two holders can never simultaneously lock
+    // an unlinked inode and a freshly created inode for the same session.
+    const MAX_ACQUIRE_ATTEMPTS: usize = 8;
+    for _ in 0..MAX_ACQUIRE_ATTEMPTS {
+        let mut opts = OpenOptions::new();
+        opts.read(true).write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.custom_flags(libc::O_NOFOLLOW);
         }
-        Err(error) => return Err(io_error("lock", &path, error)),
+        let file = opts.open(&path).map_err(|e| io_error("open", &path, e))?;
+        match file.try_lock_exclusive() {
+            Ok(()) => {}
+            Err(error) if is_lock_contended(&error) => {
+                return Err(RelocationError::LeaseBusy(session_id.to_owned()));
+            }
+            Err(error) => return Err(io_error("lock", &path, error)),
+        }
+        if same_file_identity(&file, &path).map_err(|e| io_error("stat", &path, e))? {
+            return Ok(RelocationLease {
+                session_id: session_id.to_owned(),
+                file,
+            });
+        }
+        let _ = FileExt::unlock(&file);
     }
-    Ok(RelocationLease {
-        session_id: session_id.to_owned(),
-        file,
-    })
+    Err(RelocationError::LeaseBusy(session_id.to_owned()))
 }
 
 /// Lease files younger than this are never swept. Holding a lease never
@@ -185,11 +214,17 @@ pub(super) fn sweep_stale_leases(grok_home: &Path) -> usize {
             continue;
         };
         match file.try_lock_exclusive() {
-            // Unlink while still holding the lease: a racing `acquire` that
-            // opened the same inode fails closed with `LeaseBusy` instead of
-            // splitting the session's lease across two files.
+            // Re-verify path/inode identity and age under the lock before unlinking
+            // so a concurrently recreated live lease is never unlinked.
             Ok(()) => {
-                if fs::remove_file(&path).is_ok() {
+                let still_same_and_stale = same_file_identity(&file, &path).unwrap_or(false)
+                    && file
+                        .metadata()
+                        .ok()
+                        .and_then(|meta| meta.modified().ok())
+                        .and_then(|modified| modified.elapsed().ok())
+                        .is_some_and(|age| age >= LEASE_SWEEP_MIN_AGE);
+                if still_same_and_stale && fs::remove_file(&path).is_ok() {
                     removed += 1;
                 }
                 let _ = FileExt::unlock(&file);

@@ -2746,3 +2746,246 @@ async fn corrupt_usage_json_does_not_read_as_missing() {
     assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "{not-json");
 }
+
+#[tokio::test]
+async fn inv_stor_09_write_compaction_segment_redacts_codex_private_tools() {
+    use crate::extensions::notification::CompactionSegmentFile;
+    use xai_grok_sampling_types::{AssistantItem, ConversationItem, ToolCall};
+
+    let temp_dir = TempDir::new().unwrap();
+    let info = create_test_info();
+    let adapter = JsonlStorageAdapter::with_root(temp_dir.path().to_path_buf());
+    let segment = CompactionSegmentFile {
+        items: vec![
+            ConversationItem::user("run patch"),
+            ConversationItem::Assistant(AssistantItem {
+                content: "patching".into(),
+                tool_calls: vec![ToolCall {
+                    id: "c1".into(),
+                    name: "apply_patch".into(),
+                    arguments: "SECRET_PATCH_BODY_DO_NOT_LEAK".into(),
+                    thought_signature: None,
+                }],
+                model_id: None,
+                model_fingerprint: None,
+                reasoning_effort: None,
+            }),
+            ConversationItem::tool_result("c1", "applied"),
+        ],
+        summary: "patched file".to_string(),
+        detail: xai_chat_state::CompactionDetail::Verbose,
+        timestamp: "2026-01-01T00:00:00Z".to_string(),
+    };
+    adapter
+        .write_compaction_segment(&info, &segment)
+        .await
+        .unwrap();
+    let base = adapter
+        .session_dir(&info)
+        .join(xai_compaction_transcript::COMPACTION_DIR);
+    let md = std::fs::read_to_string(base.join("segment_000.md")).unwrap();
+    assert!(
+        !md.contains("SECRET_PATCH_BODY_DO_NOT_LEAK"),
+        "Codex private tool arguments must be redacted in compaction segments"
+    );
+    assert!(md.contains("[tool_request: apply_patch]"));
+    let index = std::fs::read_to_string(base.join("INDEX.md")).unwrap();
+    assert!(index.contains("| 000 | segment_000.md | 3 |"));
+}
+
+#[tokio::test]
+async fn inv_stor_34_init_session_preserves_monotonic_summary_fields_under_lock() {
+    let temp_dir = TempDir::new().unwrap();
+    let info = create_test_info();
+    let adapter = JsonlStorageAdapter::with_root(temp_dir.path().to_path_buf());
+    adapter.init_session(&info, default_model_id()).await.unwrap();
+    adapter.mark_ever_used_codex(&info).await.unwrap();
+    adapter
+        .append_chat_message(&info, &ConversationItem::user("hello"))
+        .await
+        .unwrap();
+
+    // Re-running init_session on an existing session must preserve ever_used_codex
+    // and existing counters instead of clobbering summary.json with defaults.
+    let summary = adapter.init_session(&info, default_model_id()).await.unwrap();
+    assert!(
+        summary.ever_used_codex,
+        "init_session must preserve ever_used_codex=true"
+    );
+    let reloaded = adapter.read_summary_sync(&info).unwrap();
+    assert!(reloaded.ever_used_codex);
+}
+
+#[tokio::test]
+async fn inv_stor_39_rewind_points_tolerates_torn_tail_and_strip_images_all_variants() {
+    use xai_grok_sampling_types::{
+        CustomToolOutputContent, CustomToolOutputItem, ToolResultItem,
+    };
+
+    let temp_dir = TempDir::new().unwrap();
+    let info = create_test_info();
+    let adapter = JsonlStorageAdapter::with_root(temp_dir.path().to_path_buf());
+    adapter.init_session(&info, default_model_id()).await.unwrap();
+
+    let point = xai_grok_workspace::session::file_state::RewindPoint {
+        prompt_index: 0,
+        created_at: chrono::Utc::now(),
+        file_snapshots: Default::default(),
+        after_snapshots: Default::default(),
+    };
+    adapter.append_rewind_point(&info, &point).await.unwrap();
+    // Simulate a torn trailing line from a mid-write crash.
+    let rw_path = adapter.session_dir(&info).join("rewind_points.jsonl");
+    {
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&rw_path)
+            .unwrap();
+        f.write_all(b"{\"prompt_index\":1,\"truncated").unwrap();
+    }
+    let loaded = adapter.load_rewind_points(&info).await.unwrap();
+    assert_eq!(loaded.len(), 1);
+    assert_eq!(loaded[0].prompt_index, 0);
+
+    // strip_invalid_images must also strip invalid data URIs in
+    // ToolResult.ordered_content and CustomToolOutput.content.
+    let bad_uri = "data:image/png;base64,!!!not-valid-base64!!!";
+    let mut items = vec![
+        ConversationItem::ToolResult(ToolResultItem {
+            tool_call_id: "t1".into(),
+            content: "ok".into(),
+            images: vec![],
+            ordered_content: vec![
+                CustomToolOutputContent::Text { text: "keep".into() },
+                CustomToolOutputContent::Image {
+                    url: bad_uri.into(),
+                    detail: Default::default(),
+                },
+            ],
+        }),
+        ConversationItem::CustomToolOutput(CustomToolOutputItem {
+            item_id: None,
+            call_id: "c1".into(),
+            name: Some("custom_tool".into()),
+            content: vec![
+                CustomToolOutputContent::Text { text: "keep2".into() },
+                CustomToolOutputContent::Image {
+                    url: bad_uri.into(),
+                    detail: Default::default(),
+                },
+            ],
+        }),
+    ];
+    let stripped = strip_invalid_images(&mut items);
+    assert_eq!(stripped, 2);
+    match &items[0] {
+        ConversationItem::ToolResult(t) => assert_eq!(t.ordered_content.len(), 1),
+        _ => panic!("expected ToolResult"),
+    }
+    match &items[1] {
+        ConversationItem::CustomToolOutput(c) => assert_eq!(c.content.len(), 1),
+        _ => panic!("expected CustomToolOutput"),
+    }
+}
+
+#[tokio::test]
+async fn inv_stor_40_rebuild_chat_history_honors_rewind_marker_and_compaction_checkpoint() {
+    use crate::extensions::notification::{
+        CompactionCheckpointFile, CompactionCheckpointInfo, SessionNotification as XaiNotification,
+        SessionUpdate as XaiUpdate,
+    };
+
+    let temp_dir = TempDir::new().unwrap();
+    let info = create_test_info();
+    let adapter = JsonlStorageAdapter::with_root(temp_dir.path().to_path_buf());
+    adapter.init_session(&info, default_model_id()).await.unwrap();
+
+    let checkpoint = CompactionCheckpointFile {
+        checkpoint_id: "cp1".into(),
+        prompt_index_at_compaction: 1,
+        compacted_history: vec![
+            ConversationItem::system("sys"),
+            ConversationItem::user("compacted summary"),
+        ],
+        schema_version: 1,
+        created_at: "2026-01-01T00:00:00Z".into(),
+        original_user_info: None,
+        reread_file_paths: vec![],
+    };
+    adapter
+        .write_compaction_checkpoint(&info, &checkpoint)
+        .await
+        .unwrap();
+
+    let mk_user = |text: &str, idx: usize| {
+        SessionUpdate::Acp(Box::new(acp::SessionNotification::new(
+            info.id.clone(),
+            acp::SessionUpdate::UserMessageChunk(
+                acp::ContentChunk::new(acp::ContentBlock::Text(acp::TextContent::new(text)))
+                    .meta(serde_json::json!({ "promptIndex": idx }).as_object().cloned()),
+            ),
+        )))
+    };
+    let mk_agent = |text: &str| {
+        SessionUpdate::Acp(Box::new(acp::SessionNotification::new(
+            info.id.clone(),
+            acp::SessionUpdate::AgentMessageChunk(acp::ContentChunk::new(
+                acp::ContentBlock::Text(acp::TextContent::new(text)),
+            )),
+        )))
+    };
+
+    for update in [
+        mk_user("pre-compact prompt", 0),
+        mk_agent("pre-compact reply"),
+        SessionUpdate::Xai(Box::new(XaiNotification {
+            session_id: info.id.clone(),
+            update: XaiUpdate::CompactionCheckpoint(Box::new(CompactionCheckpointInfo {
+                checkpoint_id: "cp1".into(),
+                prompt_index_at_compaction: 1,
+                checkpoint_file: "compaction_checkpoints/cp1.json".into(),
+                auto_continue: None,
+                schema_version: 1,
+                created_at: "2026-01-01T00:00:00Z".into(),
+            })),
+            meta: None,
+        })),
+        mk_user("kept turn", 1),
+        mk_agent("kept reply"),
+        mk_user("rewound turn", 2),
+        mk_agent("rewound reply"),
+        SessionUpdate::Xai(Box::new(XaiNotification {
+            session_id: info.id.clone(),
+            update: XaiUpdate::RewindMarker {
+                target_prompt_index: 2,
+                created_at: "2026-01-01T00:00:01Z".into(),
+            },
+            meta: None,
+        })),
+        mk_user("new branch turn", 2),
+        mk_agent("new branch reply"),
+    ] {
+        adapter.append_update(&info, &update).await.unwrap();
+    }
+
+    let dir = adapter.session_dir(&info);
+    let count = super::super::chat_rebuild::rebuild_chat_history(&dir).unwrap();
+    assert!(
+        count >= 6,
+        "rebuilt chat must retain checkpoint + live post-compaction turns, got {count}"
+    );
+    let loaded = adapter.load_session(&info).await.unwrap();
+    let texts: Vec<_> = loaded
+        .chat_history
+        .iter()
+        .map(ConversationItem::text_content)
+        .collect();
+    assert!(texts.iter().any(|t| t == "compacted summary"));
+    assert!(texts.iter().any(|t| t == "kept turn"));
+    assert!(texts.iter().any(|t| t == "new branch turn"));
+    assert!(
+        !texts.iter().any(|t| t == "rewound turn"),
+        "rewound turns must be excluded from rebuilt chat_history.jsonl: {texts:?}"
+    );
+}

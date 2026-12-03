@@ -343,6 +343,34 @@ pub(crate) fn apply_patch_locked(
     result
 }
 
+/// Atomically load an existing `summary.json` or initialize a new one under
+/// `summary.json.lock`, so a racing `init_session` can never overwrite a
+/// concurrently committed `Summary` (e.g. resetting monotonic `ever_used_codex`,
+/// `num_messages`, or `generated_title`).
+///
+/// Returns `(summary, existed)` where `existed == true` when an existing summary
+/// was loaded from disk.
+pub(crate) fn init_or_load_summary_locked(
+    summary_path: &Path,
+    lock_path: &Path,
+    build_initial: impl FnOnce() -> io::Result<Summary>,
+) -> io::Result<(Summary, bool)> {
+    let lock = open_lock_file(lock_path)?;
+    lock.lock_exclusive()?;
+    let result = (|| {
+        if summary_path.exists() {
+            let summary = read_summary(summary_path)?;
+            Ok((summary, true))
+        } else {
+            let summary = build_initial()?;
+            write_summary_atomic(summary_path, &summary)?;
+            Ok((summary, false))
+        }
+    })();
+    let _ = lock.unlock();
+    result
+}
+
 fn read_modify_write(summary_path: &Path, patch: &SummaryPatch) -> io::Result<bool> {
     let mut summary = read_summary(summary_path)?;
     let absent_title_applied = summary.apply_patch(patch, Utc::now());
