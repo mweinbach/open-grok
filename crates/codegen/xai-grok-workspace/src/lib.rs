@@ -10,6 +10,8 @@ pub mod activity;
 pub mod capability;
 pub mod channel;
 pub mod config;
+#[cfg(test)]
+mod diag_server;
 pub mod discovery;
 pub mod envrc;
 pub mod error;

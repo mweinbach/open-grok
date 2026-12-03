@@ -25,10 +25,10 @@ use tokio::net::TcpListener;
 use tokio::net::UnixListener;
 use tokio::task::JoinHandle;
 
-/// Default Unix socket path (resolves host-visibly under the production
-/// launcher's `/tmp` bind mount, next to the ready/pid files).
+/// Default Unix socket path placed inside an owner-only (`0700`) directory so
+/// no other local user on a shared host can connect between bind and chmod.
 #[cfg(unix)]
-pub const DEFAULT_DIAG_SOCKET_PATH: &str = "/tmp/workspace-server.sock";
+pub const DEFAULT_DIAG_SOCKET_PATH: &str = "/tmp/workspace-server-diag/workspace-server.sock";
 
 /// Default loopback TCP port for Windows guests.
 pub const DEFAULT_DIAG_PORT: u16 = 6016;
@@ -346,6 +346,161 @@ fn router(ctx: DiagContext) -> Router {
         .with_state(ctx)
 }
 
+#[cfg(unix)]
+fn current_effective_uid() -> u32 {
+    // SAFETY: `geteuid` is always safe to call and has no preconditions.
+    unsafe { libc::geteuid() }
+}
+
+/// Ensure the parent directory for a Unix diagnostics socket exists as a
+/// real directory (not a symlink) owned by the current effective UID with
+/// `0o700` permissions, failing closed if it cannot be locked down.
+#[cfg(unix)]
+fn ensure_private_socket_dir(socket_path: &Path) -> anyhow::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as _};
+
+    let parent = socket_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| {
+            anyhow!(
+                "diagnostics socket path {} has no parent directory",
+                socket_path.display()
+            )
+        })?;
+
+    if !parent.exists() {
+        let mut builder = fs::DirBuilder::new();
+        builder.recursive(true).mode(0o700);
+        builder
+            .create(parent)
+            .map_err(|e| anyhow!("create socket dir {}: {e}", parent.display()))?;
+    }
+
+    let meta = fs::symlink_metadata(parent)
+        .map_err(|e| anyhow!("stat socket dir {}: {e}", parent.display()))?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        anyhow::bail!(
+            "diagnostics socket parent {} must be a real directory (not a symlink)",
+            parent.display()
+        );
+    }
+
+    let expected_uid = current_effective_uid();
+    if meta.uid() != expected_uid {
+        anyhow::bail!(
+            "diagnostics socket parent {} is owned by uid {} (expected {})",
+            parent.display(),
+            meta.uid(),
+            expected_uid
+        );
+    }
+
+    fs::set_permissions(parent, fs::Permissions::from_mode(0o700))
+        .map_err(|e| anyhow!("chmod 0700 socket dir {}: {e}", parent.display()))?;
+
+    let verified = fs::symlink_metadata(parent)
+        .map_err(|e| anyhow!("re-stat socket dir {}: {e}", parent.display()))?;
+    if verified.permissions().mode() & 0o777 != 0o700 {
+        anyhow::bail!(
+            "diagnostics socket parent {} mode is {:o}, expected 0700",
+            parent.display(),
+            verified.permissions().mode() & 0o777
+        );
+    }
+    Ok(())
+}
+
+/// Unix listener adapter that verifies `SO_PEERCRED` / `LOCAL_PEERCRED` on
+/// every accepted connection and rejects peers whose UID differs from
+/// `expected_uid` before any HTTP route (including `/logs`) can run.
+#[cfg(unix)]
+struct PeerCredUnixListener {
+    inner: UnixListener,
+    expected_uid: u32,
+}
+
+#[cfg(unix)]
+impl axum::serve::Listener for PeerCredUnixListener {
+    type Io = tokio::net::UnixStream;
+    type Addr = tokio::net::unix::SocketAddr;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        loop {
+            match self.inner.accept().await {
+                Ok((stream, addr)) => match stream.peer_cred() {
+                    Ok(cred) if cred.uid() == self.expected_uid => return (stream, addr),
+                    Ok(cred) => {
+                        tracing::warn!(
+                            peer_uid = cred.uid(),
+                            expected_uid = self.expected_uid,
+                            "rejecting diagnostics Unix socket peer with mismatched UID"
+                        );
+                        drop(stream);
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            error = %e,
+                            "rejecting diagnostics Unix socket peer without verifiable peer credentials"
+                        );
+                        drop(stream);
+                    }
+                },
+                Err(e) => {
+                    tracing::warn!(error = %e, "diagnostics Unix socket accept error");
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+            }
+        }
+    }
+
+    fn local_addr(&self) -> io::Result<Self::Addr> {
+        self.inner.local_addr()
+    }
+}
+
+#[cfg(unix)]
+async fn serve_unix_with_expected_uid(
+    path: PathBuf,
+    ctx: DiagContext,
+    expected_uid: u32,
+) -> anyhow::Result<BoundDiag> {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    ensure_private_socket_dir(&path)?;
+    if let Ok(meta) = fs::symlink_metadata(&path) {
+        if meta.file_type().is_symlink() || meta.is_dir() {
+            anyhow::bail!("refusing to overwrite non-socket path {}", path.display());
+        }
+        fs::remove_file(&path)
+            .map_err(|e| anyhow!("remove stale socket {}: {e}", path.display()))?;
+    }
+    let listener =
+        UnixListener::bind(&path).map_err(|e| anyhow!("bind {}: {e}", path.display()))?;
+    if let Err(e) = fs::set_permissions(&path, fs::Permissions::from_mode(0o600)) {
+        drop(listener);
+        let _ = fs::remove_file(&path);
+        return Err(anyhow!(
+            "failed to restrict diagnostics socket permissions on {}: {e}",
+            path.display()
+        ));
+    }
+    let peer_listener = PeerCredUnixListener {
+        inner: listener,
+        expected_uid,
+    };
+    let task = tokio::spawn(async move {
+        if let Err(e) = axum::serve(peer_listener, router(ctx)).await {
+            tracing::warn!(error = %e, "diagnostics server exited");
+        }
+    });
+    Ok(BoundDiag {
+        addr: format!("unix:{}", path.display()),
+        port: None,
+        task,
+    })
+}
+
 /// Bind the listener and spawn the server task. Binding happens before this
 /// returns, so a bind failure surfaces synchronously. `log_file` is the
 /// daemon log served by `/logs` (`None` ⇒ `/logs` is 404).
@@ -361,27 +516,7 @@ pub async fn serve(
     match listener {
         #[cfg(unix)]
         DiagListener::Unix(path) => {
-            let _ = fs::remove_file(&path);
-            let listener =
-                UnixListener::bind(&path).map_err(|e| anyhow!("bind {}: {e}", path.display()))?;
-            use std::os::unix::fs::PermissionsExt as _;
-            if let Err(e) = fs::set_permissions(&path, fs::Permissions::from_mode(0o600)) {
-                tracing::warn!(
-                    path = %path.display(),
-                    error = %e,
-                    "failed to restrict diagnostics socket permissions"
-                );
-            }
-            let task = tokio::spawn(async move {
-                if let Err(e) = axum::serve(listener, router(ctx)).await {
-                    tracing::warn!(error = %e, "diagnostics server exited");
-                }
-            });
-            Ok(BoundDiag {
-                addr: format!("unix:{}", path.display()),
-                port: None,
-                task,
-            })
+            serve_unix_with_expected_uid(path, ctx, current_effective_uid()).await
         }
         DiagListener::Tcp(port) => {
             let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port))
@@ -843,5 +978,96 @@ mod tests {
         let port = serve_with_log(Some(dir.path().join("never-created.log"))).await;
         let (status, _, _) = get_text(port, "/logs").await;
         assert_eq!(status, 404);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unix_socket_enforces_private_0700_dir_and_rejects_mismatched_peer_uid() {
+        use std::os::unix::fs::PermissionsExt as _;
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let root = tempfile::tempdir().expect("tempdir");
+        let nested_dir = root.path().join("diag-private");
+        let sock = nested_dir.join("ws.sock");
+        let log = root.path().join("daemon.log");
+        fs::write(&log, "secret-daemon-log-line").expect("write log");
+
+        // Same-UID peer can read /logs, and newly created parent dir has mode 0700.
+        let handle = DiagHandle::new(Some("nonce-priv".to_owned()));
+        let bound = serve(
+            DiagListener::Unix(sock.clone()),
+            handle.clone(),
+            Some(log.clone()),
+        )
+        .await
+        .expect("bind in private 0700 dir");
+        let dir_mode = fs::metadata(&nested_dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(dir_mode, 0o700, "socket parent directory must be 0700");
+        let sock_mode = fs::metadata(&sock).unwrap().permissions().mode() & 0o777;
+        assert_eq!(sock_mode, 0o600, "socket file must be 0600");
+
+        let mut stream = tokio::net::UnixStream::connect(&sock)
+            .await
+            .expect("connect");
+        stream
+            .write_all(b"GET /logs HTTP/1.1\r\nHost: ws\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let mut resp = Vec::new();
+        stream.read_to_end(&mut resp).await.unwrap();
+        let resp_str = String::from_utf8_lossy(&resp);
+        assert!(resp_str.starts_with("HTTP/1.1 200"), "got: {resp_str}");
+        assert!(resp_str.contains("secret-daemon-log-line"));
+        bound.task.abort();
+
+        // Mismatched peer UID must be dropped before /logs is served.
+        let mismatched_sock = root.path().join("diag-mismatch/ws.sock");
+        let ctx = DiagContext {
+            handle,
+            log_file: Some(Arc::new(log)),
+        };
+        let mismatched_uid = current_effective_uid().wrapping_add(1);
+        let bound2 = serve_unix_with_expected_uid(mismatched_sock.clone(), ctx, mismatched_uid)
+            .await
+            .expect("bind with mismatched expected uid");
+
+        let mut stream = tokio::net::UnixStream::connect(&mismatched_sock)
+            .await
+            .expect("connect");
+        let _ = stream
+            .write_all(b"GET /logs HTTP/1.1\r\nHost: ws\r\nConnection: close\r\n\r\n")
+            .await;
+        let mut denied_resp = Vec::new();
+        let _ = stream.read_to_end(&mut denied_resp).await;
+        assert!(
+            denied_resp.is_empty(),
+            "mismatched UID peer must not receive any /logs response, got: {:?}",
+            String::from_utf8_lossy(&denied_resp)
+        );
+        bound2.task.abort();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unix_socket_rejects_symlink_parent_dir() {
+        use std::os::unix::fs::symlink;
+
+        let root = tempfile::tempdir().expect("tempdir");
+        let real_dir = root.path().join("real");
+        fs::create_dir(&real_dir).unwrap();
+        let link_dir = root.path().join("link");
+        symlink(&real_dir, &link_dir).unwrap();
+
+        let err = serve(
+            DiagListener::Unix(link_dir.join("ws.sock")),
+            DiagHandle::new(None),
+            None,
+        )
+        .await
+        .expect_err("symlink parent dir must be rejected");
+        assert!(
+            err.to_string().contains("not a symlink"),
+            "unexpected error: {err:#}"
+        );
     }
 }
