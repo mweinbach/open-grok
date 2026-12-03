@@ -898,6 +898,7 @@ impl MvpAgent {
         op: AttachOperation,
     ) -> Result<acp::LoadSessionResponse, acp::Error> {
         let setup_started = std::time::Instant::now();
+        validate_attach_session_id(&arguments.session_id.0)?;
         let _load_guard = self.begin_session_load(&arguments.session_id);
         reject_chat_kind_without_feature(arguments.meta.as_ref())?;
         self.sweep_dead_sessions();
@@ -2059,4 +2060,71 @@ pub(super) fn load_request_for_resume(args: acp::ResumeSessionRequest) -> acp::L
     acp::LoadSessionRequest::new(session_id, cwd)
         .mcp_servers(mcp_servers)
         .meta(meta.unwrap_or_default())
+}
+
+/// Validate an ACP `session/load` / `session/resume` `session_id` before any
+/// filesystem path join or session directory lookup.
+///
+/// Confines `session_id` to a single non-empty normal directory component:
+/// rejects empty strings, NUL bytes, path separators (`/` and `\`), relative
+/// traversal components (`.` and `..`), absolute paths, and Windows drive
+/// prefixes (`:`).
+pub(crate) fn validate_attach_session_id(session_id: &str) -> Result<(), acp::Error> {
+    if session_id.is_empty()
+        || session_id.contains(['/', '\\', '\0', ':'])
+        || session_id == "."
+        || session_id == ".."
+    {
+        return Err(
+            acp::Error::invalid_params().data("sessionId must be a single safe path component")
+        );
+    }
+    let path = std::path::Path::new(session_id);
+    if path.is_absolute() {
+        return Err(acp::Error::invalid_params().data("sessionId must not be an absolute path"));
+    }
+    let mut components = path.components();
+    match (components.next(), components.next()) {
+        (Some(std::path::Component::Normal(c)), None) if c == std::ffi::OsStr::new(session_id) => {
+            Ok(())
+        }
+        _ => {
+            Err(acp::Error::invalid_params().data("sessionId must be a single safe path component"))
+        }
+    }
+}
+
+#[cfg(test)]
+mod attach_session_id_tests {
+    use super::validate_attach_session_id;
+
+    #[test]
+    fn accepts_valid_session_ids() {
+        assert!(validate_attach_session_id("01960a1b-2c3d-7e4f-8a9b-0c1d2e3f4a5b").is_ok());
+        assert!(validate_attach_session_id("test-session_1").is_ok());
+        assert!(validate_attach_session_id("aaaaaaaé").is_ok());
+    }
+
+    #[test]
+    fn rejects_traversal_absolute_separators_and_nul() {
+        for bad in [
+            "",
+            ".",
+            "..",
+            "../other",
+            "a/../b",
+            "/tmp/attacker_dir",
+            "\\Windows\\Temp",
+            "sub/dir",
+            "sub\\dir",
+            "abc\0def",
+            "C:foo",
+            "C:\\foo",
+        ] {
+            assert!(
+                validate_attach_session_id(bad).is_err(),
+                "expected session_id {bad:?} to be rejected"
+            );
+        }
+    }
 }

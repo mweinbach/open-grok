@@ -2674,12 +2674,17 @@ fn resolve_subagent_max_turns(
 }
 /// Resolve a retained worktree or restore its snapshot; never run a resumed
 /// isolated child in the parent checkout when identity or restoration fails.
+/// Prepare the isolated worktree for a resumed subagent.
+///
+/// Returns `(worktree_path, rehydrated_now)`, where `rehydrated_now` is `true`
+/// when a previously removed worktree was freshly restored from `snapshot_ref`
+/// (and must therefore be removed again if setup fails before the child runs).
 async fn prepare_resume_subagent_worktree(
     dest: &std::path::Path,
     source_repo: &std::path::Path,
     original_subagent_id: &str,
     snapshot_ref: Option<&str>,
-) -> anyhow::Result<std::path::PathBuf> {
+) -> anyhow::Result<(std::path::PathBuf, bool)> {
     match std::fs::symlink_metadata(dest) {
         Ok(_) => {
             xai_grok_workspace::worktree::validate_subagent_worktree_for_resume(
@@ -2688,19 +2693,20 @@ async fn prepare_resume_subagent_worktree(
                 original_subagent_id,
             )
             .await?;
-            Ok(dest.to_path_buf())
+            Ok((dest.to_path_buf(), false))
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             let snapshot_ref = snapshot_ref.ok_or_else(|| {
                 anyhow::anyhow!("isolated worktree is missing and no snapshot is available")
             })?;
-            crate::session::worktree::rehydrate_subagent_worktree(
+            let restored = crate::session::worktree::rehydrate_subagent_worktree(
                 dest,
                 source_repo,
                 snapshot_ref,
                 Some(original_subagent_id),
             )
-            .await
+            .await?;
+            Ok((restored, true))
         }
         Err(error) => Err(error.into()),
     }

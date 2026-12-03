@@ -347,6 +347,14 @@ pub(crate) async fn run_shell_child(
         );
         return child_run_output(failure_result(&request, err), completion_data, None);
     }
+    if let Some(ref err) = effective_runtime.config_error {
+        tracing::error!(
+            subagent_id = %request.id,
+            error = err,
+            "Subagent role/persona configuration invalid, aborting subagent spawn"
+        );
+        return child_run_output(failure_result(&request, err), completion_data, None);
+    }
     if let Some(ref warn) = effective_runtime.role_prompt_warning {
         tracing::warn!(
             subagent_id = %request.id,
@@ -507,7 +515,7 @@ pub(crate) async fn run_shell_child(
         };
         return child_run_output(failure_result(&request, &message), completion_data, None);
     }
-    let worktree_path = if let Some(ref source) = resume_source {
+    let (worktree_path, worktree_owned_for_cleanup) = if let Some(ref source) = resume_source {
         match source.worktree_path.as_deref() {
             None if request
                 .runtime_overrides
@@ -517,7 +525,7 @@ pub(crate) async fn run_shell_child(
                 let message = "Cannot resume with worktree isolation: the original subagent has no isolated worktree";
                 return child_run_output(failure_result(&request, message), completion_data, None);
             }
-            None => None,
+            None => (None, None),
             Some(dest) => {
                 let source_repo = resolve_subagent_source_repo(&ctx);
                 match prepare_resume_subagent_worktree(
@@ -528,7 +536,10 @@ pub(crate) async fn run_shell_child(
                 )
                 .await
                 {
-                    Ok(path) => Some(path),
+                    Ok((path, rehydrated_now)) => {
+                        let cleanup = rehydrated_now.then(|| path.clone());
+                        (Some(path), cleanup)
+                    }
                     Err(error) => {
                         let message = format!("Cannot resume isolated subagent worktree: {error}");
                         return child_run_output(
@@ -586,7 +597,8 @@ pub(crate) async fn run_shell_child(
                     grove_gate_source,
                     "Created isolated worktree for subagent"
                 );
-                Some(report.worktree_path)
+                let path = report.worktree_path;
+                (Some(path.clone()), Some(path))
             }
             Ok(Err(error)) => {
                 let message = format!("Cannot create isolated subagent worktree: {error}");
@@ -598,8 +610,9 @@ pub(crate) async fn run_shell_child(
             }
         }
     } else {
-        None
+        (None, None)
     };
+    let mut worktree_cleanup_guard = SubagentWorktreeCleanupGuard::new(worktree_owned_for_cleanup);
     let worktree_freshly_created = resume_source.is_none() && worktree_path.is_some();
     if let Some(raw_cwd) = request.cwd.as_deref() {
         match sanitize_cwd_value(raw_cwd) {
@@ -714,6 +727,7 @@ pub(crate) async fn run_shell_child(
                  or ambiguous in the model catalogue.",
                 source.subagent_id,
             );
+            worktree_cleanup_guard.cleanup_now().await;
             return child_run_output(failure_result(&request, &msg), completion_data, None);
         }
     }
@@ -744,6 +758,7 @@ pub(crate) async fn run_shell_child(
             }
             Ok(false) => {}
             Err(error) => {
+                worktree_cleanup_guard.cleanup_now().await;
                 return child_run_output(failure_result(&request, &error), completion_data, None);
             }
         }
@@ -763,6 +778,7 @@ pub(crate) async fn run_shell_child(
                 native_agent_protocol,
             )
         {
+            worktree_cleanup_guard.cleanup_now().await;
             return child_run_output(failure_result(&request, &error), completion_data, None);
         }
         if let Some(tier) = &native.service_tier {
@@ -778,6 +794,7 @@ pub(crate) async fn run_shell_child(
                     .any(|option| &option.id == tier)
             });
             if !offered {
+                worktree_cleanup_guard.cleanup_now().await;
                 return child_run_output(
                     failure_result(
                         &request,
@@ -806,6 +823,7 @@ pub(crate) async fn run_shell_child(
         Ok(Some(effort)) => effective_sampling_config.reasoning_effort = Some(effort),
         Ok(None) => {}
         Err(message) => {
+            worktree_cleanup_guard.cleanup_now().await;
             return child_run_output(failure_result(&request, &message), completion_data, None);
         }
     }
@@ -843,6 +861,7 @@ pub(crate) async fn run_shell_child(
     .await
     {
         let message = format!("Failed to persist the parent export boundary for child: {error}");
+        worktree_cleanup_guard.cleanup_now().await;
         return child_run_output(failure_result(&request, &message), completion_data, None);
     }
     let subagent_id = request.id.clone();
@@ -889,6 +908,7 @@ pub(crate) async fn run_shell_child(
                 error = %msg,
                 "Resume-copy failed, aborting subagent spawn"
             );
+            worktree_cleanup_guard.cleanup_now().await;
             return child_run_output(failure_result(&request, &msg), completion_data, None);
         }
     };
@@ -897,6 +917,7 @@ pub(crate) async fn run_shell_child(
         &effective_model_id,
         &ctx,
     ) {
+        worktree_cleanup_guard.cleanup_now().await;
         return child_run_output(failure_result(&request, &error), completion_data, None);
     }
     let tracker_provider = effective_sampling_config.provider;
@@ -1091,6 +1112,7 @@ pub(crate) async fn run_shell_child(
                 0,
                 &early_gcs_ctx,
             );
+            worktree_cleanup_guard.cleanup_now().await;
             return child_run_output(result, completion_data, None);
         }
     };
@@ -1116,6 +1138,7 @@ pub(crate) async fn run_shell_child(
                 0,
                 &early_gcs_ctx,
             );
+            worktree_cleanup_guard.cleanup_now().await;
             return child_run_output(result, completion_data, None);
         }
     };
@@ -1590,7 +1613,10 @@ pub(crate) async fn run_shell_child(
     let session_bootstrap_ms = session_bootstrap_started.elapsed().as_millis() as u64;
     let session_ready_at = std::time::Instant::now();
     let (child_handle, mut permission_rx, _system_prompt, child_thread) = match spawn_result {
-        Ok(r) => r,
+        Ok(r) => {
+            worktree_cleanup_guard.disarm();
+            r
+        }
         Err(e) => {
             let msg = format!("Failed to spawn child session: {e}");
             let result = fail_subagent(
@@ -1601,6 +1627,7 @@ pub(crate) async fn run_shell_child(
                 start.elapsed().as_millis() as u64,
                 &gcs_upload_ctx,
             );
+            worktree_cleanup_guard.cleanup_now().await;
             return child_run_output(result, completion_data, None);
         }
     };
@@ -2410,5 +2437,134 @@ mod child_tool_policy_tests {
                 .unwrap_err()
                 .contains("Invalid subagent reasoning_effort")
         );
+    }
+
+    #[tokio::test]
+    async fn worktree_cleanup_guard_removes_owned_dir_unless_disarmed() {
+        xai_test_utils::require_git!();
+        use xai_test_utils::git::{git_commit_all, init_git_repo};
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        init_git_repo(&repo);
+        std::fs::write(repo.join("tracked.txt"), "original").unwrap();
+        git_commit_all(&repo, "initial");
+
+        let make_wt = |name: &str| {
+            let wt = dir.path().join(name);
+            xai_fast_worktree::WorktreeBuilder::new(&repo, &wt)
+                .standalone(true)
+                .worktree_kind(xai_fast_worktree::WorktreeKind::Subagent)
+                .session_id(name)
+                .create()
+                .unwrap();
+            wt
+        };
+
+        let leaked = make_wt("leaked-wt");
+        let mut guard = SubagentWorktreeCleanupGuard::new(Some(leaked.clone()));
+        guard.cleanup_now().await;
+        assert!(!leaked.exists(), "cleanup_now must remove the worktree dir");
+
+        let kept = make_wt("kept-wt");
+        let mut disarmed = SubagentWorktreeCleanupGuard::new(Some(kept.clone()));
+        disarmed.disarm();
+        drop(disarmed);
+        assert!(
+            kept.exists(),
+            "disarmed guard must preserve the worktree dir"
+        );
+
+        // Verify Drop backstop cleans up asynchronously if not disarmed.
+        let dropped_wt = make_wt("dropped-wt");
+        {
+            let _guard = SubagentWorktreeCleanupGuard::new(Some(dropped_wt.clone()));
+        }
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while dropped_wt.exists() && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(
+            !dropped_wt.exists(),
+            "dropping armed SubagentWorktreeCleanupGuard must remove leaked worktree"
+        );
+    }
+}
+
+/// RAII cleanup guard for newly created or rehydrated subagent git worktrees.
+///
+/// Guarantees that early-return validation/setup errors, future cancellation,
+/// or panics before child spawn completes never leak a worktree directory or
+/// `.git/worktrees/*` registration.
+struct SubagentWorktreeCleanupGuard {
+    path: Option<PathBuf>,
+}
+
+impl SubagentWorktreeCleanupGuard {
+    fn new(path: Option<PathBuf>) -> Self {
+        Self { path }
+    }
+
+    fn disarm(&mut self) {
+        self.path = None;
+    }
+
+    async fn cleanup_now(&mut self) {
+        if let Some(path) = self.path.take() {
+            Self::remove_owned_worktree(path).await;
+        }
+    }
+
+    async fn remove_owned_worktree(path: PathBuf) {
+        let req = xai_grok_workspace::worktree::RemoveWorktreeRequest {
+            worktree_path: Some(path.to_string_lossy().into_owned()),
+            id_or_path: None,
+            force: true,
+            dry_run: false,
+        };
+        if xai_grok_workspace::worktree::remove_worktree(
+            &req,
+            &xai_grok_workspace::worktree::BackgroundCopyContext::new(),
+        )
+        .await
+        .is_ok()
+        {
+            return;
+        }
+        let fallback_path = path.clone();
+        match tokio::task::spawn_blocking(move || {
+            xai_fast_worktree::remove_worktree(&fallback_path)
+        })
+        .await
+        {
+            Ok(Ok(_)) => {}
+            Ok(Err(e)) => {
+                tracing::warn!(
+                    worktree_path = %path.display(),
+                    error = %e,
+                    "failed to clean up subagent worktree on early spawn error"
+                );
+            }
+            Err(e) => {
+                tracing::warn!(
+                    worktree_path = %path.display(),
+                    error = %e,
+                    "subagent worktree cleanup task failed"
+                );
+            }
+        }
+    }
+}
+
+impl Drop for SubagentWorktreeCleanupGuard {
+    fn drop(&mut self) {
+        let Some(path) = self.path.take() else {
+            return;
+        };
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            rt.spawn(Self::remove_owned_worktree(path));
+        } else {
+            let _ = xai_fast_worktree::remove_worktree(&path);
+        }
     }
 }

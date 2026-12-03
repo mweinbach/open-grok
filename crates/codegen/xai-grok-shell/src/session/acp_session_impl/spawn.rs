@@ -2997,7 +2997,7 @@ pub(crate) async fn spawn_session_on_thread(
         Result<SessionInitResult, xai_grok_agent::AgentBuildError>,
     >();
     let sid = session_info.id.0.to_string();
-    let thread_name = format!("ses-{}", &sid[..sid.len().min(8)]);
+    let thread_name = session_thread_name(&sid);
     const SESSION_THREAD_STACK_SIZE: usize = 8 * 1024 * 1024;
     let join_handle = std::thread::Builder::new()
         .name(thread_name)
@@ -3495,4 +3495,27 @@ mod terminal_backend_select_tests {
             TerminalBackendKind::LocalNonPersistent
         );
     }
+
+    #[test]
+    fn session_thread_name_handles_multibyte_utf8_at_byte_8_without_panicking() {
+        use super::session_thread_name;
+        assert_eq!(session_thread_name("01960a1b-2c3d"), "ses-01960a1b");
+        assert_eq!(session_thread_name("short"), "ses-short");
+        // 'é' is 2 bytes at indices 7..9, splitting byte 8.
+        assert_eq!(session_thread_name("aaaaaaaé"), "ses-aaaaaaa");
+        // 4-byte emoji at indices 6..10, splitting byte 8.
+        assert_eq!(session_thread_name("aaaaaa🚀z"), "ses-aaaaaa");
+        // All multi-byte characters.
+        assert_eq!(session_thread_name("🚀🚀🚀"), "ses-🚀🚀");
+    }
+}
+
+/// Build an OS thread name from a session id prefix using UTF-8 char-boundary-safe
+/// slicing (at most 8 bytes after `"ses-"`, keeping total <= 12 bytes).
+fn session_thread_name(sid: &str) -> String {
+    let mut end = sid.len().min(8);
+    while !sid.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("ses-{}", &sid[..end])
 }

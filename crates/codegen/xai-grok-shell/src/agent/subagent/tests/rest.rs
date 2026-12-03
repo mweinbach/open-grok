@@ -709,7 +709,7 @@ async fn retained_dirty_snapshot_resumes_only_with_proven_identity() {
     assert!(crate::session::worktree::remove_subagent_worktree(&wt).await.is_err());
     assert_eq!(super::super::prepare_resume_subagent_worktree(
         &wt, &repo, "retained-owner", Some(&snapshot),
-    ).await.unwrap(), wt);
+    ).await.unwrap(), (wt.clone(), false));
     assert_eq!(std::fs::read_to_string(wt.join("tracked.txt")).unwrap(), "edited");
     assert!(super::super::prepare_resume_subagent_worktree(
         &wt, &repo, "wrong-owner", Some(&snapshot),

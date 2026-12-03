@@ -764,7 +764,7 @@ fn reasoning_effort_falls_back_to_role() {
     assert_eq!(resolved.reasoning_effort.as_deref(), Some("medium"));
 }
 #[test]
-fn invalid_role_capability_mode_ignored() {
+fn invalid_role_capability_mode_fails_closed() {
     let overrides = SubagentRuntimeOverrides::default();
     let role = xai_grok_subagent_resolution::config::SubagentRole {
         description: "test".into(),
@@ -778,10 +778,15 @@ fn invalid_role_capability_mode_ignored() {
         None,
         None,
     );
+    assert_eq!(
+        resolved.capability_mode,
+        Some(xai_tool_types::SubagentCapabilityMode::ReadOnly),
+        "invalid role mode must fail closed to ReadOnly"
+    );
     assert!(
-            resolved.capability_mode.is_none(),
-            "invalid role mode should not produce a capability_mode"
-        );
+        resolved.config_error.is_some(),
+        "invalid role mode must record an explicit config_error"
+    );
 }
 #[test]
 fn persona_resolved_from_config() {
