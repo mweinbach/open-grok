@@ -515,8 +515,8 @@ fn parse_ask_user_qa_pairs(output: &str) -> Vec<(String, String)> {
         while i < lines.len() {
             let line = lines[i].trim_start_matches([' ', '-']).trim();
             // Check for "question text"
-            if line.starts_with('"') && line.ends_with('"') {
-                let question = line[1..line.len() - 1].to_string();
+            if let Some(question) = line.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+                let question = question.to_string();
                 let answer = if i + 1 < lines.len() {
                     let next = lines[i + 1].trim();
                     if let Some(a) = next.strip_prefix("Answer: ") {
@@ -541,4 +541,25 @@ fn parse_ask_user_qa_pairs(output: &str) -> Vec<(String, String)> {
     }
 
     vec![]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_ask_user_qa_pairs_lone_quote_never_panics() {
+        let output = "Questions asked:\n- \"\nLine 2\"";
+        assert_eq!(parse_ask_user_qa_pairs(output), vec![]);
+
+        let valid =
+            "Questions asked:\n- \"Pick one?\"\n  Answer: Alpha\n- \"\"\n  (No answer provided)";
+        assert_eq!(
+            parse_ask_user_qa_pairs(valid),
+            vec![
+                ("Pick one?".to_string(), "Alpha".to_string()),
+                (String::new(), String::new()),
+            ]
+        );
+    }
 }
