@@ -145,15 +145,40 @@ fn terminator_must_fit_the_tail() {
     );
 }
 
+/// File status flags normalized for comparison across `write(2)`.
+///
+/// On macOS, XNU sets the internal sticky `FWASWRITTEN` (`0x10000`) bit on an
+/// open file description upon its first `write(2)` and leaks it through
+/// `F_GETFL` while `F_SETFL` ignores it. Masking only that bit preserves an
+/// exact check of every flag `F_SETFL` can touch (`O_NONBLOCK`, `O_APPEND`,
+/// `O_ASYNC`, etc.) as well as `O_ACCMODE`.
+fn comparable_status_flags(fd: i32) -> i32 {
+    let flags = file_status_flags(fd).expect("F_GETFL");
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    {
+        const XNU_FWASWRITTEN: i32 = 0x0001_0000;
+        flags & !XNU_FWASWRITTEN
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+    {
+        flags
+    }
+}
+
 #[test]
 fn write_all_until_delivers_and_restores_flags() {
     let (writer, mut reader) = UnixStream::pair().expect("socket pair");
     let fd = writer.as_raw_fd();
-    let flags_before = file_status_flags(fd).expect("F_GETFL");
+    let flags_before = comparable_status_flags(fd);
+    assert_eq!(0, flags_before & libc::O_NONBLOCK);
 
     assert!(write_all_until(fd, b"\x1b[c", far_deadline()));
 
-    assert_eq!(flags_before, file_status_flags(fd).expect("F_GETFL"));
+    assert_eq!(flags_before, comparable_status_flags(fd));
+    assert_eq!(
+        0,
+        file_status_flags(fd).expect("F_GETFL") & libc::O_NONBLOCK
+    );
     reader
         .set_read_timeout(Some(Duration::from_secs(2)))
         .expect("set read timeout");
@@ -177,7 +202,8 @@ fn write_all_until_gives_up_on_a_full_buffer() {
     }
     writer.set_nonblocking(false).expect("blocking again");
     let fd = writer.as_raw_fd();
-    let flags_before = file_status_flags(fd).expect("F_GETFL");
+    let flags_before = comparable_status_flags(fd);
+    assert_eq!(0, flags_before & libc::O_NONBLOCK);
     let timeout = Duration::from_millis(100);
     let started = Instant::now();
 
@@ -190,5 +216,9 @@ fn write_all_until_gives_up_on_a_full_buffer() {
         elapsed < timeout + Duration::from_millis(500),
         "deadline overshoot: {elapsed:?}"
     );
-    assert_eq!(flags_before, file_status_flags(fd).expect("F_GETFL"));
+    assert_eq!(flags_before, comparable_status_flags(fd));
+    assert_eq!(
+        0,
+        file_status_flags(fd).expect("F_GETFL") & libc::O_NONBLOCK
+    );
 }
