@@ -1415,7 +1415,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rewrite_is_invisible_to_later_hooks() {
+    async fn rewrite_is_visible_to_later_hooks() {
         let rewriter = make_command_spec(
             "rewriter",
             Some("run_terminal_cmd"),
@@ -1438,7 +1438,7 @@ mod tests {
         )
         .await;
         match result.decision {
-            HookDecision::Deny { ref reason, .. } => assert_eq!(reason, "saw the original"),
+            HookDecision::Deny { ref reason, .. } => assert_eq!(reason, "saw the rewrite"),
             ref other => panic!("expected Deny, got {other:?}"),
         }
     }
