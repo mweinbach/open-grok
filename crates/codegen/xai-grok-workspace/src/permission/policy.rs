@@ -304,29 +304,80 @@ impl CompiledPolicy {
         access: &AccessKind,
         cwd: Option<&Path>,
     ) -> (Option<Decision>, bool) {
-        let lexical = self.evaluate_lexical_with_cwd(access, cwd);
+        let mut decision = self.evaluate_lexical_with_cwd(access, cwd);
         let Some(path) = native_file_path(access) else {
-            return (lexical, false);
+            return (decision, false);
         };
         let Some(raw_absolute) = raw_absolute_tool_path(path, cwd) else {
-            return (lexical, false);
+            return (decision, false);
         };
         let lexical_abs = path_match_string(&absolute_normalized_path(path, cwd));
-        match follow_absolute_symlink(&raw_absolute, &lexical_abs) {
-            SymlinkFollow::Target(resolved) => {
-                let resolved_decision = match self
-                    .evaluate_lexical_with_cwd(&access_with_path(access, resolved), cwd)
-                {
-                    Some(decision @ (Decision::Reject(_) | Decision::Ask)) => Some(decision),
+        let mut fail_closed = false;
+
+        let escalate_target = |current: Option<Decision>, target: String| {
+            let resolved_decision =
+                match self.evaluate_lexical_with_cwd(&access_with_path(access, target), cwd) {
+                    Some(d @ (Decision::Reject(_) | Decision::Ask)) => Some(d),
                     _ => None,
                 };
-                (combine_decisions(lexical, resolved_decision), false)
+            combine_decisions(current, resolved_decision)
+        };
+
+        let check_symlink_target = |decision: &mut Option<Decision>,
+                                    fail_closed: &mut bool,
+                                    raw_candidate: &str,
+                                    lex_candidate: &str| {
+            match follow_absolute_symlink(raw_candidate, lex_candidate) {
+                SymlinkFollow::Target(resolved) => {
+                    *decision = escalate_target(decision.take(), resolved);
+                }
+                SymlinkFollow::Unresolvable if self.native_path_restrictions_apply(access) => {
+                    *decision = combine_decisions(decision.take(), Some(Decision::Ask));
+                    *fail_closed = true;
+                }
+                SymlinkFollow::Unresolvable | SymlinkFollow::None => {}
             }
-            SymlinkFollow::Unresolvable if self.native_path_restrictions_apply(access) => {
-                (combine_decisions(lexical, Some(Decision::Ask)), true)
-            }
-            SymlinkFollow::Unresolvable | SymlinkFollow::None => (lexical, false),
+        };
+
+        check_symlink_target(&mut decision, &mut fail_closed, &raw_absolute, &lexical_abs);
+
+        // Unicode confusable parity (INV-SEC-01):
+        // 1. Model passed U+00A0 / U+202F targeting an ASCII-space filename on disk or in a rule.
+        let confusable_norm =
+            xai_grok_tools::util::normalize_unicode_filename_confusables(&lexical_abs);
+        if confusable_norm != lexical_abs {
+            decision = escalate_target(decision.take(), confusable_norm.clone());
+            check_symlink_target(
+                &mut decision,
+                &mut fail_closed,
+                &confusable_norm,
+                &confusable_norm,
+            );
         }
+
+        // 2. Path does not exist literally on disk, so runtime `try_resolve_unicode_filename`
+        //    would resolve to a unique confusable-equivalent filename in the parent dir.
+        let raw_path = Path::new(&raw_absolute);
+        if std::fs::symlink_metadata(raw_path).is_err() {
+            let fallback = xai_grok_tools::util::try_resolve_unicode_filename_sync(raw_path)
+                .or_else(|| {
+                    (lexical_abs != raw_absolute)
+                        .then(|| {
+                            xai_grok_tools::util::try_resolve_unicode_filename_sync(Path::new(
+                                &lexical_abs,
+                            ))
+                        })
+                        .flatten()
+                });
+            if let Some(real_path) = fallback {
+                let real_raw = path_match_string(&real_path);
+                let real_lex = path_match_string(&normalize_lexically(&real_path));
+                decision = escalate_target(decision.take(), real_lex.clone());
+                check_symlink_target(&mut decision, &mut fail_closed, &real_raw, &real_lex);
+            }
+        }
+
+        (decision, fail_closed)
     }
 
     fn native_path_restrictions_apply(&self, access: &AccessKind) -> bool {
@@ -845,11 +896,11 @@ fn path_context_matches(path: &str, cr: &CompiledRule<'_>, cwd: Option<&Path>) -
         .any(|text| glob_matches(text, MatchContext::Path, cr.matcher))
 }
 
-/// Normalized absolute form, plus cwd-relative and `./`-prefixed spellings when
-/// the path stays under cwd (so `Read(./**)` matches bare `src/main.rs`).
-/// Normalization never leaves `.`/`..` in the forms, so a relative spelling is
-/// produced only for paths genuinely under the cwd. Tilde paths are matched
-/// literally only (see [`is_tilde_path`]).
+/// Normalized absolute form, plus cwd-relative, `./`-prefixed, and home-relative
+/// (`~/...`) spellings when the normalized path genuinely stays under cwd or
+/// `$HOME`. Normalization mirrors [`xai_grok_tools::types::resources::resolve_model_path`]
+/// (quote/whitespace stripping, tilde expansion, missing-leading-slash recovery)
+/// and never leaves `.`/`..` in the forms.
 fn path_match_forms(path: &str, cwd: Option<&Path>) -> Vec<String> {
     let abs = absolute_normalized_path(path, cwd);
     let mut forms = vec![path_match_string(&abs)];
@@ -871,28 +922,50 @@ fn path_match_forms(path: &str, cwd: Option<&Path>) -> Vec<String> {
             forms.push(format!("./{lex_s}"));
         }
     }
+
+    // Emit normalized `~` / `~/...` spelling whenever the normalized absolute path
+    // stays inside `$HOME` so rules like `Read(~/secrets/**)` match both `~/secrets/x`
+    // and `/Users/alice/secrets/x` (as well as symlink targets into `$HOME/secrets`),
+    // while `~/../../etc/passwd` resolves to `/etc/passwd` and never gains a `~/` form.
+    if abs.is_absolute()
+        && let Some(home) = xai_grok_tools::types::resources::home_dir_for_tilde()
+    {
+        let rel_home = abs
+            .strip_prefix(normalize_lexically(&home))
+            .ok()
+            .map(Path::to_path_buf)
+            .or_else(|| {
+                let canon_home = dunce::canonicalize(&home).ok()?;
+                abs.strip_prefix(normalize_lexically(&canon_home))
+                    .ok()
+                    .map(Path::to_path_buf)
+            });
+        if let Some(rel_home) = rel_home {
+            let rel_s = path_match_string(&rel_home);
+            if rel_s.is_empty() || rel_s == "." {
+                forms.push("~".to_owned());
+            } else {
+                forms.push(format!("~/{rel_s}"));
+            }
+        }
+    }
     forms
 }
 
 fn absolute_normalized_path(path: &str, cwd: Option<&Path>) -> PathBuf {
-    let raw = Path::new(path);
-    if is_tilde_path(raw) {
-        // Kept raw: no cwd-join, and no collapse either — `~/../x` collapsing
-        // to `x` would mint a false workspace-relative identity.
-        return raw.to_path_buf();
-    }
-    let joined = match cwd {
-        Some(cwd) if !raw.is_absolute() => cwd.join(raw),
-        _ => raw.to_path_buf(),
+    let Some(resolved) =
+        xai_grok_tools::types::resources::resolve_model_path_for_policy(cwd, None, path)
+    else {
+        // Unexpanded tilde (`~other/foo` or `~` with no `$HOME`): keep sanitized literal
+        // without joining onto cwd or collapsing `..`.
+        return PathBuf::from(xai_grok_tools::types::resources::sanitize_model_path_arg(
+            path,
+        ));
     };
-    normalize_lexically(&joined)
+    normalize_lexically(&resolved)
 }
 
-/// A leading `~` component is expanded to the home directory by the tools
-/// (`resolve_model_path`) *after* this gate runs, so such a path must never be
-/// treated as cwd-relative: a manufactured `./~/…` spelling would satisfy
-/// workspace allows like `./**` while the tool escapes to the real home.
-/// Tilde paths are matched literally instead, exactly as patterns treat `~`.
+/// A leading `~` component that could not be expanded (e.g. `~other/refs`).
 fn is_tilde_path(path: &Path) -> bool {
     matches!(
         path.components().next(),
@@ -924,15 +997,9 @@ fn access_with_path(access: &AccessKind, path: String) -> AccessKind {
 }
 
 fn raw_absolute_tool_path(path: &str, cwd: Option<&Path>) -> Option<String> {
-    let raw = Path::new(path);
-    if is_tilde_path(raw) {
-        return None;
-    }
-    let joined = match cwd {
-        Some(cwd) if !raw.is_absolute() => cwd.join(raw),
-        _ => raw.to_path_buf(),
-    };
-    joined.is_absolute().then(|| path_match_string(&joined))
+    let resolved =
+        xai_grok_tools::types::resources::resolve_model_path_for_policy(cwd, None, path)?;
+    resolved.is_absolute().then(|| path_match_string(&resolved))
 }
 fn path_match_string(path: &Path) -> String {
     path.to_string_lossy().replace('\\', "/")
@@ -2800,5 +2867,108 @@ mod tests {
         ));
         assert_eq!(compiled.reset_session_rules(), 0);
         assert_eq!(compiled.rule_count(), baseline);
+    }
+
+    #[test]
+    fn inv_sec_01_path_normalization_parity_blocks_all_four_bypass_classes() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path();
+
+        // 1A: Tilde traversal `~/../../etc/passwd` (with enough `..` to reach `/etc/passwd`)
+        // must match `Read(/etc/passwd)`.
+        let deny_etc = read_deny("/etc/passwd");
+        assert!(
+            matches!(
+                eval_read_at("~/../../../../../../../../etc/passwd", &deny_etc, cwd),
+                Some(Decision::Reject(_))
+            ),
+            "tilde traversal to /etc/passwd must be denied"
+        );
+
+        // 1B: Surrounding quotes, whitespace, and quote-wrapped trailing `\n` must not bypass.
+        let deny_env = read_deny(".env");
+        for spelling in ["\"/etc/passwd\"", " '/etc/passwd' ", "\"/etc/passwd\\n\""] {
+            assert!(
+                matches!(
+                    eval_read_at(spelling, &deny_etc, cwd),
+                    Some(Decision::Reject(_))
+                ),
+                "quoted/whitespace spelling {spelling:?} bypassed /etc/passwd deny"
+            );
+        }
+        for spelling in [" .env ", "\".env\"", "'.env'"] {
+            assert!(
+                matches!(
+                    eval_read_at(spelling, &deny_env, cwd),
+                    Some(Decision::Reject(_))
+                ),
+                "quoted/whitespace spelling {spelling:?} bypassed .env deny"
+            );
+        }
+
+        // 1C: Missing leading slash matching cwd prefix must not bypass.
+        let stripped_cwd = cwd.to_string_lossy().trim_start_matches('/').to_string();
+        let missing_slash = format!("{stripped_cwd}/.env");
+        assert!(
+            matches!(
+                eval_read_at(&missing_slash, &deny_env, cwd),
+                Some(Decision::Reject(_))
+            ),
+            "missing-leading-slash spelling {missing_slash:?} bypassed .env deny"
+        );
+
+        // 1D: Unicode whitespace confusables (U+00A0, U+202F) must not bypass ASCII-space deny,
+        // and ASCII-space spelling targeting a U+202F file on disk must not bypass U+202F deny.
+        let ascii_file = cwd.join("my secret.txt");
+        std::fs::write(&ascii_file, "top-secret").unwrap();
+        let deny_ascii_space = read_deny("my secret.txt");
+        for confusable in ["my\u{00A0}secret.txt", "my\u{202F}secret.txt"] {
+            assert!(
+                matches!(
+                    eval_read_at(confusable, &deny_ascii_space, cwd),
+                    Some(Decision::Reject(_))
+                ),
+                "Unicode confusable {confusable:?} bypassed ASCII-space deny"
+            );
+        }
+
+        let unicode_file = cwd.join("screen\u{202F}shot.png");
+        std::fs::write(&unicode_file, "png").unwrap();
+        let deny_unicode = read_deny("screen\u{202F}shot.png");
+        assert!(
+            matches!(
+                eval_read_at("screen shot.png", &deny_unicode, cwd),
+                Some(Decision::Reject(_))
+            ),
+            "ASCII space fallback targeting U+202F file must not bypass deny"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn inv_sec_01_tilde_symlink_resolution_enforces_target_deny() {
+        use std::os::unix::fs::symlink;
+
+        let _lock = crate::ENV_TEST_LOCK.lock().unwrap();
+        let fake_home = tempfile::tempdir().unwrap();
+        let _home_guard = crate::TestEnvGuard::set("HOME", fake_home.path());
+
+        let secrets_dir = fake_home.path().join("secrets");
+        std::fs::create_dir_all(&secrets_dir).unwrap();
+        let secret_file = secrets_dir.join("token.txt");
+        std::fs::write(&secret_file, "shh").unwrap();
+
+        let link = fake_home.path().join("innocent_link");
+        symlink(&secret_file, &link).unwrap();
+
+        let cwd = tempfile::tempdir().unwrap();
+        let deny_tilde_secrets = read_deny("~/secrets/**");
+        assert!(
+            matches!(
+                eval_read_at("~/innocent_link", &deny_tilde_secrets, cwd.path()),
+                Some(Decision::Reject(_))
+            ),
+            "tilde symlink pointing into ~/secrets/** must be denied"
+        );
     }
 }

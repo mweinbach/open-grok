@@ -32,7 +32,10 @@ pub use command_display::strip_redundant_session_cd;
 pub use env::detach_from_tty;
 pub use env::substitute_plugin_tokens;
 pub use env::{GROK_AGENT_ENV, GROK_AGENT_ENV_VALUE, apply_grok_agent_marker, pager_env};
-pub use fs::{UnicodePathMatch, canonicalize_with_timeout, try_resolve_unicode_filename};
+pub use fs::{
+    UnicodePathMatch, canonicalize_with_timeout, normalize_unicode_filename_confusables,
+    try_resolve_unicode_filename, try_resolve_unicode_filename_sync,
+};
 pub use grok_home::{grok_application, grok_home};
 pub use path_suggestions::format_not_found_error;
 pub use remap::{remap_json_keys, remap_schema_properties, reverse_map};

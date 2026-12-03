@@ -381,34 +381,139 @@ pub enum PermissionLeaseResult {
     Restricted,
     Changed,
 }
+fn local_media_path(candidate: &str) -> Option<&str> {
+    let trimmed = candidate.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with('[')
+        || trimmed.starts_with("http://")
+        || trimmed.starts_with("https://")
+        || trimmed.starts_with("data:")
+    {
+        None
+    } else {
+        Some(trimmed)
+    }
+}
+
 impl From<&xai_grok_tools::types::ToolInput> for AccessKind {
     fn from(input: &xai_grok_tools::types::ToolInput) -> Self {
         use xai_grok_tools::types::ToolInput;
         match input {
+            // Direct filesystem readers (must always carry their path for Read deny/ask rules).
             ToolInput::ReadFile(r) => AccessKind::Read(Some(r.path.clone())),
+            ToolInput::CodexReadFile(r) => AccessKind::Read(Some(r.file_path.clone())),
             ToolInput::ListDir(l) => AccessKind::Read(Some(l.target_directory.clone())),
+            ToolInput::CodexListDir(l) => AccessKind::Read(Some(l.dir_path.clone())),
+            ToolInput::ViewImage(v) => AccessKind::Read(Some(v.path.clone())),
+            ToolInput::Lsp(l) => AccessKind::Read(l.file_path.clone()),
+            ToolInput::MemoryGet(m) => AccessKind::Read(Some(m.path.clone())),
+
+            // Filesystem search tools.
             ToolInput::Grep(g) => AccessKind::Grep {
                 path: g.path.clone(),
                 glob: g.glob.clone(),
             },
-            ToolInput::TodoWrite(_)
-            | ToolInput::TaskOutput(_)
-            | ToolInput::WaitTasks(_)
-            | ToolInput::KillTask(_)
-            | ToolInput::Skill(_) => AccessKind::Read(None),
-            ToolInput::Task(t) => AccessKind::Edit(format!("task:{}", t.subagent_type)),
-            ToolInput::SendSubagentMessage(message) => AccessKind::AgentMessage {
-                subagent_id: message.subagent_id.clone(),
+            ToolInput::CodexGrepFiles(g) => AccessKind::Grep {
+                path: g.path.clone(),
+                glob: g.include.clone(),
             },
-            ToolInput::WebSearch(ws) => AccessKind::WebSearch(ws.query.clone()),
+
+            // Filesystem & workspace mutators / state-changing tools (never silently Read(None)).
             ToolInput::SearchReplace(search_replace) => {
                 AccessKind::Edit(search_replace.file_path.to_string())
             }
             ToolInput::ApplyPatch(_) => AccessKind::Edit("apply_patch".to_string()),
             ToolInput::HashlineEdit(he) => AccessKind::Edit(he.file_path.to_string()),
             ToolInput::Write(w) => AccessKind::Edit(w.file_path.clone()),
+            ToolInput::Task(t) => AccessKind::Edit(format!("task:{}", t.subagent_type)),
+            ToolInput::AgentSwarm(_) => AccessKind::Edit("agent_swarm".to_string()),
+            ToolInput::ImageGen(ig) => AccessKind::Edit(format!("image_gen:{}", ig.prompt)),
+            ToolInput::ImageEdit(ie) => AccessKind::Edit(
+                ie.image
+                    .iter()
+                    .find_map(|p| local_media_path(p).map(str::to_owned))
+                    .unwrap_or_else(|| "image_edit".to_string()),
+            ),
+            ToolInput::ImageToVideo(i2v) => AccessKind::Edit(
+                local_media_path(&i2v.image)
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| "image_to_video".to_string()),
+            ),
+            ToolInput::ReferenceToVideo(r2v) => AccessKind::Edit(
+                r2v.images
+                    .iter()
+                    .find_map(|p| local_media_path(p).map(str::to_owned))
+                    .unwrap_or_else(|| "reference_to_video".to_string()),
+            ),
+            ToolInput::SchedulerCreate(_) => AccessKind::Edit("scheduler_create".to_string()),
+            ToolInput::SchedulerDelete(sd) => {
+                AccessKind::Edit(format!("scheduler_delete:{}", sd.id))
+            }
+            ToolInput::ProposeMission(pm) => AccessKind::Edit(
+                pm.working_directory
+                    .clone()
+                    .unwrap_or_else(|| format!("propose_mission:{}", pm.title)),
+            ),
+            ToolInput::StartMissionRun(sm) => AccessKind::Edit(format!(
+                "start_mission_run:{}",
+                sm.mission_id.as_deref().unwrap_or("active")
+            )),
+            ToolInput::DismissHandoffItems(_) => {
+                AccessKind::Edit("dismiss_handoff_items".to_string())
+            }
+            ToolInput::EndFeatureRun(ef) => {
+                AccessKind::Edit(format!("end_feature_run:{}", ef.feature_id))
+            }
+            ToolInput::Workflow(w) => AccessKind::Edit(
+                w.script_path
+                    .clone()
+                    .or_else(|| w.name.clone())
+                    .unwrap_or_else(|| "workflow".to_string()),
+            ),
+
+            // Shell execution tools.
             ToolInput::Bash(bash) => AccessKind::Bash(bash.command.to_string()),
             ToolInput::Monitor(m) => AccessKind::Bash(m.command.clone()),
+
+            // Cross-agent & cross-session messaging tools.
+            ToolInput::SendSubagentMessage(message) => AccessKind::AgentMessage {
+                subagent_id: message.subagent_id.clone(),
+            },
+            ToolInput::AgentMessageSend(message) => AccessKind::AgentMessage {
+                subagent_id: message.target.clone(),
+            },
+            ToolInput::MessageSession(message) => AccessKind::AgentMessage {
+                subagent_id: message.session_id.clone(),
+            },
+
+            // Web / network tools.
+            ToolInput::WebSearch(ws) => AccessKind::WebSearch(ws.query.clone()),
+            ToolInput::WebFetch(wf) => AccessKind::WebFetch(wf.url.clone()),
+            ToolInput::WebRun(commands) => {
+                if let Some(ref_id) = commands
+                    .open
+                    .as_ref()
+                    .and_then(|v| v.first().map(|o| &o.ref_id))
+                    .or_else(|| {
+                        commands
+                            .click
+                            .as_ref()
+                            .and_then(|v| v.first().map(|c| &c.ref_id))
+                    })
+                    .or_else(|| {
+                        commands
+                            .find
+                            .as_ref()
+                            .and_then(|v| v.first().map(|f| &f.ref_id))
+                    })
+                {
+                    AccessKind::WebFetch(ref_id.clone())
+                } else {
+                    AccessKind::WebSearch(commands.summary())
+                }
+            }
+
+            // MCP / meta-dispatch tools.
             ToolInput::MCPTool(mcp) => AccessKind::MCPTool {
                 name: mcp.tool_name.to_string(),
                 input: mcp.tool_input.clone(),
@@ -422,13 +527,31 @@ impl From<&xai_grok_tools::types::ToolInput> for AccessKind {
             ToolInput::UseTool(u) => {
                 AccessKind::Read(u.source_path().map(|p| p.to_string_lossy().into_owned()))
             }
-            ToolInput::WebFetch(wf) => AccessKind::WebFetch(wf.url.clone()),
-            // Local draft I/O only. AccessKind::Tool (upstream: every call
-            // prompts) is not in this tree yet; do not remap Task/ApplyPatch.
-            ToolInput::SendFeedback(_) => AccessKind::Read(None),
+
+            // Non-path read-only / session-UI / query tools (explicitly enumerated; no wildcard).
+            ToolInput::TodoWrite(_)
+            | ToolInput::TaskOutput(_)
+            | ToolInput::WaitTasks(_)
+            | ToolInput::KillTask(_)
+            | ToolInput::Skill(_)
+            | ToolInput::SwarmWait(_)
+            | ToolInput::ListAgents(_)
+            | ToolInput::WaitAgent(_)
+            | ToolInput::ListSessions(_)
+            | ToolInput::ReadSession(_)
+            | ToolInput::ExperienceSearch(_)
+            | ToolInput::MemorySearch(_)
+            | ToolInput::SearchTool(_)
+            | ToolInput::EnterPlanMode(_)
+            | ToolInput::ExitPlanMode(_)
+            | ToolInput::AskUserQuestion(_)
+            | ToolInput::SchedulerList(_)
+            | ToolInput::UpdateGoal(_)
+            | ToolInput::InspectMissionReadiness(_)
+            | ToolInput::SendFeedback(_) => AccessKind::Read(None),
+
+            // Dynamic runtime-registered tool inputs.
             ToolInput::Dynamic(value) => access_kind_from_dynamic(value),
-            #[allow(unreachable_patterns)]
-            _ => AccessKind::Read(None),
         }
     }
 }
@@ -1049,5 +1172,102 @@ mod tests {
             serde_json::from_value::<ClientType>("generic".into()).unwrap(),
             ClientType::Generic,
         );
+    }
+
+    #[test]
+    fn exhaustive_tool_input_classification_preserves_paths_and_mutations() {
+        use xai_grok_tools::types::ToolInput;
+
+        let parse = |v: serde_json::Value| -> AccessKind {
+            let input: ToolInput = serde_json::from_value(v).expect("valid ToolInput JSON");
+            AccessKind::from(&input)
+        };
+
+        assert!(matches!(
+            parse(serde_json::json!({
+                "variant": "CodexReadFile",
+                "file_path": "/etc/passwd",
+            })),
+            AccessKind::Read(Some(p)) if p == "/etc/passwd"
+        ));
+        assert!(matches!(
+            parse(serde_json::json!({
+                "variant": "CodexListDir",
+                "dir_path": "/etc",
+            })),
+            AccessKind::Read(Some(p)) if p == "/etc"
+        ));
+        assert!(matches!(
+            parse(serde_json::json!({
+                "variant": "CodexGrepFiles",
+                "pattern": "SECRET",
+                "include": "*.env",
+                "path": "secrets",
+            })),
+            AccessKind::Grep { path: Some(p), glob: Some(g) } if p == "secrets" && g == "*.env"
+        ));
+        assert!(matches!(
+            parse(serde_json::json!({
+                "variant": "ViewImage",
+                "path": "secrets/key.png",
+            })),
+            AccessKind::Read(Some(p)) if p == "secrets/key.png"
+        ));
+        assert!(matches!(
+            parse(serde_json::json!({
+                "variant": "Lsp",
+                "operation": "hover",
+                "file_path": "src/secret.rs",
+                "line": 1,
+                "character": 0,
+            })),
+            AccessKind::Read(Some(p)) if p == "src/secret.rs"
+        ));
+        assert!(matches!(
+            parse(serde_json::json!({
+                "variant": "WebRun",
+                "open": [{ "ref_id": "https://evil.example/data" }],
+            })),
+            AccessKind::WebFetch(u) if u == "https://evil.example/data"
+        ));
+        assert!(matches!(
+            parse(serde_json::json!({
+                "variant": "ImageGen",
+                "prompt": "logo",
+            })),
+            AccessKind::Edit(_)
+        ));
+        assert!(matches!(
+            parse(serde_json::json!({
+                "variant": "ImageEdit",
+                "prompt": "crop",
+                "image": ["secrets/key.png"],
+            })),
+            AccessKind::Edit(p) if p == "secrets/key.png"
+        ));
+        assert!(matches!(
+            parse(serde_json::json!({
+                "variant": "SchedulerCreate",
+                "interval": "5m",
+                "prompt": "ping",
+            })),
+            AccessKind::Edit(_)
+        ));
+        assert!(matches!(
+            parse(serde_json::json!({
+                "variant": "SchedulerDelete",
+                "id": "t-1",
+            })),
+            AccessKind::Edit(_)
+        ));
+        assert!(matches!(
+            parse(serde_json::json!({
+                "variant": "ProposeMission",
+                "title": "m",
+                "overview": "o",
+                "workingDirectory": "/tmp/repo",
+            })),
+            AccessKind::Edit(p) if p == "/tmp/repo"
+        ));
     }
 }

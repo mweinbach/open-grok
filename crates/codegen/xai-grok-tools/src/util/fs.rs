@@ -71,6 +71,42 @@ const FILENAME_SPECIAL_CHARACTER_MAP: &[(char, char)] = &[
     ('\u{00A0}', ' '), // no-break space
 ];
 
+/// Map OS-specific Unicode whitespace confusables (`U+202F`, `U+00A0`) to ASCII
+/// space so permission policy checks match [`try_resolve_unicode_filename`].
+pub fn normalize_unicode_filename_confusables(s: &str) -> String {
+    normalize_filename(s)
+}
+
+/// Synchronous counterpart to [`try_resolve_unicode_filename`] for permission
+/// policy evaluation: if `path` does not exist exactly as given and its parent
+/// directory has a unique entry matching after Unicode whitespace normalization,
+/// returns that real on-disk path.
+pub fn try_resolve_unicode_filename_sync(path: &Path) -> Option<PathBuf> {
+    let file_name = path.file_name()?.to_str()?;
+    let parent = path.parent()?;
+    let normalized_target = normalize_filename(file_name);
+
+    let read_dir = std::fs::read_dir(parent).ok()?;
+    let mut matches: Vec<PathBuf> = Vec::new();
+    for entry in read_dir.flatten() {
+        let entry_name = entry.file_name();
+        let Some(entry_name_str) = entry_name.to_str() else {
+            continue;
+        };
+        if entry_name_str == file_name {
+            return None;
+        }
+        if normalize_filename(entry_name_str) == normalized_target {
+            matches.push(entry.path());
+        }
+    }
+    if matches.len() == 1 {
+        matches.pop()
+    } else {
+        None
+    }
+}
+
 fn normalize_filename(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {

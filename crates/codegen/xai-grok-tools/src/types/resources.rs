@@ -504,6 +504,61 @@ pub fn resolve_model_path(
     }
     cwd.join(input_path)
 }
+/// Resolve a model-provided path for permission policy evaluation using the
+/// exact same sanitization, tilde expansion, `display_cwd` rewriting, and
+/// missing-leading-slash recovery as [`resolve_model_path`].
+///
+/// Returns `None` when a leading tilde remains unexpanded (e.g. `~other/foo`,
+/// or `~` when no home directory is resolvable) so the caller preserves literal
+/// tilde matching without joining onto `cwd`.
+pub fn resolve_model_path_for_policy(
+    cwd: Option<&std::path::Path>,
+    display_cwd: Option<&std::path::Path>,
+    input: &str,
+) -> Option<PathBuf> {
+    let sanitized = sanitize_model_path_arg(input);
+    let expanded = shellexpand::tilde(sanitized);
+    let input_path = std::path::Path::new(expanded.as_ref());
+    let has_unexpanded_tilde = matches!(
+        input_path.components().next(),
+        Some(std::path::Component::Normal(first)) if first.to_string_lossy().starts_with('~')
+    );
+    if has_unexpanded_tilde {
+        return None;
+    }
+    if let Some(cwd) = cwd {
+        if let Some(display) = display_cwd
+            && input_path.is_absolute()
+        {
+            if let Ok(suffix) = input_path.strip_prefix(display) {
+                return Some(cwd.join(suffix));
+            }
+            return Some(input_path.to_path_buf());
+        }
+        if !input_path.is_absolute() && !expanded.is_empty() {
+            let as_absolute = PathBuf::from(format!("/{}", expanded.as_ref()));
+            let effective_base = display_cwd.unwrap_or(cwd);
+            if as_absolute.starts_with(effective_base)
+                && let Ok(suffix) = as_absolute.strip_prefix(effective_base)
+            {
+                return Some(cwd.join(suffix));
+            }
+        }
+        return Some(cwd.join(input_path));
+    }
+    Some(input_path.to_path_buf())
+}
+
+/// Return the home directory as resolved by `shellexpand::tilde("~")`, if any.
+pub fn home_dir_for_tilde() -> Option<PathBuf> {
+    let expanded = shellexpand::tilde("~");
+    if expanded.as_ref() != "~" && !expanded.is_empty() {
+        Some(PathBuf::from(expanded.as_ref()))
+    } else {
+        None
+    }
+}
+
 /// Strip surrounding whitespace (e.g. a trailing newline from block-form
 /// tool args) and quotes that models occasionally emit around path args.
 ///
@@ -517,7 +572,7 @@ pub fn resolve_model_path(
 /// with a quote character (true quote-wrapping): a stray unbalanced quote is
 /// still stripped, but does not enable escape stripping, so backslashes in
 /// otherwise-unquoted real paths (e.g. Windows `dir\n ame`) are never eaten.
-fn sanitize_model_path_arg(input: &str) -> &str {
+pub fn sanitize_model_path_arg(input: &str) -> &str {
     let trimmed = input.trim();
     let quote_wrapped =
         trimmed.len() >= 2 && trimmed.starts_with(['"', '\'']) && trimmed.ends_with(['"', '\'']);
