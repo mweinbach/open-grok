@@ -69,10 +69,21 @@ impl CompiledPolicy {
             if let Some(path) = redirect.path {
                 let path_cwd_unpinned = cwd_unpinned
                     || cwd_unpinned_before(&cwd_changes, redirect.start_byte, redirect.scope);
-                decision = combine_gate_decisions(
-                    decision,
-                    self.evaluate_shell_path(&path, cwd, redirect.mode, path_cwd_unpinned),
-                );
+                let redirect_modes: &[ShellFileMode] = match redirect.mode {
+                    ShellFileMode::ReadWrite => &[ShellFileMode::Read, ShellFileMode::Write],
+                    other => std::slice::from_ref(match other {
+                        ShellFileMode::Read => &ShellFileMode::Read,
+                        ShellFileMode::Write => &ShellFileMode::Write,
+                        ShellFileMode::Create => &ShellFileMode::Create,
+                        ShellFileMode::ReadWrite => unreachable!(),
+                    }),
+                };
+                for &mode in redirect_modes {
+                    decision = combine_gate_decisions(
+                        decision,
+                        self.evaluate_shell_path(&path, cwd, mode, path_cwd_unpinned),
+                    );
+                }
             }
         }
 
@@ -121,6 +132,12 @@ impl CompiledPolicy {
                 .iter()
                 .any(|word| matches!(word, InvocationWord::Untrusted));
             let Some(InvocationWord::Literal(program)) = words.words.first() else {
+                // Non-literal command head (e.g. `c=cat; $c /etc/passwd`): cannot
+                // statically prove the executed binary is not a file reader/writer,
+                // so fail closed when file restrictions are active (INV-SEC-04).
+                if words.words.first().is_some() {
+                    forced_ask = true;
+                }
                 continue;
             };
             let program = shell_program_name(program);
@@ -166,7 +183,19 @@ impl CompiledPolicy {
                 }
                 Some(ShellFileMode::Read) => &[ShellFileMode::Read],
                 Some(ShellFileMode::Write) => &[ShellFileMode::Write],
-                Some(ShellFileMode::Create) | None => continue,
+                Some(ShellFileMode::ReadWrite) => &[ShellFileMode::Read, ShellFileMode::Write],
+                Some(ShellFileMode::Create) => continue,
+                None => {
+                    // Unmodeled scripting interpreters (python3 -c ..., node -e ...,
+                    // ruby/perl/php/lua/deno/bun/etc.) can read or write any path
+                    // without statically visible shell file operands. Fail closed
+                    // when file restrictions are active so YOLO cannot bypass them
+                    // (INV-SEC-04).
+                    if is_unmodeled_scripting_interpreter(&program_lower) {
+                        forced_ask = true;
+                    }
+                    continue;
+                }
             };
             for &token in &candidates {
                 if shell_arg_is_ambiguous(token) {
@@ -314,7 +343,7 @@ pub(crate) fn command_write_paths_split(root: Node<'_>, src: &str) -> WritePaths
     let mut redirect_paths = Vec::new();
     let mut unextracted_write_redirect = false;
     for r in shell_redirect_targets(root, src) {
-        if matches!(r.mode, ShellFileMode::Write) {
+        if matches!(r.mode, ShellFileMode::Write | ShellFileMode::ReadWrite) {
             match r.path {
                 Some(path) => redirect_paths.push(path),
                 None => unextracted_write_redirect = true,
@@ -613,7 +642,53 @@ fn resolved_path_is_within_root(resolved_path: &Path, root: &Path) -> bool {
 pub(crate) enum ShellFileMode {
     Read,
     Write,
+    ReadWrite,
     Create,
+}
+
+/// Scripting interpreters and code-execution runtimes whose inline scripts or
+/// evaluated files can read/write arbitrary paths outside static shell operand
+/// analysis. Returns `true` for versioned spellings (`python3.13`, `python3.13t`,
+/// `node20`, `ruby3.2`, `perl5.38`, `php8.3`, `lua5.4`) while leaving unrelated
+/// lookalikes (`nodemon`, `phpunit`) untouched.
+fn is_unmodeled_scripting_interpreter(program: &str) -> bool {
+    let base = program.strip_suffix(".exe").unwrap_or(program);
+    if matches!(
+        base,
+        "python"
+            | "pythonw"
+            | "pypy"
+            | "pypy3"
+            | "node"
+            | "nodejs"
+            | "deno"
+            | "bun"
+            | "ruby"
+            | "irb"
+            | "perl"
+            | "php"
+            | "phpdbg"
+            | "php-cgi"
+            | "lua"
+            | "luajit"
+            | "julia"
+            | "rscript"
+            | "tclsh"
+            | "wish"
+            | "osascript"
+            | "pwsh"
+            | "powershell"
+            | "expect"
+    ) {
+        return true;
+    }
+    const INTERPRETER_FAMILIES: &[&str] = &["python", "node", "ruby", "perl", "php", "lua"];
+    INTERPRETER_FAMILIES.iter().any(|family| {
+        base.strip_prefix(family).is_some_and(|rest| {
+            let core = rest.strip_suffix('t').unwrap_or(rest);
+            !core.is_empty() && core.chars().all(|c| c.is_ascii_digit() || c == '.')
+        })
+    })
 }
 
 /// Tools that read/write a file named as an argument. Not exhaustive — redirects
@@ -1032,25 +1107,41 @@ fn shell_redirect_targets(root: Node<'_>, src: &str) -> Vec<ShellRedirectTarget>
 }
 
 fn shell_redirect_one(node: Node<'_>, src: &str) -> Option<(Option<String>, ShellFileMode, bool)> {
-    let mut redirect = None;
+    let mut has_read = false;
+    let mut has_write = false;
+    let mut duplicates_fd = false;
     for i in 0..node.child_count() as u32 {
         let kind = node.child(i)?.kind();
         // `<<`/`<<<` read from inline text, not a file.
         if kind.contains("<<") {
             return None;
         }
-        if kind.contains('>') || kind.contains('<') {
-            redirect = Some(kind);
-            break;
+        if kind.contains('<') {
+            has_read = true;
+        }
+        if kind.contains('>') {
+            has_write = true;
+        }
+        if matches!(kind, ">&" | "<&") {
+            duplicates_fd = true;
         }
     }
-    let redirect = redirect?;
-    let mode = if redirect.contains('>') {
-        ShellFileMode::Write
-    } else {
-        ShellFileMode::Read
+    // tree-sitter-bash parses fd-prefixed `0<>/path` by putting `<` in a
+    // preceding `(ERROR)` sibling and `>/path` in `file_redirect`; treat a
+    // immediately-preceding `<` as POSIX `<>` read-write too (INV-SEC-04).
+    if has_write
+        && !has_read
+        && node.start_byte() > 0
+        && src.as_bytes()[node.start_byte() - 1] == b'<'
+    {
+        has_read = true;
+    }
+    let mode = match (has_read, has_write) {
+        (true, true) => ShellFileMode::ReadWrite,
+        (false, true) => ShellFileMode::Write,
+        (true, false) => ShellFileMode::Read,
+        (false, false) => return None,
     };
-    let duplicates_fd = matches!(redirect, ">&" | "<&");
     let dest = node.child_by_field_name("destination")?;
     match shell_node_arg(dest, src)? {
         ArgText::Literal(s) => {
@@ -1154,7 +1245,9 @@ fn special_file_operands(program: &str, words: &[String]) -> Vec<(String, ShellF
 fn shell_access(mode: ShellFileMode, path: String) -> AccessKind {
     match mode {
         ShellFileMode::Read => AccessKind::Read(Some(path)),
-        ShellFileMode::Write | ShellFileMode::Create => AccessKind::Edit(path),
+        ShellFileMode::Write | ShellFileMode::ReadWrite | ShellFileMode::Create => {
+            AccessKind::Edit(path)
+        }
     }
 }
 
@@ -2136,12 +2229,9 @@ mod tests {
         ] {
             must_escalate(cmd);
         }
-        // Dynamic head without an inline `-c` shape is not a global Ask.
-        assert!(
-            read.evaluate_shell_file_access(r#"$CMD README.md"#, cwd())
-                .is_none(),
-            "dynamic non-inline program must stay inert"
-        );
+        // Dynamic non-literal head without an inline `-c` shape also escalates
+        // fail-closed when file restrictions are active (INV-SEC-04).
+        must_escalate(r#"$CMD README.md"#);
 
         // Transparent exec/command/builtin prefixes (outer + in-script).
         for cmd in [
@@ -2617,9 +2707,10 @@ mod tests {
         );
     }
 
-    /// Arbitrary interpreters run code we don't parse, so reads inside them fall through.
+    /// Unmodeled scripting interpreters fail closed to AskFailClosed when file
+    /// restrictions exist, while benign non-interpreter commands still pass (INV-SEC-04).
     #[test]
-    fn non_reader_is_not_covered_by_shell_gate() {
+    fn unmodeled_interpreters_fail_closed_under_file_restrictions() {
         let policy = compiled(vec![file_rule(
             RuleAction::Deny,
             ToolFilter::Read,
@@ -2627,13 +2718,88 @@ mod tests {
         )]);
         for cmd in [
             "python -c \"open('.env').read()\"",
+            "python3 -c 'print(open(\"/etc/passwd\").read())'",
             "node -e \"require('fs').readFileSync('.env')\"",
+            "ruby -e 'puts File.read(\".env\")'",
+            "perl -e 'open F, \".env\"'",
+            "deno eval 'Deno.readTextFileSync(\".env\")'",
+            "bun -e 'console.log(await Bun.file(\".env\").text())'",
         ] {
-            assert!(
-                policy.evaluate_shell_file_access(cmd, cwd()).is_none(),
-                "expected no shell gate decision for {cmd}"
+            assert_eq!(
+                policy.evaluate_shell_file_access_gate(cmd, cwd()),
+                Some(GateDecision::AskFailClosed),
+                "expected AskFailClosed for unmodeled interpreter {cmd}"
             );
         }
+        // Truly benign non-interpreter commands remain unobstructed.
+        for cmd in ["echo hello", "cargo test", "git status"] {
+            assert!(
+                policy.evaluate_shell_file_access_gate(cmd, cwd()).is_none(),
+                "expected None for non-interpreter {cmd}"
+            );
+        }
+    }
+
+    /// INV-SEC-04: Non-literal command heads (`c=cat; $c /etc/passwd`) fail closed
+    /// to AskFailClosed, and `<>` read-write redirection checks BOTH Read and Write.
+    #[test]
+    fn inv_sec_04_non_literal_head_and_readwrite_redirect() {
+        let deny_read = compiled(vec![file_rule(
+            RuleAction::Deny,
+            ToolFilter::Read,
+            "/etc/passwd",
+        )]);
+        // Trace 4A: non-literal command head must set forced_ask -> AskFailClosed.
+        assert_eq!(
+            deny_read.evaluate_shell_file_access_gate("c=cat; $c /etc/passwd", cwd()),
+            Some(GateDecision::AskFailClosed),
+            "non-literal command head must fail closed"
+        );
+        // Trace 4B: `<>` read-write redirection (both bare and fd-prefixed)
+        // must check Read AND Write.
+        for cmd in ["cat <>/etc/passwd", "cat 0<>/etc/passwd"] {
+            let rw_read_decision = deny_read.evaluate_shell_file_access_gate(cmd, cwd());
+            assert!(
+                matches!(rw_read_decision, Some(GateDecision::Reject(_))),
+                "`<>` redirection `{cmd}` must trigger Read deny on /etc/passwd, got {rw_read_decision:?}"
+            );
+        }
+        let deny_edit = compiled(vec![file_rule(
+            RuleAction::Deny,
+            ToolFilter::Edit,
+            "/etc/passwd",
+        )]);
+        for cmd in ["cat <>/etc/passwd", "cat 0<>/etc/passwd"] {
+            assert!(
+                matches!(
+                    deny_edit.evaluate_shell_file_access_gate(cmd, cwd()),
+                    Some(GateDecision::Reject(_))
+                ),
+                "`<>` redirection `{cmd}` must also trigger Edit deny on /etc/passwd"
+            );
+        }
+    }
+
+    /// INV-SEC-03: `AccessKind::BashWithCwd` anchors relative shell-file checks
+    /// against `workdir` rather than `session_cwd`.
+    #[test]
+    fn inv_sec_03_gate_preflight_anchors_bash_workdir() {
+        use crate::permission::gate_preflight::GatePreflight;
+
+        let deny_etc = compiled(vec![file_rule(
+            RuleAction::Deny,
+            ToolFilter::Read,
+            "/etc/**",
+        )]);
+        let access = AccessKind::BashWithCwd {
+            command: "cat passwd".into(),
+            workdir: "/etc".into(),
+        };
+        let preflight = GatePreflight::evaluate(Some(&deny_etc), &access, cwd(), false);
+        assert!(
+            matches!(preflight.policy_decision(), Some(Decision::Reject(_))),
+            "cat passwd in workdir=/etc must match Read(/etc/**) deny"
+        );
     }
 
     /// Representative enterprise deny/ask fixture for managed-policy tests

@@ -637,11 +637,14 @@ impl AcpPrompter {
     fn bash_selection_meta(&self, access: &AccessKind) -> Option<acp::Meta> {
         match access {
             AccessKind::Bash(bash_command)
-                if self.remember_tool_approvals
-                    && matches!(
-                        self.client_type,
-                        ClientType::GrokTUI | ClientType::GrokPager | ClientType::Desktop
-                    ) =>
+            | AccessKind::BashWithCwd {
+                command: bash_command,
+                ..
+            } if self.remember_tool_approvals
+                && matches!(
+                    self.client_type,
+                    ClientType::GrokTUI | ClientType::GrokPager | ClientType::Desktop
+                ) =>
             {
                 serde_json::to_value(primary_command_from_script(bash_command))
                     .ok()
@@ -679,7 +682,11 @@ impl AcpPrompter {
         match access {
             AccessKind::Edit(_) => self.edit_options.clone(),
             AccessKind::AgentMessage { .. } => self.agent_message_options.clone(),
-            AccessKind::Bash(bash_command) => {
+            AccessKind::Bash(bash_command)
+            | AccessKind::BashWithCwd {
+                command: bash_command,
+                ..
+            } => {
                 // For GrokTUI clients, use the fancy interactive options with term selection
                 // For generic clients (web, etc.), use simpler options that work without
                 // special UI handling
@@ -989,7 +996,7 @@ pub fn tool_name_for_access(access: &AccessKind) -> String {
         AccessKind::Read(_) => "read_file".to_owned(),
         AccessKind::Grep { .. } => "grep".to_owned(),
         AccessKind::Edit(_) => "search_replace".to_owned(),
-        AccessKind::Bash(_) => "run_terminal_command".to_owned(),
+        AccessKind::Bash(_) | AccessKind::BashWithCwd { .. } => "run_terminal_command".to_owned(),
         AccessKind::MCPTool { name, .. } => format!("mcp:{name}"),
         AccessKind::WebFetch(_) => "web_fetch".to_owned(),
         AccessKind::WebSearch(_) => "web_search".to_owned(),
@@ -1100,7 +1107,7 @@ fn map_selected_outcome(
                         } else {
                             PromptOutcome::AllowAlwaysBashCommand(pattern)
                         }
-                    } else if let AccessKind::Bash(cmd) = access {
+                    } else if let Some(cmd) = access.bash_command() {
                         // No interactive selection meta (e.g. desktop client).
                         // Compute the primary command from the script.
                         if let Some(primary) = primary_command_from_script(cmd) {
@@ -1149,7 +1156,7 @@ fn map_selected_outcome(
                         PromptOutcome::RejectAlwaysBashCommand(
                             bash_selected_commands.command_parts.join(" "),
                         )
-                    } else if let AccessKind::Bash(cmd) = access {
+                    } else if let Some(cmd) = access.bash_command() {
                         // Unparseable scripts persist the raw text: segment
                         // matching never runs for them, but the raw-deny check
                         // does, so "don't ask again" still sticks instead of
@@ -1158,7 +1165,7 @@ fn map_selected_outcome(
                             Some(primary) => PromptOutcome::RejectAlwaysBashCommand(
                                 primary.highlighted_words.join(" "),
                             ),
-                            None => PromptOutcome::RejectAlwaysBashCommand(cmd.clone()),
+                            None => PromptOutcome::RejectAlwaysBashCommand(cmd.to_owned()),
                         }
                     } else {
                         PromptOutcome::RejectOnce

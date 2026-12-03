@@ -76,6 +76,9 @@ pub enum ToolInput {
     ViewImage(ViewImageInput),
     SearchReplace(SearchReplaceInput),
     Bash(BashToolInput),
+    #[from(ignore)]
+    #[try_into(ignore)]
+    OpenCodeBash(crate::implementations::opencode::bash::BashInput),
     Grep(GrepSearchInput),
     ListDir(ListDirInput),
     TodoWrite(TodoWriteInput),

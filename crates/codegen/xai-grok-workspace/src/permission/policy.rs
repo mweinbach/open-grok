@@ -437,7 +437,7 @@ impl CompiledPolicy {
         }
         // Bash allow is conjunctive: grant only if every peeled chain segment
         // independently matches an allow rule.
-        if let AccessKind::Bash(cmd) = access {
+        if let Some(cmd) = access.bash_command() {
             if self.has_bash_allow_rules
                 && self.bash_chain_fully_allowed(cmd, MAX_INLINE_SHELL_DEPTH, AllowRuleScope::Any)
             {
@@ -469,7 +469,7 @@ impl CompiledPolicy {
     /// meaningful when the full evaluation already returned `Allow` (deny/ask
     /// precedence is not re-checked here).
     pub(crate) fn narrow_allow_authorizes(&self, access: &AccessKind) -> bool {
-        let AccessKind::Bash(cmd) = access else {
+        let Some(cmd) = access.bash_command() else {
             return false;
         };
         self.has_bash_allow_rules
@@ -675,7 +675,7 @@ pub(crate) fn shell_dash_c_script(words: &[ShellWord<'_>]) -> InlineShellScript 
 fn tool_filter_matches(access: &AccessKind, filter: &ToolFilter) -> bool {
     match filter {
         ToolFilter::Any => true,
-        ToolFilter::Bash => matches!(access, AccessKind::Bash(_)),
+        ToolFilter::Bash => access.bash_command().is_some(),
         ToolFilter::Edit => matches!(access, AccessKind::Edit(_)),
         // A Read rule also governs the Grep tool: grep reads file contents, so a
         // managed `Read` deny/ask on a path must block grepping that same path —
@@ -856,7 +856,7 @@ fn pattern_matches(access: &AccessKind, cr: &CompiledRule<'_>, cwd: Option<&Path
     match access {
         // CWE-178: trim leading whitespace so deny rules cannot
         // be bypassed by prefixing commands with spaces.
-        AccessKind::Bash(cmd) => {
+        AccessKind::Bash(cmd) | AccessKind::BashWithCwd { command: cmd, .. } => {
             let cmd = cmd.trim_start();
             cmd.starts_with(pattern) || glob_matches(cmd, MatchContext::Freeform, cr.matcher)
         }

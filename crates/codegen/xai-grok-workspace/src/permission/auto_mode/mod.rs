@@ -458,7 +458,9 @@ impl HeuristicPermissionClassifier {
         }
 
         match access {
-            AccessKind::Bash(cmd) => classify_bash(cmd),
+            AccessKind::Bash(cmd) | AccessKind::BashWithCwd { command: cmd, .. } => {
+                classify_bash(cmd)
+            }
             AccessKind::WebFetch(url) => {
                 let u = url.to_ascii_lowercase();
                 if u.contains("localhost") || u.contains("127.0.0.1") || u.starts_with("file:") {
@@ -1195,7 +1197,10 @@ pub fn auto_mode_fast_path(
     if matches!(access, AccessKind::AgentMessage { .. }) {
         return AutoFastPath::Allow;
     }
-    if matches!(access, AccessKind::Bash(cmd) if matches!(cmd.trim(), "true" | ":" | "false")) {
+    if access
+        .bash_command()
+        .is_some_and(|cmd| matches!(cmd.trim(), "true" | ":" | "false"))
+    {
         return AutoFastPath::Allow;
     }
     AutoFastPath::Classify
@@ -1281,6 +1286,9 @@ pub const CLASSIFIER_TURN_MAX_LEN: usize = 400;
 pub fn permission_decision_args(access: &AccessKind, access_detail: Option<&str>) -> String {
     let raw = match access {
         AccessKind::Bash(cmd) => serde_json::json!({ "command": cmd }).to_string(),
+        AccessKind::BashWithCwd { command, workdir } => {
+            serde_json::json!({ "command": command, "workdir": workdir }).to_string()
+        }
         _ => access_detail.unwrap_or("(none)").to_owned(),
     };
     xai_grok_tools::util::truncate_str_with_marker(&raw, CLASSIFIER_TURN_MAX_LEN).into_owned()
@@ -1360,7 +1368,7 @@ pub fn build_classifier_messages(
         AccessKind::Read(_) => "read",
         AccessKind::Grep { .. } => "grep",
         AccessKind::Edit(_) => "edit",
-        AccessKind::Bash(_) => "bash",
+        AccessKind::Bash(_) | AccessKind::BashWithCwd { .. } => "bash",
         AccessKind::MCPTool { .. } => "mcp",
         AccessKind::WebFetch(_) => "web_fetch",
         AccessKind::WebSearch(_) => "web_search",

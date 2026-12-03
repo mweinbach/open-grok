@@ -139,6 +139,7 @@ impl PermissionHookTransport for ToolServerPermissionTransport {
 fn scope_for_access(access: &AccessKind) -> &'static str {
     match access {
         AccessKind::Bash(_)
+        | AccessKind::BashWithCwd { .. }
         | AccessKind::Edit(_)
         | AccessKind::MCPTool { .. }
         | AccessKind::AgentMessage { .. } => "write",
@@ -150,7 +151,7 @@ fn scope_for_access(access: &AccessKind) -> &'static str {
 }
 fn describe_access(access: &AccessKind) -> String {
     match access {
-        AccessKind::Bash(_) => "Run a terminal command".to_owned(),
+        AccessKind::Bash(_) | AccessKind::BashWithCwd { .. } => "Run a terminal command".to_owned(),
         AccessKind::Edit(path) => format!("Edit {path}"),
         AccessKind::MCPTool { name, .. } => format!("Run MCP tool {name}"),
         AccessKind::WebFetch(url) => format!("Fetch {url}"),
@@ -182,7 +183,7 @@ pub(crate) fn build_permission_payload(
     });
     if let Some(map) = payload.as_object_mut() {
         match access {
-            AccessKind::Bash(command) => {
+            AccessKind::Bash(command) | AccessKind::BashWithCwd { command, .. } => {
                 map.insert("bash_command".to_owned(), Value::from(command.clone()));
             }
             AccessKind::AgentMessage { subagent_id } => {
@@ -282,7 +283,14 @@ fn access_kind_for_hub_tool_name(tool_name: &str, args: &Value) -> Option<Access
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_owned();
-            Some(AccessKind::Bash(cmd))
+            if let Some(workdir) = args.get("workdir").and_then(Value::as_str) {
+                Some(AccessKind::BashWithCwd {
+                    command: cmd,
+                    workdir: workdir.to_owned(),
+                })
+            } else {
+                Some(AccessKind::Bash(cmd))
+            }
         }
         "search_replace" | "hashline_edit" | "edit" => {
             let path = args

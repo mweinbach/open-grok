@@ -1365,7 +1365,7 @@ fn prompted_decision_approved(decision: &Decision, outcome_str: &str) -> Option<
 /// is defense-in-depth for leftover non-grant Allows. Bash is carved out — its
 /// post-classify grant path is gated on `!auto_forced_prompt` upstream.
 fn auto_prompt_blocks_allow(access: &AccessKind) -> bool {
-    !matches!(access, AccessKind::Bash(_))
+    access.bash_command().is_none()
 }
 
 /// Whether persisted state auto-approves bash `cmd`. The user-writable
@@ -1551,13 +1551,15 @@ fn session_grant_pre_decision(
             }
         }
         AccessKind::Edit(_) if allow_edits_for_session => grant_allow(reasons::SESSION_GRANT),
-        AccessKind::Bash(cmd) => bash_grant_pre_decision(
-            cmd,
-            bash_evaluation?,
-            state,
-            yolo_pin,
-            BashGrantOpts::PRE_CLASSIFIER,
-        ),
+        AccessKind::Bash(cmd) | AccessKind::BashWithCwd { command: cmd, .. } => {
+            bash_grant_pre_decision(
+                cmd,
+                bash_evaluation?,
+                state,
+                yolo_pin,
+                BashGrantOpts::PRE_CLASSIFIER,
+            )
+        }
         AccessKind::Read(_)
         | AccessKind::Grep { .. }
         | AccessKind::WebSearch(_)
@@ -1901,10 +1903,25 @@ fn spawn_permission_manager_with_pin(
                     // relative path would wrongly satisfy rooted allows like
                     // `Read(./**)`. Direct callers without context keep the
                     // manager cwd.
-                    let request_cwd = path_context
+                    let base_request_cwd = path_context
                         .as_ref()
                         .map(|context| context.real_cwd.as_path())
                         .unwrap_or_else(|| cwd.as_path());
+                    // For BashWithCwd (opencode `bash` with `workdir`), anchor all
+                    // permission gates, protected-edit checks, and ambient scans to
+                    // the command's actual execution working directory (INV-SEC-03).
+                    let effective_request_cwd: std::borrow::Cow<'_, std::path::Path> = match access
+                        .bash_workdir()
+                    {
+                        Some(workdir) => std::borrow::Cow::Owned(
+                            xai_grok_tools::implementations::opencode::bash::BashTool::resolve_cwd(
+                                base_request_cwd,
+                                Some(workdir),
+                            ),
+                        ),
+                        None => std::borrow::Cow::Borrowed(base_request_cwd),
+                    };
+                    let request_cwd = effective_request_cwd.as_ref();
                     // Effective mode (yolo wins); stable for the arm (single-threaded actor).
                     let permission_mode = if yolo_mode {
                         xai_grok_telemetry::enums::PermissionMode::AlwaysApprove
@@ -1926,7 +1943,9 @@ fn spawn_permission_manager_with_pin(
                         AccessKind::Read(_) => ("read".to_string(), None),
                         AccessKind::Grep { path, glob: _ } => ("grep".to_string(), path.clone()),
                         AccessKind::Edit(path) => ("edit".to_string(), Some(path.clone())),
-                        AccessKind::Bash(cmd) => ("bash".to_string(), Some(cmd.clone())),
+                        AccessKind::Bash(cmd) | AccessKind::BashWithCwd { command: cmd, .. } => {
+                            ("bash".to_string(), Some(cmd.clone()))
+                        }
                         // Carry the MCP args (truncated) so the classifier and
                         // telemetry judge the call by what it does, not just its name.
                         AccessKind::MCPTool { name, input } => (
@@ -2047,7 +2066,10 @@ fn spawn_permission_manager_with_pin(
 
                     if matches!(
                         &access,
-                        AccessKind::Bash(_) | AccessKind::MCPTool { .. } | AccessKind::WebFetch(_)
+                        AccessKind::Bash(_)
+                            | AccessKind::BashWithCwd { .. }
+                            | AccessKind::MCPTool { .. }
+                            | AccessKind::WebFetch(_)
                     ) && let Some(fresh) = store.reload_if_changed().await
                     {
                         if fresh.has_explicit_denials() {
@@ -2057,7 +2079,7 @@ fn spawn_permission_manager_with_pin(
                     }
 
                     let bash_evaluation = match &access {
-                        AccessKind::Bash(cmd) => {
+                        AccessKind::Bash(cmd) | AccessKind::BashWithCwd { command: cmd, .. } => {
                             let mut evaluation = evaluate_bash(cmd, &state, true);
                             if let Some(raw) = evaluation.ambient_segments.take() {
                                 let session_cwd = request_cwd.to_path_buf();
@@ -2121,7 +2143,10 @@ fn spawn_permission_manager_with_pin(
                                 let resolved = resolve_model_path(cwd.as_path(), None, path);
                                 edit_target_protection(&resolved)
                             }
-                            (AccessKind::Bash(_), context) => {
+                            (
+                                AccessKind::Bash(_) | AccessKind::BashWithCwd { .. },
+                                context,
+                            ) => {
                                 bash_evaluation.as_ref().and_then(|e| {
                                     if e.has_cwd_change
                                         && e.creation_paths
@@ -2133,13 +2158,19 @@ fn spawn_permission_manager_with_pin(
                                         );
                                     }
                                     e.creation_paths.iter().find_map(|path| {
-                                        let resolved = match context {
-                                            Some(ctx) => resolve_model_path(
-                                                &ctx.real_cwd,
-                                                ctx.display_cwd.as_deref(),
-                                                path,
-                                            ),
-                                            None => resolve_model_path(cwd.as_path(), None, path),
+                                        let resolved = if access.bash_workdir().is_some() {
+                                            resolve_model_path(request_cwd, None, path)
+                                        } else {
+                                            match context {
+                                                Some(ctx) => resolve_model_path(
+                                                    &ctx.real_cwd,
+                                                    ctx.display_cwd.as_deref(),
+                                                    path,
+                                                ),
+                                                None => {
+                                                    resolve_model_path(cwd.as_path(), None, path)
+                                                }
+                                            }
                                         };
                                         edit_target_protection(&resolved)
                                     })
@@ -2539,7 +2570,7 @@ fn spawn_permission_manager_with_pin(
                         }
                     }
 
-                    if matches!(&access, AccessKind::Bash(_))
+                    if access.bash_command().is_some()
                         && !recovered_classification
                         && sandbox_may_auto_allow_bash(
                             bash_evaluation.as_ref(),
@@ -2682,7 +2713,7 @@ fn spawn_permission_manager_with_pin(
                                 }
                             }
                         }
-                        AccessKind::Bash(cmd) => {
+                        AccessKind::Bash(cmd) | AccessKind::BashWithCwd { command: cmd, .. } => {
                             if protected_edit.is_some()
                                 || bash_request_floor_requires_prompt(bash_evaluation.as_ref())
                             {
@@ -2873,7 +2904,7 @@ fn spawn_permission_manager_with_pin(
                         }
                     }
                     let (decision, outcome_str, user_prompted) = match &access {
-                        AccessKind::Bash(cmd) => {
+                        AccessKind::Bash(cmd) | AccessKind::BashWithCwd { command: cmd, .. } => {
                             // Segment evaluation above still auto-allows fully-safe
                             // chains and rejects disallowed prefixes. Once we need a
                             // user decision, prompt **once for the full script** — do

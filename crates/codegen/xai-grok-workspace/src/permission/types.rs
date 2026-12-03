@@ -207,6 +207,12 @@ pub enum AccessKind {
     },
     Edit(String),
     Bash(String),
+    /// A shell execution with an explicit working directory (`opencode::bash` `workdir`).
+    /// Permission gates and protected-edit checks anchor relative paths to `workdir`.
+    BashWithCwd {
+        command: String,
+        workdir: String,
+    },
     /// An MCP tool call: the tool name plus its raw JSON args. The args are
     /// carried so the auto-mode classifier (and telemetry) can judge what the
     /// call actually does, not just its name.
@@ -219,6 +225,24 @@ pub enum AccessKind {
     AgentMessage {
         subagent_id: String,
     },
+}
+
+impl AccessKind {
+    pub fn bash_command(&self) -> Option<&str> {
+        match self {
+            AccessKind::Bash(cmd) | AccessKind::BashWithCwd { command: cmd, .. } => {
+                Some(cmd.as_str())
+            }
+            _ => None,
+        }
+    }
+
+    pub fn bash_workdir(&self) -> Option<&str> {
+        match self {
+            AccessKind::BashWithCwd { workdir, .. } => Some(workdir.as_str()),
+            _ => None,
+        }
+    }
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Decision {
@@ -473,6 +497,13 @@ impl From<&xai_grok_tools::types::ToolInput> for AccessKind {
 
             // Shell execution tools.
             ToolInput::Bash(bash) => AccessKind::Bash(bash.command.to_string()),
+            ToolInput::OpenCodeBash(bash) => match &bash.workdir {
+                Some(workdir) => AccessKind::BashWithCwd {
+                    command: bash.command.clone(),
+                    workdir: workdir.clone(),
+                },
+                None => AccessKind::Bash(bash.command.clone()),
+            },
             ToolInput::Monitor(m) => AccessKind::Bash(m.command.clone()),
 
             // Cross-agent & cross-session messaging tools.
@@ -593,6 +624,9 @@ fn access_kind_from_dynamic(value: &serde_json::Value) -> AccessKind {
         };
     }
     if let Some(command) = dynamic_string_field(value, &["command"]) {
+        if let Some(workdir) = dynamic_string_field(value, &["workdir"]) {
+            return AccessKind::BashWithCwd { command, workdir };
+        }
         return AccessKind::Bash(command);
     }
     AccessKind::Read(None)
@@ -1269,5 +1303,31 @@ mod tests {
             })),
             AccessKind::Edit(p) if p == "/tmp/repo"
         ));
+    }
+
+    #[test]
+    fn opencode_bash_preserves_workdir_in_tool_input_and_access_kind() {
+        use xai_grok_tools::implementations::opencode::bash::BashInput;
+        use xai_grok_tools::types::ToolInput;
+
+        let input = BashInput {
+            command: "cat passwd".into(),
+            timeout: None,
+            workdir: Some("/etc".into()),
+            description: "read".into(),
+        };
+        let tool_input = ToolInput::from(input.clone());
+        let access = AccessKind::from(&tool_input);
+        assert!(
+            matches!(
+                access,
+                AccessKind::BashWithCwd { ref command, ref workdir }
+                    if command == "cat passwd" && workdir == "/etc"
+            ),
+            "expected BashWithCwd preserving workdir, got {access:?}"
+        );
+        let roundtrip = BashInput::try_from(tool_input).expect("roundtrip");
+        assert_eq!(roundtrip.workdir.as_deref(), Some("/etc"));
+        assert_eq!(roundtrip.command, "cat passwd");
     }
 }

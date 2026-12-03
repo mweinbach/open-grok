@@ -43,6 +43,17 @@ impl GatePreflight {
                 policy.evaluate_bash_command_gate(cmd),
                 policy.evaluate_shell_file_access_gate(cmd, cwd),
             ),
+            (Some(policy), AccessKind::BashWithCwd { command, workdir }) => {
+                let effective_cwd =
+                    xai_grok_tools::implementations::opencode::bash::BashTool::resolve_cwd(
+                        cwd,
+                        Some(workdir),
+                    );
+                (
+                    policy.evaluate_bash_command_gate(command),
+                    policy.evaluate_shell_file_access_gate(command, &effective_cwd),
+                )
+            }
             _ => (None, None),
         };
         let rule_match_ask = matches!(direct, Some(Decision::Ask))
@@ -321,5 +332,93 @@ mod tests {
             decision(&["review/a.rs", "secrets/token"]),
             Some(Decision::Reject(_))
         ));
+    }
+
+    #[test]
+    fn inv_sec_03_and_04_yolo_shell_forced_prompt_and_workdir_enforcement() {
+        let ws = tempfile::tempdir().unwrap();
+        let secrets_dir = ws.path().join("secrets");
+        std::fs::create_dir_all(&secrets_dir).unwrap();
+        std::fs::write(secrets_dir.join("prod.env"), "SECRET=1").unwrap();
+
+        let policy = CompiledPolicy::new(PermissionConfig::new(vec![
+            PermissionRule {
+                action: RuleAction::Deny,
+                tool: ToolFilter::Read,
+                pattern: Some("**/secrets/**".into()),
+                pattern_mode: PatternMode::Glob,
+            },
+            PermissionRule {
+                action: RuleAction::Deny,
+                tool: ToolFilter::Edit,
+                pattern: Some("**/readonly/**".into()),
+                pattern_mode: PatternMode::Glob,
+            },
+        ]));
+
+        // INV-SEC-03: BashWithCwd resolves relative paths against `workdir`, not session cwd.
+        let bash_with_workdir = AccessKind::BashWithCwd {
+            command: "cat prod.env".into(),
+            workdir: "secrets".into(),
+        };
+        let workdir_preflight =
+            GatePreflight::evaluate(Some(&policy), &bash_with_workdir, ws.path(), false);
+        assert!(
+            matches!(
+                workdir_preflight.policy_decision(),
+                Some(Decision::Reject(_))
+            ),
+            "expected Deny when relative path resolves inside denied workdir, got {:?}",
+            workdir_preflight.policy_decision()
+        );
+
+        // INV-SEC-04: Non-literal command head & unmodeled scripting interpreters force prompt
+        // (blocking YOLO fast path) whenever file deny/ask rules exist.
+        for cmd in [
+            "c=cat; $c secrets/prod.env",
+            "python3 -c 'print(open(\"secrets/prod.env\").read())'",
+            "node -e 'console.log(require(\"fs\").readFileSync(\"secrets/prod.env\", \"utf8\"))'",
+        ] {
+            let preflight = GatePreflight::evaluate(
+                Some(&policy),
+                &AccessKind::Bash(cmd.into()),
+                ws.path(),
+                false,
+            );
+            assert!(
+                matches!(preflight.policy_decision(), Some(Decision::Ask)),
+                "expected Ask for `{cmd}`, got {:?}",
+                preflight.policy_decision()
+            );
+            assert!(
+                preflight.shell_forced_prompt(),
+                "expected shell_forced_prompt (blocks YOLO) for `{cmd}`"
+            );
+        }
+
+        // INV-SEC-04: `<>` read-write redirect checks BOTH Read and Edit rules.
+        let rw_read_deny = GatePreflight::evaluate(
+            Some(&policy),
+            &AccessKind::Bash("cat 0<>secrets/prod.env".into()),
+            ws.path(),
+            false,
+        );
+        assert!(
+            matches!(rw_read_deny.policy_decision(), Some(Decision::Reject(_))),
+            "expected Deny on Read-denied <> target, got {:?}",
+            rw_read_deny.policy_decision()
+        );
+
+        let rw_edit_deny = GatePreflight::evaluate(
+            Some(&policy),
+            &AccessKind::Bash("cat 0<>readonly/config.toml".into()),
+            ws.path(),
+            false,
+        );
+        assert!(
+            matches!(rw_edit_deny.policy_decision(), Some(Decision::Reject(_))),
+            "expected Deny on Edit-denied <> target, got {:?}",
+            rw_edit_deny.policy_decision()
+        );
     }
 }

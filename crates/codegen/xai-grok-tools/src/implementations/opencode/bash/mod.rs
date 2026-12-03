@@ -201,6 +201,7 @@ impl TryFrom<ToolInput> for BashInput {
     type Error = String;
     fn try_from(value: ToolInput) -> Result<Self, Self::Error> {
         match value {
+            ToolInput::OpenCodeBash(b) => Ok(b),
             ToolInput::Bash(b) => Ok(BashInput {
                 command: b.command,
                 timeout: b.timeout,
@@ -210,20 +211,24 @@ impl TryFrom<ToolInput> for BashInput {
             ToolInput::Dynamic(v) => {
                 serde_json::from_value(v).map_err(|e| format!("BashInput: {e}"))
             }
-            _ => Err("expected Bash or Dynamic variant for BashInput".into()),
+            _ => Err("expected Bash, OpenCodeBash, or Dynamic variant for BashInput".into()),
         }
     }
 }
 
 impl From<BashInput> for ToolInput {
     fn from(value: BashInput) -> Self {
-        ToolInput::Bash(crate::implementations::BashToolInput {
-            command: value.command,
-            timeout: value.timeout,
-            description: value.description,
-            is_background: false,
-            block_until_ms: None,
-        })
+        if value.workdir.is_some() {
+            ToolInput::OpenCodeBash(value)
+        } else {
+            ToolInput::Bash(crate::implementations::BashToolInput {
+                command: value.command,
+                timeout: value.timeout,
+                description: value.description,
+                is_background: false,
+                block_until_ms: None,
+            })
+        }
     }
 }
 
@@ -249,7 +254,7 @@ impl BashTool {
 
     /// Resolve the working directory from the optional `workdir` param,
     /// falling back to the session `Cwd`.
-    fn resolve_cwd(session_cwd: &std::path::Path, workdir: Option<&str>) -> PathBuf {
+    pub fn resolve_cwd(session_cwd: &std::path::Path, workdir: Option<&str>) -> PathBuf {
         match workdir {
             Some(dir) => {
                 let p = std::path::Path::new(dir);
