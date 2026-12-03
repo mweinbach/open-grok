@@ -157,7 +157,7 @@ impl WorkflowManager {
 
         let allow_fork_context = resolved.source == WorkflowSource::Builtin;
         let mut execution_script = resolved.script;
-        let (run_id, journal, state) = match &spec.resume_run_id {
+        let (run_id, mut journal, state, prune_host_error_detail) = match &spec.resume_run_id {
             Some(run_id) => {
                 let existing = self
                     .tracker
@@ -217,13 +217,11 @@ impl WorkflowManager {
                     }
                     None => Journal::new(None),
                 };
-                if existing.status == crate::session::workflow::tracker::WorkflowRunStatus::Failed {
-                    journal
-                        .prune_trailing_host_error(existing.pause_message.as_deref().unwrap_or(""))
-                        .map_err(|e| LaunchError::Journal(e.to_string()))?;
-                }
+                let needs_prune_host_error =
+                    existing.status == crate::session::workflow::tracker::WorkflowRunStatus::Failed;
+                let prune_failure_detail = existing.pause_message.clone().unwrap_or_default();
                 if let Some(note) = spec.resume_note.as_deref() {
-                    match journal.fulfill_pending_escalation(note) {
+                    match journal.validate_pending_escalation_fulfillment(note) {
                         Ok(true) => {}
                         Ok(false) => return Err(LaunchError::NoPendingEscalation),
                         Err(e) => return Err(LaunchError::Journal(e.to_string())),
@@ -247,7 +245,12 @@ impl WorkflowManager {
                     }
                 })?;
 
-                (run_id.clone(), journal, state)
+                (
+                    run_id.clone(),
+                    journal,
+                    state,
+                    needs_prune_host_error.then_some(prune_failure_detail),
+                )
             }
             None => {
                 let run_id = format!("wf_{}", uuid::Uuid::now_v7().simple());
@@ -266,7 +269,7 @@ impl WorkflowManager {
                     Some(agent_budget),
                     self.session_dir.as_ref().map(|_| journal_rel),
                 );
-                (run_id, journal, state)
+                (run_id, journal, state, None)
             }
         };
 
@@ -300,6 +303,46 @@ impl WorkflowManager {
                 self.store.remove(&run_id);
             }
             return Err(LaunchError::Store(error));
+        }
+
+        // Only mutate `journal.jsonl` after resume validation, `persist_now`,
+        // and start notification succeed so failed resumes never erase a
+        // pending escalation on disk.
+        if let Some(detail) = prune_host_error_detail.as_deref()
+            && let Err(e) = journal.prune_trailing_host_error(detail)
+        {
+            if let Some(interrupted) = self.tracker.lock().interrupt(
+                &run_id,
+                "workflow journal cleanup failed before resume; start a new run",
+            ) && let Err(persist_error) = self.store.persist_now(&interrupted)
+            {
+                tracing::warn!(run_id = %run_id, %persist_error, "failed to persist interrupted workflow state");
+            }
+            return Err(LaunchError::Journal(e.to_string()));
+        }
+        if let Some(note) = spec.resume_note.as_deref() {
+            match journal.fulfill_pending_escalation(note) {
+                Ok(true) => {}
+                Ok(false) => {
+                    if let Some(interrupted) = self.tracker.lock().interrupt(
+                        &run_id,
+                        "workflow pending escalation disappeared before resume; start a new run",
+                    ) {
+                        let _ = self.store.persist_now(&interrupted);
+                    }
+                    return Err(LaunchError::NoPendingEscalation);
+                }
+                Err(e) => {
+                    if let Some(interrupted) = self.tracker.lock().interrupt(
+                        &run_id,
+                        "workflow escalation fulfillment failed before resume; start a new run",
+                    ) && let Err(persist_error) = self.store.persist_now(&interrupted)
+                    {
+                        tracing::warn!(run_id = %run_id, %persist_error, "failed to persist interrupted workflow state");
+                    }
+                    return Err(LaunchError::Journal(e.to_string()));
+                }
+            }
         }
 
         let active = xai_grok_telemetry::activity::WORKFLOW_RUNS_ACTIVE.enter();
@@ -501,24 +544,87 @@ impl WorkflowManager {
                 let mut persisted = true;
                 if let Err(error) = store.persist_ack(&state).await {
                     tracing::warn!(run_id = %watcher_run_id, %error, "workflow terminal manifest was not durably written");
+                    // Re-check execution_epoch after awaiting persist_ack so a
+                    // stale watcher cannot interrupt a newer resumed epoch.
+                    let (still_current, interrupted_state) = {
+                        let mut guard = tracker.lock();
+                        if guard.execution_epoch(&watcher_run_id) != Some(execution_epoch) {
+                            (false, None)
+                        } else {
+                            let interrupted = guard.interrupt(
+                                &watcher_run_id,
+                                format!(
+                                    "workflow terminal state could not be persisted: {error}; start a new run"
+                                ),
+                            );
+                            (true, interrupted)
+                        }
+                    };
+                    if !still_current {
+                        let (elapsed, agents_used, agent_budget) = {
+                            let guard = tracker.lock();
+                            let run = guard.get(&watcher_run_id);
+                            (
+                                guard.elapsed_ms(&watcher_run_id),
+                                run.as_ref().map(|run| run.agents_used).unwrap_or_default(),
+                                run.as_ref().and_then(|run| run.agent_budget),
+                            )
+                        };
+                        log_run_ended(
+                            RunEndMetadata {
+                                run_id: &watcher_run_id,
+                                parent_session_id: &watcher_session_id,
+                                source: source_kind,
+                                workflow_name: watcher_workflow_name.as_deref(),
+                                status:
+                                    xai_grok_telemetry::events::WorkflowRunEndStatus::Superseded,
+                                duration_ms: elapsed,
+                                agents_used,
+                                agent_budget,
+                            },
+                            &watcher_agent_stats,
+                        );
+                        let _ = done_tx.send(());
+                        let _ = outcome_tx.send(outcome);
+                        return;
+                    }
                     outcome = WorkflowOutcome::Failed {
                         error: format!(
                             "workflow terminal state could not be persisted: {error}; run is interrupted"
                         ),
                     };
-                    state = tracker
-                        .lock()
-                        .interrupt(
-                            &watcher_run_id,
-                            format!(
-                                "workflow terminal state could not be persisted: {error}; start a new run"
-                            ),
-                        )
-                        .unwrap_or(state);
+                    state = interrupted_state.unwrap_or(state);
                     if let Err(interrupt_error) = store.persist_ack(&state).await {
                         persisted = false;
                         tracing::error!(run_id = %watcher_run_id, %interrupt_error, "failed to persist workflow interruption marker");
                     }
+                }
+                if tracker.lock().execution_epoch(&watcher_run_id) != Some(execution_epoch) {
+                    let (elapsed, agents_used, agent_budget) = {
+                        let guard = tracker.lock();
+                        let run = guard.get(&watcher_run_id);
+                        (
+                            guard.elapsed_ms(&watcher_run_id),
+                            run.as_ref().map(|run| run.agents_used).unwrap_or_default(),
+                            run.as_ref().and_then(|run| run.agent_budget),
+                        )
+                    };
+                    log_run_ended(
+                        RunEndMetadata {
+                            run_id: &watcher_run_id,
+                            parent_session_id: &watcher_session_id,
+                            source: source_kind,
+                            workflow_name: watcher_workflow_name.as_deref(),
+                            status: xai_grok_telemetry::events::WorkflowRunEndStatus::Superseded,
+                            duration_ms: elapsed,
+                            agents_used,
+                            agent_budget,
+                        },
+                        &watcher_agent_stats,
+                    );
+                    let _ = done_tx.send(());
+                    let _ = outcome_tx.send(outcome);
+                    return;
                 }
                 // Emit before the persist-failure return: starts always pair.
                 let elapsed = tracker.lock().elapsed_ms(&watcher_run_id);
@@ -1824,7 +1930,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn parallel_nulls_invalid_child_effort_without_spawning() {
+    async fn parallel_fails_invalid_child_effort_without_spawning() {
         let dir = tempfile::tempdir().unwrap();
         let (mut manager, mut subagent_rx) = test_manager(Some(dir.path().to_path_buf()));
         let resolved = resolve_inline(
@@ -1837,10 +1943,11 @@ mod tests {
         let (_run_id, outcome_rx) = manager.launch(resolved, spec()).unwrap();
 
         match outcome_rx.await.unwrap() {
-            WorkflowOutcome::Completed { result } => {
-                assert_eq!(result, serde_json::json!([null]));
+            WorkflowOutcome::Failed { error } => {
+                assert!(error.contains("invalid reasoning_effort"), "{error}");
+                assert!(error.contains("turbo"), "{error}");
             }
-            other => panic!("expected Completed, got {other:?}"),
+            other => panic!("expected Failed, got {other:?}"),
         }
         assert!(
             subagent_rx.try_recv().is_err(),
@@ -2241,5 +2348,174 @@ mod tests {
         let _ = outcome_rx.await;
         assert!(first.cancel_token.is_cancelled());
         assert!(subagent_rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn failed_persist_now_on_resume_preserves_pending_escalation_in_journal() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut manager, _subagent_rx) = test_manager(Some(dir.path().to_path_buf()));
+        let script = "let meta = #{ name: \"esc\", description: \"d\" };\n\
+                      let note = escalate(\"need help\");\n\
+                      complete(note);";
+        let (run_id, outcome_rx) = manager
+            .launch(resolve_inline(script.into()).unwrap(), spec())
+            .unwrap();
+        assert!(matches!(
+            outcome_rx.await.unwrap(),
+            WorkflowOutcome::Paused { .. }
+        ));
+        let journal_path = dir
+            .path()
+            .join("workflows")
+            .join(&run_id)
+            .join("journal.jsonl");
+        let before = std::fs::read_to_string(&journal_path).unwrap();
+        assert!(
+            xai_workflow::Journal::load(journal_path.clone())
+                .unwrap()
+                .has_pending_escalation()
+        );
+
+        // Make the run's manifest path unwritable by replacing the workflow
+        // run's state.json with a directory so `persist_now` fails on resume.
+        let state_path = dir
+            .path()
+            .join("workflows")
+            .join(&run_id)
+            .join("state.json");
+        let _ = std::fs::remove_file(&state_path);
+        std::fs::create_dir_all(&state_path).unwrap();
+
+        let err = manager
+            .launch(
+                resolve_inline(script.into()).unwrap(),
+                LaunchSpec {
+                    resume_run_id: Some(run_id.clone()),
+                    resume_note: Some("fixed it".into()),
+                    ..spec()
+                },
+            )
+            .unwrap_err();
+        assert!(matches!(err, LaunchError::Store(_)), "got {err:?}");
+
+        // Journal on disk must still hold the original unfulfilled pending escalation.
+        assert_eq!(std::fs::read_to_string(&journal_path).unwrap(), before);
+        assert!(
+            xai_workflow::Journal::load(journal_path)
+                .unwrap()
+                .has_pending_escalation()
+        );
+    }
+
+    #[tokio::test]
+    async fn stale_watcher_persist_ack_error_does_not_interrupt_resumed_epoch() {
+        let dir = tempfile::tempdir().unwrap();
+        let tracker = Arc::new(parking_lot::Mutex::new(WorkflowTracker::default()));
+        let (gateway_tx, _gateway_rx) = mpsc::unbounded_channel();
+        let (persist_tx, mut persist_rx) = mpsc::unbounded_channel();
+        let store = WorkflowRunStore::new(Some(dir.path().to_path_buf()), persist_tx.clone());
+        let notify = super::super::notify::WorkflowNotifySender::new(
+            agent_client_protocol::SessionId::new("test-session"),
+            xai_acp_lib::AcpAgentGatewaySender::new(gateway_tx),
+            persist_tx,
+            store.clone(),
+        );
+        let (subagent_tx, mut raw_subagent_rx) = mpsc::unbounded_channel();
+        let (event_tx, mut subagent_rx) = mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            use xai_grok_tools::implementations::grok_build::task::types::{
+                SubagentCancelOutcome, SubagentEvent,
+            };
+            while let Some(event) = raw_subagent_rx.recv().await {
+                match event {
+                    SubagentEvent::Cancel(request) => {
+                        let _ = request.respond_to.send(SubagentCancelOutcome::Cancelled);
+                    }
+                    other => {
+                        if event_tx.send(other).is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+        let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
+        let mut manager = WorkflowManager::new(
+            "test-session".into(),
+            Some(dir.path().to_path_buf()),
+            dir.path().to_path_buf(),
+            tracker.clone(),
+            Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            store,
+            notify,
+            subagent_tx,
+            Arc::new(|_, _, _| {}),
+            cmd_tx,
+            std::collections::HashMap::new(),
+            super::super::host_service::DEFAULT_WORKFLOW_MAX_CONCURRENT_AGENTS,
+            LatchedTaskModelSelection::default(),
+        );
+
+        let script = "let meta = #{ name: \"t\", description: \"d\" };\n\
+                      let ans = escalate(\"need input\");\n\
+                      let r = agent(ans);\n\
+                      complete(r.output);";
+        let (run_id, outcome_rx_0) = manager
+            .launch(resolve_inline(script.into()).unwrap(), spec())
+            .unwrap();
+
+        // Wait until epoch 0's watcher transitions to Paused (Escalated) and
+        // queues its `persist_ack` message.
+        let mut ack_channel = None;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(Some(msg)) =
+                tokio::time::timeout(std::time::Duration::from_millis(200), persist_rx.recv()).await
+            {
+                if let crate::session::persistence::PersistenceMsg::WorkflowRunStateAndAck {
+                    respond_to,
+                    ..
+                } = msg
+                {
+                    ack_channel = Some(respond_to);
+                    break;
+                }
+            }
+        }
+        let ack_tx = ack_channel.expect("epoch 0 watcher must send WorkflowRunStateAndAck");
+
+        // Before replying to epoch 0's `persist_ack`, resume into epoch 1.
+        // Epoch 0 already transitioned the tracker to Paused(Escalated) before
+        // calling `store.persist_ack(&state).await`.
+        let (_resumed_id, _outcome_rx_1) = manager
+            .launch(
+                resolve_inline(script.into()).unwrap(),
+                LaunchSpec {
+                    resume_run_id: Some(run_id.clone()),
+                    resume_note: Some("continue".into()),
+                    ..spec()
+                },
+            )
+            .unwrap();
+        let _child1 = recv_spawn(&mut subagent_rx).await;
+        assert_eq!(tracker.lock().execution_epoch(&run_id), Some(1));
+        assert_eq!(
+            tracker.lock().get(&run_id).unwrap().status,
+            crate::session::workflow::tracker::WorkflowRunStatus::Active
+        );
+
+        // Now fail epoch 0's `persist_ack`.
+        let _ = ack_tx.send(Err(std::io::Error::other("simulated persist failure")));
+        let _ = outcome_rx_0.await;
+
+        // Epoch 1 must remain Active (NOT interrupted by stale epoch 0 watcher).
+        assert_eq!(tracker.lock().execution_epoch(&run_id), Some(1));
+        assert_eq!(
+            tracker.lock().get(&run_id).unwrap().status,
+            crate::session::workflow::tracker::WorkflowRunStatus::Active,
+            "stale epoch 0 watcher must not interrupt live epoch 1 on persist_ack error"
+        );
+        drop(_child1);
+        manager.cancel(&run_id);
     }
 }
