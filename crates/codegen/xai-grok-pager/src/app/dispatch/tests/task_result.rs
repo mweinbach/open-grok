@@ -3739,6 +3739,7 @@ fn stale_setting_persist_failure_does_not_roll_back_newer_write() {
     );
 }
 
+#[serial_test::serial(opengrok_home)]
 #[test]
 fn set_web_search_source_deepseek_captures_deepseek_not_kimi_code() {
     use crate::settings::SettingValue;

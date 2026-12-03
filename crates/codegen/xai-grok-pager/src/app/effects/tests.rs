@@ -3036,6 +3036,7 @@ async fn persist_setting_ticket_serializes_same_key_fifo_and_tracks_latest_gener
     assert!(entered_second.load(std::sync::atomic::Ordering::SeqCst));
 }
 
+#[serial_test::serial(opengrok_home)]
 #[tokio::test]
 async fn persist_setting_deepseek_web_search_source_round_trips_without_kimi_bleed() {
     let _guard = setup_grok_home_in_tempdir();
