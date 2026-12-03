@@ -548,18 +548,57 @@ impl AuthManager {
     /// `invalid_grant` (the scoped verdict reads inert with no credential).
     /// Empties auth.json by deleting the file.
     ///
-    /// Best-effort: takes a non-blocking lock and skips the disk write if
-    /// another process holds it (the stale entry is cleaned up on next launch).
+    /// Waits briefly for `auth.json.lock` contention and fails closed with
+    /// `WouldBlock` if the lock remains held so logout never silently reports
+    /// `Ok(())` while live tokens remain on disk.
     pub(crate) fn remove_scope(&self, scope: &str) -> std::io::Result<()> {
         self.remove_scope_impl(scope)
     }
 
+    pub fn scope(&self) -> &str {
+        &self.scope
+    }
+
+    pub(crate) fn has_scope_on_disk(&self, scope: &str) -> bool {
+        read_auth_json(&self.path)
+            .ok()
+            .is_some_and(|store| store.contains_key(scope))
+    }
+
+    fn acquire_remove_scope_lock(&self) -> std::io::Result<super::storage::AuthFileLock> {
+        for attempt in 0..50 {
+            if let Some(guard) = lock::try_lock_auth_file_nonblocking(&self.path) {
+                return Ok(guard);
+            }
+            if attempt < 49 {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+        Err(std::io::Error::new(
+            std::io::ErrorKind::WouldBlock,
+            "auth.json is locked by another process; retry logout",
+        ))
+    }
+
     fn remove_scope_impl(&self, scope: &str) -> std::io::Result<()> {
-        let disk_mutation = if let Some(_lock) = lock::try_lock_auth_file_nonblocking(&self.path) {
-            self.write_scope_removal(scope)? // lock released on drop
-        } else {
-            ScopeRemoval::SkippedLockUnavailable
+        let lock = match self.acquire_remove_scope_lock() {
+            Ok(lock) => lock,
+            Err(err) => {
+                xai_grok_telemetry::unified_log::warn(
+                    "auth: scope removal failed (auth.json lock unavailable)",
+                    None,
+                    Some(serde_json::json!({
+                        "scope": scope,
+                        "is_current_scope": scope == self.scope,
+                        "disk_mutation": ScopeRemoval::SkippedLockUnavailable.label(),
+                        "path": self.path.display().to_string(),
+                    })),
+                );
+                return Err(err);
+            }
         };
+        let disk_mutation = self.write_scope_removal(scope, Some(&lock))?;
+        drop(lock);
         // Intentional removal must be attributable from unified.jsonl:
         // downstream, a deliberately deleted auth.json is indistinguishable
         // from accidental loss (corruption, external deletion).
@@ -585,14 +624,37 @@ impl AuthManager {
     /// Drop `scope` from auth.json and persist, deleting the file when the last
     /// scope is gone. Caller holds the `auth.json` lock (taken by
     /// [`Self::remove_scope_impl`]).
-    fn write_scope_removal(&self, scope: &str) -> std::io::Result<ScopeRemoval> {
-        let Ok(mut auth_store) = read_auth_json(&self.path) else {
-            return Ok(ScopeRemoval::SkippedUnreadable);
+    fn write_scope_removal(
+        &self,
+        scope: &str,
+        lock: Option<&super::storage::AuthFileLock>,
+    ) -> std::io::Result<ScopeRemoval> {
+        let mut auth_store = match read_auth_json(&self.path) {
+            Ok(store) => store,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(ScopeRemoval::FileDeleted);
+            }
+            Err(_) => {
+                return Ok(ScopeRemoval::SkippedUnreadable);
+            }
         };
         auth_store.remove(scope);
+        if let Some(lock) = lock
+            && !lock.still_live(&self.path)
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "auth.json lock was reclaimed during logout; retry",
+            ));
+        }
         if auth_store.is_empty() {
-            let _ = std::fs::remove_file(&self.path);
-            Ok(ScopeRemoval::FileDeleted)
+            match std::fs::remove_file(&self.path) {
+                Ok(()) => Ok(ScopeRemoval::FileDeleted),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    Ok(ScopeRemoval::FileDeleted)
+                }
+                Err(err) => Err(err),
+            }
         } else {
             write_auth_json(&self.path, &auth_store)?;
             Ok(ScopeRemoval::EntryRemoved)
@@ -2218,7 +2280,7 @@ impl AuthManager {
                     }
                     let mut disk_mutation = "unchanged";
                     if clear_disk {
-                        disk_mutation = match self.write_scope_removal(&self.scope) {
+                        disk_mutation = match self.write_scope_removal(&self.scope, None) {
                             Ok(m) => m.label(),
                             Err(e) => {
                                 tracing::warn!(
@@ -2840,6 +2902,42 @@ impl xai_grok_tools::types::ApiKeyProvider for SharedAuthKeyProvider {
                 .await
                 .ok()
                 .or_else(|| resolve_static_api_key(&am))
+        })
+    }
+
+    fn side_call_bearer(
+        &self,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = Result<
+                        String,
+                        xai_grok_tools::types::api_key_provider::SideCallBearerError,
+                    >,
+                > + Send
+                + '_,
+        >,
+    > {
+        use xai_grok_tools::types::api_key_provider::SideCallBearerError;
+
+        let am = self.0.clone();
+        Box::pin(async move {
+            if prefers_static_api_key(&am) {
+                return resolve_static_api_key(&am).ok_or(SideCallBearerError::Missing);
+            }
+            if let Some(session) = am.current_or_expired() {
+                if session.is_xai_auth() || session.auth_mode == AuthMode::ApiKey {
+                    if let Ok(token) = am.get_valid_token().await {
+                        return Ok(token);
+                    }
+                    return resolve_static_api_key(&am).ok_or(SideCallBearerError::Missing);
+                }
+                // Foreign-issuer OIDC/External or non-xAI session: never send
+                // that token to `api.x.ai`. Only an explicit xAI API key can
+                // authenticate side-calls; otherwise report `ForeignSession`.
+                return resolve_static_api_key(&am).ok_or(SideCallBearerError::ForeignSession);
+            }
+            resolve_static_api_key(&am).ok_or(SideCallBearerError::Missing)
         })
     }
 }

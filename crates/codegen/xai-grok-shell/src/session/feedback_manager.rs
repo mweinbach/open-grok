@@ -182,7 +182,9 @@ pub(crate) async fn submit_feedback_workflow(
         SubmitOutcome::LocalOnly
     };
 
-    if telemetry_enabled {
+    if telemetry_enabled
+        && xai_grok_telemetry::session_ctx::session_allows_xai_export(&telemetry_session_id)
+    {
         let feedback_span = tracing::info_span!(
             "feedback.survey",
             survey_type = "session",
@@ -324,6 +326,9 @@ impl FeedbackManager {
         tokio::spawn(actor.run());
 
         let session_id = session_id.into();
+        if !provider_boundary.allows_xai_export() {
+            xai_grok_telemetry::session_ctx::close_session_xai_export(&session_id);
+        }
         let feedback_client = feedback_client.map(|c| {
             c.with_provider_boundary(provider_boundary.clone())
                 .with_session_id(session_id.clone())
@@ -382,18 +387,23 @@ impl FeedbackManager {
 
     /// REST client for the feedback/analytics backend, if configured.
     pub fn feedback_client(&self) -> Option<&FeedbackClient> {
-        self.provider_boundary
-            .allows_xai_export()
-            .then_some(self.feedback_client.as_ref())
-            .flatten()
+        let allowed = self.allows_xai_export();
+        allowed.then_some(self.feedback_client.as_ref()).flatten()
     }
 
     pub(crate) fn observe_provider(&self, provider: xai_grok_sampling_types::ModelProvider) {
         self.provider_boundary.observe(provider);
+        if !self.provider_boundary.allows_xai_export() {
+            xai_grok_telemetry::session_ctx::close_session_xai_export(&self.session_id);
+        }
     }
 
     pub(crate) fn allows_xai_export(&self) -> bool {
-        self.provider_boundary.allows_xai_export()
+        let allowed = self.provider_boundary.allows_xai_export();
+        if !allowed {
+            xai_grok_telemetry::session_ctx::close_session_xai_export(&self.session_id);
+        }
+        allowed
     }
 
     pub(crate) fn provider_boundary(&self) -> ProviderBoundary {
@@ -2303,5 +2313,23 @@ email = ["$GROK_TEST_WORK_EMAIL"]
             assert_eq!(persisted.author_name, None, "{case}");
             assert_eq!(persisted.author_email, None, "{case}");
         }
+    }
+
+    #[tokio::test]
+    async fn observing_non_xai_provider_closes_telemetry_session_export_gate() {
+        let sid = format!("feedback-export-gate-{}", uuid::Uuid::new_v4());
+        assert!(
+            xai_grok_telemetry::session_ctx::session_allows_xai_export(&sid),
+            "fresh session starts open for xAI export"
+        );
+        let mgr = FeedbackManager::new(sid.clone(), None, FeedbackManagerConfig::default());
+        assert!(mgr.allows_xai_export());
+
+        mgr.observe_provider(xai_grok_sampling_types::ModelProvider::Codex);
+        assert!(!mgr.allows_xai_export());
+        assert!(
+            !xai_grok_telemetry::session_ctx::session_allows_xai_export(&sid),
+            "observing a non-xAI provider must close the telemetry session_ctx xAI export gate"
+        );
     }
 }

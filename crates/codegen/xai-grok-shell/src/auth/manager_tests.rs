@@ -5247,3 +5247,101 @@ async fn devbox_recovery_short_circuits_on_a_credential_someone_else_landed() {
         .expect("a different live credential is a recovery");
     assert_eq!(auth.key, "landed-by-a-sibling-task");
 }
+
+#[tokio::test]
+async fn shared_auth_key_provider_side_call_bearer_enforces_xai_isolation() {
+    use xai_grok_tools::types::ApiKeyProvider;
+    use xai_grok_tools::types::api_key_provider::SideCallBearerError;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mgr = Arc::new(AuthManager::new(dir.path(), GrokComConfig::default()));
+    let provider = crate::auth::manager::SharedAuthKeyProvider(mgr.clone());
+
+    // 1. No session and no XAI_API_KEY env -> Missing (or static key if env set).
+    {
+        let _guard = crate::env::EnvVarGuard::remove("XAI_API_KEY");
+        assert!(matches!(
+            provider.side_call_bearer().await,
+            Err(SideCallBearerError::Missing)
+        ));
+    }
+
+    // 2. Authenticated first-party xAI OIDC session -> returns live bearer.
+    mgr.hot_swap(GrokAuth {
+        key: "xai-oidc-live-bearer".into(),
+        auth_mode: AuthMode::Oidc,
+        oidc_issuer: Some(crate::auth::config::XAI_OAUTH2_ISSUER.to_string()),
+        expires_at: Some(Utc::now() + Duration::hours(1)),
+        ..GrokAuth::test_default()
+    });
+    {
+        let _guard = crate::env::EnvVarGuard::remove("XAI_API_KEY");
+        assert_eq!(
+            provider.side_call_bearer().await.expect("xAI OIDC bearer"),
+            "xai-oidc-live-bearer"
+        );
+    }
+
+    // 3. Explicit XAI_API_KEY takes precedence when active API-key mode is set.
+    {
+        let _guard = crate::env::EnvVarGuard::set("XAI_API_KEY", "xai-static-key");
+        let _ = mgr.clear();
+        assert_eq!(
+            provider
+                .side_call_bearer()
+                .await
+                .expect("XAI_API_KEY bearer"),
+            "xai-static-key"
+        );
+    }
+
+    // 4. Foreign enterprise OIDC session without XAI_API_KEY -> ForeignSession.
+    mgr.hot_swap(GrokAuth {
+        key: "enterprise-third-party-jwt".into(),
+        auth_mode: AuthMode::Oidc,
+        oidc_issuer: Some("https://idp.corp.example".to_string()),
+        expires_at: Some(Utc::now() + Duration::hours(1)),
+        ..GrokAuth::test_default()
+    });
+    {
+        let _guard = crate::env::EnvVarGuard::remove("XAI_API_KEY");
+        assert!(matches!(
+            provider.side_call_bearer().await,
+            Err(SideCallBearerError::ForeignSession)
+        ));
+    }
+}
+
+#[test]
+fn remove_scope_fails_closed_under_lock_contention() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = GrokComConfig::default();
+    let mgr = AuthManager::new(dir.path(), cfg);
+
+    let mut store = AuthStore::new();
+    store.insert(
+        "kimi::api_key".to_owned(),
+        GrokAuth {
+            key: "kimi-secret".into(),
+            auth_mode: AuthMode::ApiKey,
+            ..GrokAuth::test_default()
+        },
+    );
+    write_auth_json(&dir.path().join("auth.json"), &store).unwrap();
+
+    // Hold the exclusive advisory lock on `auth.json.lock` while calling remove_scope.
+    let held_lock =
+        crate::auth::manager::lock::try_lock_auth_file_nonblocking(&dir.path().join("auth.json"))
+            .expect("acquire auth.json.lock");
+
+    let err = mgr
+        .remove_scope("kimi::api_key")
+        .expect_err("remove_scope must fail closed on lock contention instead of returning Ok(())");
+    assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock);
+
+    drop(held_lock);
+    // Once the lock is released, removal succeeds and clears the scope on disk.
+    mgr.remove_scope("kimi::api_key")
+        .expect("remove_scope succeeds after lock release");
+    assert!(!mgr.has_scope_on_disk("kimi::api_key"));
+}

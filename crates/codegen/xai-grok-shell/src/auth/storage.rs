@@ -479,6 +479,41 @@ fn clear_scoped_api_key(grok_home: &Path, scope: &str) -> std::io::Result<()> {
     clear_scoped_api_key_with_remove(grok_home, scope, |path| std::fs::remove_file(path))
 }
 
+/// Remove every stored provider API-key scope (`*::api_key`, including
+/// `xai::api_key` and all non-xAI provider keys) from `auth.json` under the
+/// auth file lock. Returns the number of removed scopes.
+pub fn clear_all_provider_api_keys(grok_home: &Path) -> std::io::Result<usize> {
+    let path = grok_home.join("auth.json");
+    let lock = lock_api_key_store(&path)?;
+    let mut map = match read_auth_json(&path) {
+        Ok(map) => map,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(error) => return Err(error),
+    };
+    let before = map.len();
+    map.retain(|scope, _| !scope.ends_with("::api_key"));
+    let removed = before.saturating_sub(map.len());
+    if removed == 0 {
+        return Ok(0);
+    }
+    if !lock.still_live(&path) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Interrupted,
+            "auth.json lock was reclaimed; try again",
+        ));
+    }
+    if map.is_empty() {
+        match std::fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    } else {
+        write_auth_json(&path, &map)?;
+    }
+    Ok(removed)
+}
+
 fn clear_scoped_api_key_with_remove(
     grok_home: &Path,
     scope: &str,

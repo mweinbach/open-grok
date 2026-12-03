@@ -579,10 +579,17 @@ fn account_id_from_id_token(token: &str) -> Option<String> {
 }
 
 fn save_store_at(path: &Path, store: &CodexAuthStore) -> io::Result<()> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let temp = path.with_extension(format!("json.{}.tmp", std::process::id()));
+    let temp = path.with_extension(format!(
+        "json.{}.{}.tmp",
+        std::process::id(),
+        TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
     let file = crate::util::secure_file::open_secure_file(&temp)?;
     let mut writer = io::BufWriter::new(file);
     serde_json::to_writer_pretty(&mut writer, store)
@@ -594,15 +601,71 @@ fn save_store_at(path: &Path, store: &CodexAuthStore) -> io::Result<()> {
         .map_err(|error| error.into_error())?
         .sync_all()?;
     #[cfg(windows)]
-    crate::util::secure_file::set_windows_secure_permissions(&temp)?;
-    #[cfg(windows)]
-    if path.exists() {
-        std::fs::remove_file(path)?;
+    {
+        crate::util::secure_file::set_windows_secure_permissions(&temp)?;
+        replace_file_atomically_windows(&temp, path)?;
     }
-    std::fs::rename(&temp, path)?;
+    #[cfg(not(windows))]
+    {
+        std::fs::rename(&temp, path)?;
+    }
     crate::util::secure_file::ensure_owner_only_permissions(path)?;
     clear_permanent_refresh_failure(path);
     Ok(())
+}
+
+#[cfg(windows)]
+fn replace_file_atomically_windows(src: &Path, dst: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+
+    const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
+    const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
+
+    unsafe extern "system" {
+        fn MoveFileExW(
+            lpExistingFileName: *const u16,
+            lpNewFileName: *const u16,
+            dwFlags: u32,
+        ) -> i32;
+    }
+
+    let src_wide: Vec<u16> = src
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let dst_wide: Vec<u16> = dst
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    // SAFETY: both pointers are valid NUL-terminated UTF-16 paths for the call duration.
+    let ok = unsafe {
+        MoveFileExW(
+            src_wide.as_ptr(),
+            dst_wide.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if ok == 0 {
+        let err = io::Error::last_os_error();
+        let _ = std::fs::remove_file(src);
+        return Err(err);
+    }
+    Ok(())
+}
+
+fn in_process_auth_mutex(path: &Path) -> std::sync::Arc<tokio::sync::Mutex<()>> {
+    use std::collections::HashMap;
+    use std::sync::{Arc, LazyLock};
+
+    static LOCKS: LazyLock<parking_lot::Mutex<HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>> =
+        LazyLock::new(|| parking_lot::Mutex::new(HashMap::new()));
+    LOCKS
+        .lock()
+        .entry(path.to_path_buf())
+        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+        .clone()
 }
 
 fn acquire_auth_lock(path: &Path) -> io::Result<File> {
@@ -986,12 +1049,28 @@ async fn refresh_at(
     if !force && access_token_is_fresh(&initial) {
         return load_credentials_at(path).map_err(Into::into);
     }
+    let in_proc = in_process_auth_mutex(path);
+    let _in_proc_guard = in_proc.lock().await;
     let path_owned = path.to_path_buf();
     let _lock = tokio::task::spawn_blocking(move || acquire_auth_lock(&path_owned)).await??;
     let Some(mut store) = load_store_at(path)? else {
         return Ok(None);
     };
     if !force && access_token_is_fresh(&store) {
+        return load_credentials_at(path).map_err(Into::into);
+    }
+    // Single-flight / rotation-storm guard: if another task or process already
+    // rotated `codex-auth.json` while we waited for the lock, adopt the fresh
+    // on-disk credentials instead of burning a second refresh rotation.
+    let rotated_while_waiting = match (initial.tokens.as_ref(), store.tokens.as_ref()) {
+        (Some(before), Some(after)) => {
+            before.access_token != after.access_token
+                || before.refresh_token != after.refresh_token
+                || (initial.last_refresh != store.last_refresh && store.last_refresh.is_some())
+        }
+        _ => false,
+    };
+    if rotated_while_waiting {
         return load_credentials_at(path).map_err(Into::into);
     }
     let Some(tokens) = store.tokens.as_mut() else {
@@ -1096,16 +1175,36 @@ pub async fn run_cli_logout() -> Result<bool> {
 }
 
 async fn logout_at(path: &Path, endpoints: &CodexEndpoints) -> Result<bool> {
-    let store = match load_store_at(path) {
-        Ok(store) => store,
-        Err(error) => {
-            // Logout is a deletion operation first. A malformed or truncated
-            // store may prevent best-effort revocation, but must never prevent
-            // removal of local token material.
-            tracing::warn!(%error, "could not read Codex auth store during logout; removing it");
-            None
-        }
-    };
+    // Acquire the store lock BEFORE reading and deleting `codex-auth.json`,
+    // then perform best-effort remote token revocation AFTER releasing the lock.
+    // This ensures a concurrent login completing while `/oauth/revoke` is in
+    // flight can never be wiped out by the earlier logout.
+    let in_proc = in_process_auth_mutex(path);
+    let _in_proc_guard = in_proc.lock().await;
+    let path_owned = path.to_path_buf();
+    let (store, removed) = tokio::task::spawn_blocking(move || -> io::Result<(Option<CodexAuthStore>, bool)> {
+        let _lock = acquire_auth_lock(&path_owned)?;
+        let store = match load_store_at(&path_owned) {
+            Ok(store) => store,
+            Err(error) => {
+                // Logout is a deletion operation first. A malformed or truncated
+                // store may prevent best-effort revocation, but must never prevent
+                // removal of local token material.
+                tracing::warn!(%error, "could not read Codex auth store during logout; removing it");
+                None
+            }
+        };
+        let removed = match std::fs::remove_file(&path_owned) {
+            Ok(()) => true,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+            Err(error) => return Err(error),
+        };
+        clear_permanent_refresh_failure(&path_owned);
+        Ok((store, removed))
+    })
+    .await??;
+    drop(_in_proc_guard);
+
     if let Some(tokens) = store.as_ref().and_then(|store| store.tokens.as_ref()) {
         let (token, hint, include_client_id) = if !tokens.refresh_token.trim().is_empty() {
             (&tokens.refresh_token, "refresh_token", true)
@@ -1132,22 +1231,15 @@ async fn logout_at(path: &Path, endpoints: &CodexEndpoints) -> Result<bool> {
             Ok(response) if !response.status().is_success() => {
                 tracing::debug!(
                     status = %response.status(),
-                    "Codex token revocation was rejected; removing local credentials"
+                    "Codex token revocation was rejected; local credentials already removed"
                 );
             }
             Err(error) => {
-                tracing::debug!(%error, "Codex token revocation failed; removing local credentials");
+                tracing::debug!(%error, "Codex token revocation failed; local credentials already removed");
             }
             _ => {}
         }
     }
-    let _lock = acquire_auth_lock(path)?;
-    let removed = match std::fs::remove_file(path) {
-        Ok(()) => true,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => false,
-        Err(error) => return Err(error.into()),
-    };
-    clear_permanent_refresh_failure(path);
     Ok(removed)
 }
 
@@ -1896,5 +1988,154 @@ mod tests {
             snapshot.credits.unwrap().balance,
             Some(serde_json::json!("12.50"))
         );
+    }
+
+    #[tokio::test]
+    async fn concurrent_force_refresh_serializes_without_rotation_storm() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("codex-auth.json");
+        let account_id = "acct-race-1";
+        let initial_store = CodexAuthStore {
+            auth_mode: Some("chatgpt".to_owned()),
+            openai_api_key: None,
+            tokens: Some(CodexTokenData {
+                id_token: jwt(serde_json::json!({
+                    "https://api.openai.com/auth": {
+                        "chatgpt_account_id": account_id
+                    }
+                })),
+                access_token: "stale-access-token".to_owned(),
+                refresh_token: "single-use-rt-1".to_owned(),
+                account_id: Some(account_id.to_owned()),
+            }),
+            last_refresh: Some(Utc::now() - chrono::Duration::minutes(10)),
+        };
+        save_store_at(&path, &initial_store).unwrap();
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&calls);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = axum::Router::new().route(
+            "/oauth/token",
+            axum::routing::post(move || {
+                let counter = Arc::clone(&counter);
+                async move {
+                    let n = counter.fetch_add(1, Ordering::SeqCst) + 1;
+                    tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+                    axum::Json(serde_json::json!({
+                        "access_token": format!("rotated-access-{n}"),
+                        "refresh_token": format!("rotated-rt-{n}"),
+                    }))
+                }
+            }),
+        );
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let ep = endpoints(&format!("http://{addr}"));
+
+        // Spawn 4 concurrent force-refresh callers against the same stale store.
+        let mut tasks = Vec::new();
+        for _ in 0..4 {
+            let p = path.clone();
+            let e = ep.clone();
+            tasks.push(tokio::spawn(async move { refresh_at(&p, &e, true).await }));
+        }
+        let mut tokens = Vec::new();
+        for t in tasks {
+            let creds = t.await.unwrap().unwrap().unwrap();
+            tokens.push(creds.access_token);
+        }
+
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "concurrent force_refresh calls must serialize and reuse the rotated token"
+        );
+        assert!(
+            tokens.iter().all(|t| t == "rotated-access-1"),
+            "all callers should receive the single rotated token, got {tokens:?}"
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn logout_removes_store_under_lock_before_slow_revoke() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("codex-auth.json");
+        let account_id = "acct-logout-1";
+        let old_store = CodexAuthStore {
+            auth_mode: Some("chatgpt".to_owned()),
+            openai_api_key: None,
+            tokens: Some(CodexTokenData {
+                id_token: jwt(serde_json::json!({
+                    "https://api.openai.com/auth": {
+                        "chatgpt_account_id": account_id
+                    }
+                })),
+                access_token: "old-access".to_owned(),
+                refresh_token: "old-refresh".to_owned(),
+                account_id: Some(account_id.to_owned()),
+            }),
+            last_refresh: Some(Utc::now()),
+        };
+        save_store_at(&path, &old_store).unwrap();
+
+        let (revoke_started_tx, revoke_started_rx) = tokio::sync::oneshot::channel::<()>();
+        let (release_revoke_tx, release_revoke_rx) = tokio::sync::oneshot::channel::<()>();
+        let started_tx = Arc::new(std::sync::Mutex::new(Some(revoke_started_tx)));
+        let release_rx = Arc::new(tokio::sync::Mutex::new(Some(release_revoke_rx)));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = axum::Router::new().route(
+            "/oauth/revoke",
+            axum::routing::post(move || {
+                let started_tx = Arc::clone(&started_tx);
+                let release_rx = Arc::clone(&release_rx);
+                async move {
+                    if let Some(tx) = started_tx.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                    if let Some(rx) = release_rx.lock().await.take() {
+                        let _ = rx.await;
+                    }
+                    axum::http::StatusCode::OK
+                }
+            }),
+        );
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let ep = endpoints(&format!("http://{addr}"));
+
+        let logout_path = path.clone();
+        let logout_task = tokio::spawn(async move { logout_at(&logout_path, &ep).await });
+        revoke_started_rx.await.unwrap();
+
+        // While `/oauth/revoke` is still in flight, the old store must ALREADY be removed,
+        // and a concurrent new login saved now must survive logout completion.
+        assert!(
+            !path.exists(),
+            "old store must be deleted under lock before remote revoke runs"
+        );
+        let new_store = CodexAuthStore {
+            tokens: Some(CodexTokenData {
+                access_token: "new-login-access".to_owned(),
+                refresh_token: "new-login-refresh".to_owned(),
+                ..old_store.tokens.unwrap()
+            }),
+            ..old_store
+        };
+        save_store_at(&path, &new_store).unwrap();
+        let _ = release_revoke_tx.send(());
+
+        assert!(logout_task.await.unwrap().unwrap());
+        let surviving = load_credentials_at(&path).unwrap().unwrap();
+        assert_eq!(
+            surviving.access_token, "new-login-access",
+            "concurrent login written during /oauth/revoke must not be deleted by logout"
+        );
+        server.abort();
     }
 }

@@ -1064,7 +1064,12 @@ pub fn perform_logout(
 ) -> std::io::Result<LogoutResult> {
     let auth = auth_manager.current_or_expired();
     let email = auth.as_ref().and_then(|a| a.email.clone());
-    let was_logged_in = auth.is_some();
+    let default_logged_in = auth.is_some();
+    let explicit_scope_present = scope.is_some_and(|s| auth_manager.has_scope_on_disk(s));
+    let was_logged_in = match scope {
+        Some(s) => explicit_scope_present || (default_logged_in && s == auth_manager.scope()),
+        None => default_logged_in,
+    };
     // Intentional credential removal must be attributable in
     // unified.jsonl, so a later "auth.json entry gone" can be
     // distinguished from accidental loss (deleted/corrupt file).
@@ -1077,7 +1082,7 @@ pub fn perform_logout(
             "user_id": auth.as_ref().map(|a| a.user_id.clone()),
         })),
     );
-    if was_logged_in {
+    if was_logged_in || scope.is_some() {
         // Order matters for the no-leak guarantee (flush-on-logout
         // parity). Clear the external OTEL identity attrs FIRST so any
         // record emitted from here on cannot carry the prior user's ids; THEN
@@ -1086,10 +1091,12 @@ pub fn perform_logout(
         // Clearing identity before the flush closes the window in which a
         // concurrent emission between flush and identity-reset would still
         // stamp the prior user's ids onto a customer-collector record.
-        xai_grok_telemetry::external::set_identity(
-            xai_grok_telemetry::external::IdentityAttrs::default(),
-        );
-        xai_grok_telemetry::external::flush();
+        if was_logged_in {
+            xai_grok_telemetry::external::set_identity(
+                xai_grok_telemetry::external::IdentityAttrs::default(),
+            );
+            xai_grok_telemetry::external::flush();
+        }
         if let Some(scope) = scope {
             auth_manager.remove_scope(scope)?;
         } else {
@@ -1097,7 +1104,9 @@ pub fn perform_logout(
         }
         // Clear the synced files if no principal remains to own them. A scoped
         // logout that leaves a team (or a deployment key) signed in keeps them.
-        crate::managed_config::clear_orphan();
+        if was_logged_in {
+            crate::managed_config::clear_orphan();
+        }
     }
     Ok(LogoutResult {
         was_logged_in,
@@ -2275,5 +2284,48 @@ mod tests {
         );
 
         server.abort();
+    }
+
+    #[test]
+    fn perform_logout_removes_explicit_scope_when_default_oauth_logged_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = AuthManager::new(dir.path(), GrokComConfig::default());
+        assert!(
+            mgr.current_or_expired().is_none(),
+            "precondition: default xAI OAuth scope is logged out"
+        );
+
+        let ep = crate::kimi_models::KimiApiEndpoint::Platform;
+        crate::auth::store_kimi_api_key(dir.path(), ep, "kimi-key-1").unwrap();
+        assert_eq!(
+            crate::auth::read_kimi_api_key(dir.path(), ep).as_deref(),
+            Some("kimi-key-1")
+        );
+
+        let result = perform_logout(&mgr, Some("kimi::api_key")).unwrap();
+        assert!(
+            result.was_logged_in,
+            "explicit scope present on disk must report was_logged_in=true"
+        );
+        assert_eq!(
+            crate::auth::read_kimi_api_key(dir.path(), ep),
+            None,
+            "explicit scope must be removed even when default xAI OAuth is logged out"
+        );
+    }
+
+    #[test]
+    fn clear_all_provider_api_keys_removes_every_provider_scope() {
+        let dir = tempfile::tempdir().unwrap();
+        let ep = crate::kimi_models::KimiApiEndpoint::Platform;
+        crate::auth::store_kimi_api_key(dir.path(), ep, "kimi-k").unwrap();
+        crate::auth::store_zai_api_key(dir.path(), "zai-k").unwrap();
+        crate::auth::store_gemini_api_key(dir.path(), "gem-k").unwrap();
+
+        let removed = crate::auth::clear_all_provider_api_keys(dir.path()).unwrap();
+        assert_eq!(removed, 3);
+        assert_eq!(crate::auth::read_kimi_api_key(dir.path(), ep), None);
+        assert_eq!(crate::auth::read_zai_api_key(dir.path()), None);
+        assert_eq!(crate::auth::read_gemini_api_key(dir.path()), None);
     }
 }

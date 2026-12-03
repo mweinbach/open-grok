@@ -57,13 +57,13 @@ pub(crate) use model::{TOKEN_TTL, UserInfo, default_coding_data_retention_opt_ou
 pub(crate) use refresh::DiagnosticUploader;
 pub use storage::{
     GEMINI_API_KEY_SCOPE, RUNINFRA_API_KEY_SCOPE, WAFER_API_KEY_SCOPE, ZAI_API_KEY_SCOPE,
-    clear_api_key, clear_gemini_api_key, clear_kimi_api_key, clear_perplexity_api_key,
-    clear_provider_api_key, clear_runinfra_api_key, clear_wafer_api_key, clear_zai_api_key,
-    gemini_api_key_is_configured, kimi_api_key_is_configured, perplexity_api_key_is_configured,
-    provider_api_key_is_configured, read_api_key, read_auth_json, read_gemini_api_key,
-    read_kimi_api_key, read_perplexity_api_key, read_provider_api_key, read_runinfra_api_key,
-    read_token_by_scope, read_wafer_api_key, read_zai_api_key, runinfra_api_key_is_configured,
-    store_api_key, store_gemini_api_key, store_kimi_api_key, store_perplexity_api_key,
-    store_provider_api_key, store_runinfra_api_key, store_wafer_api_key, store_zai_api_key,
-    wafer_api_key_is_configured, zai_api_key_is_configured,
+    clear_all_provider_api_keys, clear_api_key, clear_gemini_api_key, clear_kimi_api_key,
+    clear_perplexity_api_key, clear_provider_api_key, clear_runinfra_api_key, clear_wafer_api_key,
+    clear_zai_api_key, gemini_api_key_is_configured, kimi_api_key_is_configured,
+    perplexity_api_key_is_configured, provider_api_key_is_configured, read_api_key, read_auth_json,
+    read_gemini_api_key, read_kimi_api_key, read_perplexity_api_key, read_provider_api_key,
+    read_runinfra_api_key, read_token_by_scope, read_wafer_api_key, read_zai_api_key,
+    runinfra_api_key_is_configured, store_api_key, store_gemini_api_key, store_kimi_api_key,
+    store_perplexity_api_key, store_provider_api_key, store_runinfra_api_key, store_wafer_api_key,
+    store_zai_api_key, wafer_api_key_is_configured, zai_api_key_is_configured,
 };

@@ -107,7 +107,10 @@ pub fn effective_tool_mode(
             source: ToolModeSource::ModelRequirement,
         });
     }
-    if !matches!(api_backend, ApiBackend::Responses) {
+    if !matches!(api_backend, ApiBackend::Responses)
+        || provider.profile().code_mode_transport
+            == xai_grok_sampling_types::CodeModeTransport::Unsupported
+    {
         return Ok(ResolvedToolMode {
             mode: ToolMode::Direct,
             source: ToolModeSource::Default,
@@ -6051,6 +6054,8 @@ pub struct ResolvedCredentials {
     pub base_url: String,
     pub auth_type: xai_chat_state::AuthType,
     pub auth_scheme: AuthScheme,
+    /// Authoritative provider identity from model metadata (never inferred from URL/slug).
+    pub provider: ModelProvider,
 }
 
 /// Codex endpoints accept OpenAI-style bearer authentication. Provider
@@ -6245,6 +6250,7 @@ fn resolve_credentials_at_home(
                         base_url: info.base_url.clone(),
                         auth_type: xai_chat_state::AuthType::ApiKey,
                         auth_scheme: effective_auth_scheme(info.provider, info.auth_scheme),
+                        provider: info.provider,
                     };
                 }
                 let credential = crate::codex_auth::load_credentials()
@@ -6325,17 +6331,20 @@ fn resolve_credentials_at_home(
         base_url,
         auth_type,
         auth_scheme,
+        provider: info.provider,
     }
 }
 /// `disable_api_key_auth` at the credential seam: swap a first-party xAI API
-/// key for the IdP session (absent => request fails => forces login). BYOK
-/// (non-xAI `base_url`) is untouched; no-op when the switch is off.
+/// key for the IdP session (absent => request fails => forces login). Non-xAI
+/// providers (e.g. `Codex`, `Custom`) and BYOK (non-xAI `base_url`) are
+/// untouched; no-op when the switch is off.
 pub fn enforce_disable_api_key_auth(
     creds: &mut ResolvedCredentials,
     disable_api_key_auth: bool,
     session_key: Option<&str>,
 ) {
     if disable_api_key_auth
+        && creds.provider == ModelProvider::Xai
         && creds.auth_type == xai_chat_state::AuthType::ApiKey
         && crate::util::is_xai_api_url(&creds.base_url)
     {
@@ -6818,6 +6827,35 @@ pub fn resolve_stream_tool_calls_inject(
     )
 }
 
+fn model_wire_capabilities(info: &ModelInfo) -> xai_grok_sampling_types::ModelWireCapabilities {
+    use xai_grok_sampling_types::{ModelWireCapabilities, ReasoningEffort};
+
+    let has_effort = |target: ReasoningEffort| {
+        info.reasoning_efforts
+            .iter()
+            .any(|option| option.value == target)
+    };
+    let has_effort_menu = !info.reasoning_efforts.is_empty();
+    match info.provider {
+        ModelProvider::Zai => ModelWireCapabilities {
+            remap_unsupported_efforts_to_high: has_effort_menu
+                && !has_effort(ReasoningEffort::Medium),
+            ..Default::default()
+        },
+        ModelProvider::Runinfra => ModelWireCapabilities {
+            clamp_none_effort_to_low: has_effort_menu && !has_effort(ReasoningEffort::None),
+            ..Default::default()
+        },
+        ModelProvider::Gemini => ModelWireCapabilities {
+            omits_sampling_params: info.supports_reasoning_effort,
+            rejects_minimal_effort: has_effort_menu && !has_effort(ReasoningEffort::Minimal),
+            supports_xhigh_effort: has_effort(ReasoningEffort::Xhigh),
+            ..Default::default()
+        },
+        _ => ModelWireCapabilities::default(),
+    }
+}
+
 pub fn sampling_config_for_model(
     model: &ModelEntry,
     credentials: ResolvedCredentials,
@@ -6832,6 +6870,7 @@ pub fn sampling_config_for_model(
     let temperature = info.temperature;
     let top_p = info.top_p;
     let mut extra_headers = info.extra_headers.clone();
+    model_wire_capabilities(info).stamp_headers(&mut extra_headers);
     inject_url_derived_headers(
         &mut extra_headers,
         alpha_test_key.as_deref(),
@@ -6839,9 +6878,11 @@ pub fn sampling_config_for_model(
     );
     let api_backend = info.api_backend;
     // An explicit per-model API key is authoritative even for a Codex model.
-    // Only the OAuth-backed path may refresh and replace the bearer token.
+    // Only the OAuth-backed path on a trusted Codex endpoint may refresh and
+    // replace the bearer token.
     let uses_codex_oauth = info.provider.profile().session_auth.is_codex()
-        && credentials.auth_type == xai_chat_state::AuthType::SessionToken;
+        && credentials.auth_type == xai_chat_state::AuthType::SessionToken
+        && trusted_built_in_session_endpoint(info.provider, &credentials.base_url);
     let codex_credentials = uses_codex_oauth
         .then(crate::codex_auth::load_credentials)
         .transpose()
@@ -8875,6 +8916,7 @@ reasoning_effort = "low"
                 base_url: model.info().base_url.clone(),
                 auth_type: xai_chat_state::AuthType::ApiKey,
                 auth_scheme: AuthScheme::Bearer,
+                provider: model.info().provider,
             },
             None,
             None,
@@ -8904,6 +8946,7 @@ reasoning_effort = "low"
                     .unwrap_or(entry.info().base_url.clone()),
                 auth_type: xai_chat_state::AuthType::ApiKey,
                 auth_scheme: AuthScheme::Bearer,
+                provider: entry.info().provider,
             };
             assert_eq!(
                 api_key_creds.base_url, endpoints.xai_api_base_url,
@@ -9213,6 +9256,7 @@ reasoning_effort = "low"
             base_url: base_url.to_string(),
             auth_type: xai_chat_state::AuthType::ApiKey,
             auth_scheme: Default::default(),
+            provider: ModelProvider::Xai,
         }
     }
     /// `disable_api_key_auth` kill switch (Claude `forceLoginMethod` parity).
@@ -9283,6 +9327,64 @@ reasoning_effort = "low"
         enforce_disable_api_key_auth(&mut byok_creds, true, Some("session-jwt"));
         assert_eq!(byok_creds.auth_type, AuthType::ApiKey);
         assert_eq!(byok_creds.api_key.as_deref(), Some("sk-byok"));
+    }
+
+    #[test]
+    fn enforce_disable_api_key_auth_preserves_non_xai_providers_on_xai_url() {
+        use xai_chat_state::AuthType;
+
+        // A Custom or Codex model configured with an api.x.ai URL must NOT be
+        // hijacked into xAI SessionToken or Codex OAuth by URL matching alone.
+        for provider in [ModelProvider::Custom, ModelProvider::Codex] {
+            let mut model = test_model_entry(
+                "foreign-on-xai-url",
+                "https://api.x.ai/v1",
+                Some("explicit-key"),
+                None,
+                None,
+            );
+            model.info.provider = provider;
+            let mut creds = resolve_credentials(&model, Some("xai-session-jwt"));
+            assert_eq!(creds.provider, provider);
+            assert_eq!(creds.auth_type, AuthType::ApiKey);
+            enforce_disable_api_key_auth(&mut creds, true, Some("xai-session-jwt"));
+            assert_eq!(
+                creds.auth_type,
+                AuthType::ApiKey,
+                "{provider:?} must never be switched to SessionToken by disable_api_key_auth"
+            );
+            assert_eq!(creds.api_key.as_deref(), Some("explicit-key"));
+        }
+
+        // Defense-in-depth: even if a Codex model receives a synthesized
+        // SessionToken with an untrusted base_url (`api.x.ai`), sampling_config_for_model
+        // must never attach CodexBearerResolver or ChatGPT-Account-ID.
+        let mut codex_on_xai =
+            test_model_entry("gpt-5.6-terra", "https://api.x.ai/v1", None, None, None);
+        codex_on_xai.info.provider = ModelProvider::Codex;
+        codex_on_xai.info.api_backend = ApiBackend::Responses;
+        let cfg = sampling_config_for_model(
+            &codex_on_xai,
+            ResolvedCredentials {
+                api_key: Some("forged-session".to_owned()),
+                base_url: "https://api.x.ai/v1".to_owned(),
+                auth_type: AuthType::SessionToken,
+                auth_scheme: AuthScheme::Bearer,
+                provider: ModelProvider::Codex,
+            },
+            None,
+            None,
+            None,
+            None,
+        );
+        assert!(
+            cfg.bearer_resolver.is_none(),
+            "Codex OAuth bearer_resolver must never attach to non-Codex endpoints"
+        );
+        assert!(
+            !cfg.extra_headers.contains_key("ChatGPT-Account-ID"),
+            "ChatGPT-Account-ID must never attach to non-Codex endpoints"
+        );
     }
     #[test]
     fn x_api_key_auth_scheme_flows_from_config_to_sampler() {
@@ -9896,6 +9998,7 @@ reasoning_effort = "low"
                 base_url: model.info.base_url.clone(),
                 auth_type: xai_chat_state::AuthType::SessionToken,
                 auth_scheme: AuthScheme::XApiKey,
+                provider: model.info.provider,
             },
             None,
             Some("ignored-x-grok-version".to_owned()),
@@ -9924,6 +10027,7 @@ reasoning_effort = "low"
                 base_url: model.info.base_url.clone(),
                 auth_type: xai_chat_state::AuthType::ApiKey,
                 auth_scheme: AuthScheme::Bearer,
+                provider: model.info.provider,
             },
             None,
             None,
@@ -10199,6 +10303,131 @@ reasoning_effort = "low"
         assert_eq!(error.provider, ModelProvider::Codex);
         assert_eq!(error.api_backend, ApiBackend::ChatCompletions);
         assert_eq!(error.required_mode, ToolMode::CodeModeOnly);
+    }
+
+    #[test]
+    fn effective_tool_mode_falls_back_to_direct_when_provider_lacks_code_mode_transport() {
+        for provider in [
+            ModelProvider::OpenRouter,
+            ModelProvider::Custom,
+            ModelProvider::Gemini,
+            ModelProvider::Zai,
+        ] {
+            for pref in [
+                ToolModePreference::CodeMode,
+                ToolModePreference::CodeModeOnly,
+            ] {
+                assert_eq!(
+                    effective_tool_mode(provider, &ApiBackend::Responses, None, Some(pref))
+                        .unwrap(),
+                    ResolvedToolMode {
+                        mode: ToolMode::Direct,
+                        source: ToolModeSource::Default,
+                    },
+                    "{provider:?} on Responses without Code Mode transport must fall back to Direct"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn sampling_config_stamps_wire_capabilities_from_model_metadata() {
+        use xai_grok_sampling_types::{
+            INTERNAL_WIRE_CAPABILITIES_HEADER, ModelWireCapabilities, ReasoningEffort,
+            ReasoningEffortOption,
+        };
+
+        let opt = |value: ReasoningEffort| ReasoningEffortOption {
+            id: value.as_str().to_owned(),
+            value,
+            label: value.as_str().to_owned(),
+            description: None,
+            default: false,
+        };
+
+        // Arbitrary slugs: wire capabilities must come strictly from ModelInfo metadata.
+        let mut zai = test_model_entry(
+            "custom-zai-slug",
+            "https://api.z.ai/v4",
+            Some("k"),
+            None,
+            None,
+        );
+        zai.info.provider = ModelProvider::Zai;
+        zai.info.reasoning_efforts = vec![opt(ReasoningEffort::Low), opt(ReasoningEffort::High)];
+        let zai_cfg = sampling_config_for_model(
+            &zai,
+            resolve_credentials(&zai, None),
+            None,
+            None,
+            None,
+            None,
+        );
+        let zai_caps = ModelWireCapabilities::decode_header_value(
+            zai_cfg
+                .extra_headers
+                .get(INTERNAL_WIRE_CAPABILITIES_HEADER)
+                .expect("zai wire capabilities header stamped"),
+        );
+        assert!(zai_caps.remap_unsupported_efforts_to_high);
+
+        let mut runinfra = test_model_entry(
+            "custom-runinfra-slug",
+            "https://api.runinfra.ai/v1",
+            Some("k"),
+            None,
+            None,
+        );
+        runinfra.info.provider = ModelProvider::Runinfra;
+        runinfra.info.reasoning_efforts =
+            vec![opt(ReasoningEffort::Low), opt(ReasoningEffort::High)];
+        let runinfra_cfg = sampling_config_for_model(
+            &runinfra,
+            resolve_credentials(&runinfra, None),
+            None,
+            None,
+            None,
+            None,
+        );
+        let runinfra_caps = ModelWireCapabilities::decode_header_value(
+            runinfra_cfg
+                .extra_headers
+                .get(INTERNAL_WIRE_CAPABILITIES_HEADER)
+                .expect("runinfra wire capabilities header stamped"),
+        );
+        assert!(runinfra_caps.clamp_none_effort_to_low);
+
+        let mut gemini = test_model_entry(
+            "custom-gemini-slug",
+            "https://generativelanguage.googleapis.com/v1",
+            Some("k"),
+            None,
+            None,
+        );
+        gemini.info.provider = ModelProvider::Gemini;
+        gemini.info.supports_reasoning_effort = true;
+        gemini.info.reasoning_efforts = vec![
+            opt(ReasoningEffort::Low),
+            opt(ReasoningEffort::High),
+            opt(ReasoningEffort::Xhigh),
+        ];
+        let gemini_cfg = sampling_config_for_model(
+            &gemini,
+            resolve_credentials(&gemini, None),
+            None,
+            None,
+            None,
+            None,
+        );
+        let gemini_caps = ModelWireCapabilities::decode_header_value(
+            gemini_cfg
+                .extra_headers
+                .get(INTERNAL_WIRE_CAPABILITIES_HEADER)
+                .expect("gemini wire capabilities header stamped"),
+        );
+        assert!(gemini_caps.omits_sampling_params);
+        assert!(gemini_caps.rejects_minimal_effort);
+        assert!(gemini_caps.supports_xhigh_effort);
     }
     /// Messages backend (Anthropic) auto-defaults supports_reasoning_effort=true.
     /// Without this, `--reasoning-effort` is silently dropped in

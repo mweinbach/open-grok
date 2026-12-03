@@ -29,6 +29,37 @@ fn should_retry_side_question(e: &SamplingError) -> bool {
     e.is_retryable() && !e.is_rate_limited() && !e.is_retry_vetoed()
 }
 
+/// Policy gate for auxiliary suggest routes (`handle_ai_suggest` and
+/// `handle_suggest_prompt`):
+/// - Resolved provider must match the catalog entry's intended provider.
+/// - Same-provider routes are always permitted when credentials match.
+/// - Cross-provider routes require an explicit local user opt-in
+///   (`allow_cross_provider == true`) so remote pins, client hints, and
+///   built-in xAI defaults (`grok-build` / `grok-build-0.1`) can never cross
+///   from a non-xAI session onto xAI (or send xAI slugs to a non-xAI route).
+fn suggest_route_allowed(
+    resolved_provider: xai_grok_sampling_types::ModelProvider,
+    intended_provider: xai_grok_sampling_types::ModelProvider,
+    active_provider: xai_grok_sampling_types::ModelProvider,
+    allow_cross_provider: bool,
+) -> bool {
+    if resolved_provider != intended_provider {
+        return false;
+    }
+    resolved_provider == active_provider || allow_cross_provider
+}
+
+/// Whether `handle_ai_suggest` should try the xAI `grok-build` default slug.
+/// Non-xAI sessions must never send `"grok-build"` over their active route;
+/// they fall back to their own provider-local auxiliary route instead.
+fn ai_suggest_default_xai_slug(
+    active_provider: xai_grok_sampling_types::ModelProvider,
+    grok_build_in_catalog: bool,
+) -> Option<&'static str> {
+    (active_provider == xai_grok_sampling_types::ModelProvider::Xai && grok_build_in_catalog)
+        .then_some("grok-build")
+}
+
 /// Clone the base `/btw` request and stamp a fresh `req_id`, so retried
 /// attempts never collide in logs. Everything else is byte-identical.
 fn build_side_question_attempt(base: &ConversationRequest) -> ConversationRequest {
@@ -572,17 +603,107 @@ impl SessionActor {
         .await;
     }
 
+    /// Resolve an explicit auxiliary route for a suggest model slug with its own
+    /// provider credentials, export-boundary enforcement, and cross-provider gate.
+    /// Returns `None` (fail closed) if the slug is uncataloged, lacks matching
+    /// provider credentials, violates the cross-provider gate, or fails export
+    /// boundary persistence.
+    async fn prepare_explicit_suggest_route(
+        &self,
+        slug: &str,
+        allow_cross_provider: bool,
+    ) -> Option<PreparedAuxiliarySampling> {
+        let active = self.reconstruct_full_config().await;
+        let models = self.models_manager.models();
+        let intended_provider =
+            crate::agent::config::find_model_by_id(&models, slug).map(|e| e.info().provider)?;
+        let mut cfg = self.resolve_aux_sampler_config(slug).await?;
+        if !suggest_route_allowed(
+            cfg.provider,
+            intended_provider,
+            active.provider,
+            allow_cross_provider,
+        ) {
+            tracing::debug!(
+                suggest_model = %slug,
+                intended_provider = ?intended_provider,
+                resolved_provider = ?cfg.provider,
+                active_provider = ?active.provider,
+                allow_cross_provider,
+                "suggest: auxiliary route rejected by provider isolation policy"
+            );
+            return None;
+        }
+        crate::agent::config::stamp_session_local_sampler_fields(
+            &mut cfg,
+            &active,
+            self.client_identifier.clone(),
+            Some(self.max_retries),
+        );
+        let model = cfg.model.clone();
+        let context_window = cfg.context_window;
+        let reasoning_effort = cfg.reasoning_effort;
+        let provider = cfg.provider;
+        let client = xai_grok_sampler::SamplingClient::new(cfg).ok()?;
+        self.ensure_auxiliary_export_boundary(provider).await.ok()?;
+        Some(PreparedAuxiliarySampling {
+            client,
+            model,
+            context_window,
+            reasoning_effort,
+            provider,
+        })
+    }
+
     /// Handle an AI-powered shell command suggestion request.
-    /// Builds a minimal prompt from the prefix and CWD, calls the sampler
-    ///
-    /// with low temperature and small max_tokens, and returns the suggestion.
+    /// Builds a minimal prompt from the prefix and CWD, routes through an
+    /// explicit provider-isolated auxiliary sampler with export-boundary
+    /// enforcement, and returns the suggestion.
     pub(super) async fn handle_ai_suggest(
         &self,
         prefix: &str,
         cwd: &str,
         model_override: Option<&str>,
     ) -> Option<String> {
-        let sampling_client = self.prepare_chat_completion(false).await.ok()?;
+        let trimmed_override = model_override.map(str::trim).filter(|m| !m.is_empty());
+        let auxiliary = if let Some(override_slug) = trimmed_override {
+            self.prepare_explicit_suggest_route(override_slug, true)
+                .await?
+        } else {
+            let active = self.reconstruct_full_config().await;
+            let xai_default = ai_suggest_default_xai_slug(
+                active.provider,
+                self.models_manager.model_in_catalog("grok-build"),
+            );
+            if let Some(slug) = xai_default {
+                match self.prepare_explicit_suggest_route(slug, false).await {
+                    Some(route) => route,
+                    None => self
+                        .prepare_auxiliary_sampling_with_effort(
+                            AuxiliaryModelPurpose::Recap,
+                            None,
+                            None,
+                            false,
+                        )
+                        .await
+                        .ok()?,
+                }
+            } else {
+                self.prepare_auxiliary_sampling_with_effort(
+                    AuxiliaryModelPurpose::Recap,
+                    None,
+                    None,
+                    false,
+                )
+                .await
+                .ok()?
+            }
+        };
+        let PreparedAuxiliarySampling {
+            client: sampling_client,
+            model,
+            ..
+        } = auxiliary;
 
         let system = "You are a shell command autocomplete engine. \
             Given a partial command, output ONLY the completed command. \
@@ -594,11 +715,6 @@ impl SessionActor {
             ConversationItem::system(system.to_owned()),
             ConversationItem::user(user_msg),
         ];
-
-        let model = match model_override {
-            Some(m) => m.to_owned(),
-            None => "grok-build".to_owned(),
-        };
 
         let request = ConversationRequest {
             items,
@@ -727,16 +843,41 @@ impl SessionActor {
             return None;
         };
 
-        let sampling_client = match self.prepare_chat_completion(false).await {
-            Ok(c) => c,
-            Err(e) => {
-                tracing::debug!(error = %e, "prompt suggest: sampling client unavailable");
-                return None;
-            }
+        let local_pin = crate::util::config::load_config()
+            .await
+            .models
+            .prompt_suggestion
+            .and_then(|v| {
+                let trimmed = v.trim();
+                (!trimmed.is_empty()).then(|| trimmed.to_owned())
+            });
+        let allow_cross_provider = matches!(pin, crate::config::PromptSuggestModelPin::Env(_))
+            || matches!(
+                &pin,
+                crate::config::PromptSuggestModelPin::Pinned(pinned)
+                    if local_pin.as_deref() == Some(pinned.as_str())
+            );
+        let Some(auxiliary) = self
+            .prepare_explicit_suggest_route(&model, allow_cross_provider)
+            .await
+        else {
+            tracing::debug!(
+                model = %model,
+                allow_cross_provider,
+                "prompt suggest: explicit auxiliary route unavailable; skipping request"
+            );
+            return None;
         };
+        let PreparedAuxiliarySampling {
+            client: sampling_client,
+            model,
+            provider,
+            ..
+        } = auxiliary;
 
         tracing::debug!(
             model = %model,
+            provider = ?provider,
             transcript_len = transcript.len(),
             "prompt suggest: requesting"
         );
@@ -755,15 +896,18 @@ impl SessionActor {
             )),
         ];
 
+        let sends_x_grok_headers = provider.profile().request_metadata.sends_x_grok_headers();
         let request = ConversationRequest {
             items,
             tools: vec![],
             model: Some(model),
             temperature: None,
-            x_grok_conv_id: Some(format!("promptsuggest-{}", uuid::Uuid::new_v4())),
-            x_grok_req_id: Some(format!("xai-promptsuggest-{}", uuid::Uuid::new_v4())),
-            x_grok_session_id: Some(self.session_info.id.to_string()),
-            x_grok_agent_id: Some(xai_grok_telemetry::id::agent_id()),
+            x_grok_conv_id: sends_x_grok_headers
+                .then(|| format!("promptsuggest-{}", uuid::Uuid::new_v4())),
+            x_grok_req_id: sends_x_grok_headers
+                .then(|| format!("xai-promptsuggest-{}", uuid::Uuid::new_v4())),
+            x_grok_session_id: sends_x_grok_headers.then(|| self.session_info.id.to_string()),
+            x_grok_agent_id: sends_x_grok_headers.then(xai_grok_telemetry::id::agent_id),
             ..Default::default()
         };
 
@@ -852,6 +996,65 @@ mod side_question_retry_tests {
             assert!(
                 !should_retry_side_question(&api(code, "not transient", None)),
                 "{code} must NOT retry"
+            );
+        }
+    }
+
+    #[test]
+    fn suggest_route_policy_enforces_provider_isolation() {
+        use super::{ai_suggest_default_xai_slug, suggest_route_allowed};
+        use xai_grok_sampling_types::ModelProvider;
+
+        // Same-provider route with matching catalog identity is permitted.
+        assert!(suggest_route_allowed(
+            ModelProvider::Codex,
+            ModelProvider::Codex,
+            ModelProvider::Codex,
+            false,
+        ));
+        // Provider mismatch between catalog intent and resolved config fails closed.
+        assert!(!suggest_route_allowed(
+            ModelProvider::Codex,
+            ModelProvider::Xai,
+            ModelProvider::Codex,
+            true,
+        ));
+        // Automatic/remote/client-hint xAI route cannot cross out of a non-xAI session.
+        assert!(!suggest_route_allowed(
+            ModelProvider::Xai,
+            ModelProvider::Xai,
+            ModelProvider::Codex,
+            false,
+        ));
+        assert!(!suggest_route_allowed(
+            ModelProvider::Xai,
+            ModelProvider::Xai,
+            ModelProvider::Custom,
+            false,
+        ));
+        // Explicit local opt-in may select an isolated cross-provider route with its own creds.
+        assert!(suggest_route_allowed(
+            ModelProvider::Xai,
+            ModelProvider::Xai,
+            ModelProvider::Codex,
+            true,
+        ));
+        // Default `grok-build` slug is strictly xAI-only; non-xAI never sends it.
+        assert_eq!(
+            ai_suggest_default_xai_slug(ModelProvider::Xai, true),
+            Some("grok-build")
+        );
+        assert_eq!(ai_suggest_default_xai_slug(ModelProvider::Xai, false), None);
+        for non_xai in [
+            ModelProvider::Codex,
+            ModelProvider::Gemini,
+            ModelProvider::OpenRouter,
+            ModelProvider::Custom,
+        ] {
+            assert_eq!(
+                ai_suggest_default_xai_slug(non_xai, true),
+                None,
+                "{non_xai:?} must never inherit hardcoded grok-build default"
             );
         }
     }
