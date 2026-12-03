@@ -102,10 +102,21 @@ impl FinalizationBinding {
     }
 }
 
-#[derive(Default)]
 pub(in crate::session) struct FinalizationGate {
     next_token: u64,
-    active: Option<u64>,
+    /// `0` means inactive; any non-zero value is the active lease token.
+    /// Shared via `Arc<AtomicU64>` so `FinalizationLease::drop` can release
+    /// an abandoned lease lock-free without ever clearing a newer lease.
+    active: Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl Default for FinalizationGate {
+    fn default() -> Self {
+        Self {
+            next_token: 0,
+            active: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -204,25 +215,109 @@ mod finalization_tests {
             })
             .await;
     }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn dropping_unfinished_finalization_lease_releases_gate_without_clearing_successor() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let (actor, _) = super::super::support::build_actor().await;
+                let mut state = actor.state.lock().await;
+                let lease1 = state.claim_cancel_finalization().unwrap();
+                assert!(state.finalization_gate.is_active());
+                drop(lease1);
+                assert!(
+                    !state.finalization_gate.is_active(),
+                    "dropping an unfinished FinalizationLease must release the gate"
+                );
+                let mut lease2 = state.claim_cancel_finalization().unwrap();
+                assert!(state.finalization_gate.is_active());
+                assert!(state.finish_finalization(&mut lease2));
+                assert!(!state.finalization_gate.is_active());
+            })
+            .await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn finish_finalization_lease_releases_gate_on_replacement_task_mismatch() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let (actor, _) = super::super::support::build_actor().await;
+                let mut lease = {
+                    let mut state = actor.state.lock().await;
+                    state
+                        .pending_inputs
+                        .push_back(super::super::support::user_item("turn", "owner"));
+                    state.running_task = Some(super::super::support::running_task_stub("turn"));
+                    let lease = state.claim_cancel_finalization().unwrap();
+                    // Swap in a replacement task so release_finalizing_task fails.
+                    state.running_task = Some(super::super::support::running_task_stub("turn"));
+                    lease
+                };
+                assert!(!actor.finish_finalization_lease(&mut lease).await);
+                assert!(
+                    !actor.state.lock().await.finalization_gate.is_active(),
+                    "gate must be released on binding mismatch without touching replacement task"
+                );
+                assert!(actor.state.lock().await.running_task.is_some());
+            })
+            .await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn cancel_binding_mismatch_releases_finalization_gate() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let (actor, _) = super::super::support::build_actor().await;
+                let mut state = actor.state.lock().await;
+                // Idle cancel claims NoTask(None).
+                let mut lease = state.claim_cancel_finalization().unwrap();
+                // A prompt arrives concurrently, invalidating NoTask(None).
+                state
+                    .pending_inputs
+                    .push_back(super::super::support::user_item("late-prompt", "owner"));
+                assert!(!state.finalization_binding_is_current(&lease));
+                assert!(state.release_finalization_gate(&mut lease));
+                assert!(!state.finalization_gate.is_active());
+                let mut next = state.claim_cancel_finalization().unwrap();
+                assert!(state.finish_finalization(&mut next));
+            })
+            .await;
+    }
 }
 
 impl FinalizationGate {
     fn claim(&mut self, binding: FinalizationBinding) -> Option<FinalizationLease> {
-        if self.active.is_some() {
+        if self.is_active() {
             return None;
         }
         self.next_token = self.next_token.wrapping_add(1);
+        if self.next_token == 0 {
+            self.next_token = 1;
+        }
         let token = self.next_token;
-        self.active = Some(token);
+        self.active
+            .store(token, std::sync::atomic::Ordering::Release);
         Some(FinalizationLease {
             token,
             binding,
+            active: Arc::clone(&self.active),
             is_finished: false,
         })
     }
 
+    fn release_token(&self, token: u64) -> bool {
+        self.active
+            .compare_exchange(
+                token,
+                0,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+            )
+            .is_ok()
+    }
+
     pub(super) fn is_active(&self) -> bool {
-        self.active.is_some()
+        self.active.load(std::sync::atomic::Ordering::Acquire) != 0
     }
 }
 
@@ -273,7 +368,10 @@ impl State {
     }
 
     fn finalization_matches(&self, lease: &FinalizationLease) -> bool {
-        self.finalization_gate.active == Some(lease.token)
+        self.finalization_gate
+            .active
+            .load(std::sync::atomic::Ordering::Acquire)
+            == lease.token
     }
 
     pub(super) fn finalization_binding_is_current(&self, lease: &FinalizationLease) -> bool {
@@ -301,13 +399,20 @@ impl State {
             .is_some()
     }
 
+    pub(super) fn release_finalization_gate(&mut self, lease: &mut FinalizationLease) -> bool {
+        if self.finalization_gate.release_token(lease.token) {
+            lease.is_finished = true;
+            true
+        } else {
+            false
+        }
+    }
+
     pub(super) fn finish_finalization(&mut self, lease: &mut FinalizationLease) -> bool {
         if !self.finalization_matches(lease) || self.running_task.is_some() {
             return false;
         }
-        self.finalization_gate.active = None;
-        lease.is_finished = true;
-        true
+        self.release_finalization_gate(lease)
     }
 }
 
@@ -315,15 +420,26 @@ impl State {
 pub(super) struct FinalizationLease {
     token: u64,
     pub(super) binding: FinalizationBinding,
+    active: Arc<std::sync::atomic::AtomicU64>,
     is_finished: bool,
 }
 
 impl Drop for FinalizationLease {
     fn drop(&mut self) {
         if !self.is_finished {
+            let released = self
+                .active
+                .compare_exchange(
+                    self.token,
+                    0,
+                    std::sync::atomic::Ordering::AcqRel,
+                    std::sync::atomic::Ordering::Acquire,
+                )
+                .is_ok();
             tracing::error!(
                 token = self.token,
                 binding = ?self.binding,
+                released,
                 "committed turn finalization dropped before exact release"
             );
         }
@@ -438,17 +554,25 @@ impl SessionActor {
     }
 
     pub(super) async fn finish_finalization_lease(&self, lease: &mut FinalizationLease) -> bool {
-        if matches!(lease.binding, FinalizationBinding::Task { .. })
-            && !self.state.lock().await.release_finalizing_task(lease)
-        {
-            return false;
+        if matches!(lease.binding, FinalizationBinding::Task { .. }) {
+            let mut state = self.state.lock().await;
+            if !state.release_finalizing_task(lease) {
+                state.release_finalization_gate(lease);
+                return false;
+            }
         }
         if let FinalizationBinding::Task { prompt_id, .. } = &lease.binding {
             self.clear_exact_turn_resources(prompt_id).await;
         } else if let FinalizationBinding::NoTask(Some(prompt_id)) = &lease.binding {
             self.clear_pinned_prompt_if_current(prompt_id).await;
         }
-        self.state.lock().await.finish_finalization(lease)
+        let mut state = self.state.lock().await;
+        if state.finish_finalization(lease) {
+            true
+        } else {
+            state.release_finalization_gate(lease);
+            false
+        }
     }
 }
 

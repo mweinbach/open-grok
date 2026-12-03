@@ -5,22 +5,13 @@ use xai_chat_state::conversation_util::replace_or_insert_system_head;
 const MODEL_SWITCH_ACTIVE_TURN_ERROR: &str =
     "Cannot switch models while a turn is active; cancel it or wait for it to finish.";
 
-fn code_mode_transport_enabled(mode: xai_grok_sampling_types::ToolMode) -> bool {
-    matches!(
-        mode,
-        xai_grok_sampling_types::ToolMode::CodeMode
-            | xai_grok_sampling_types::ToolMode::CodeModeOnly
-    )
-}
-
 fn code_mode_runtime_reset_required(
     previous_provider: xai_grok_sampling_types::ModelProvider,
     next_provider: xai_grok_sampling_types::ModelProvider,
     previous_mode: xai_grok_sampling_types::ToolMode,
     next_mode: xai_grok_sampling_types::ToolMode,
 ) -> bool {
-    previous_provider != next_provider
-        || code_mode_transport_enabled(previous_mode) != code_mode_transport_enabled(next_mode)
+    previous_provider != next_provider || previous_mode != next_mode
 }
 
 impl SessionActor {
@@ -48,14 +39,35 @@ impl SessionActor {
 
     async fn apply_claimed_web_search_reload(
         &self,
-        request: crate::session::PendingWebSearchReload,
+        mut request: crate::session::PendingWebSearchReload,
     ) {
-        let result = self.apply_web_search_toolset_state(request.state).await;
-        if result.is_ok() {
+        loop {
+            let result = self.apply_web_search_toolset_state(request.state).await;
+            let _ = request.responds_to.send(result);
+            let next = {
+                let mut state = self.state.lock().await;
+                let busy = state.running_task.is_some()
+                    || self
+                        .session_turn_active
+                        .load(std::sync::atomic::Ordering::Acquire)
+                    || state.finalization_gate.is_active();
+                if !busy
+                    && state.lifecycle_mutation == Some(LifecycleMutationKind::ToolsetReload)
+                    && let Some(queued) = state.pending_web_search_reload.take()
+                {
+                    Some(queued)
+                } else {
+                    None
+                }
+            };
+            if let Some(queued) = next {
+                request = queued;
+                continue;
+            }
             self.end_lifecycle_mutation(LifecycleMutationKind::ToolsetReload)
                 .await;
+            break;
         }
-        let _ = request.responds_to.send(result);
     }
 
     pub(super) async fn handle_reload_web_search_toolset(
@@ -68,13 +80,13 @@ impl SessionActor {
         let request = crate::session::PendingWebSearchReload { state, responds_to };
         let request = {
             let mut actor_state = self.state.lock().await;
-            let turn_active = actor_state.running_task.is_some()
+            let busy = actor_state.running_task.is_some()
                 || self
                     .session_turn_active
-                    .load(std::sync::atomic::Ordering::Acquire);
+                    .load(std::sync::atomic::Ordering::Acquire)
+                || actor_state.finalization_gate.is_active();
             match actor_state.lifecycle_mutation {
-                Some(LifecycleMutationKind::ToolsetReload) if !turn_active => Some(request),
-                Some(_) | None if turn_active => {
+                Some(_) | None if busy => {
                     if actor_state.pending_web_search_reload.is_none() {
                         actor_state.pending_web_search_reload = Some(request);
                     } else {
@@ -728,7 +740,7 @@ mod runtime_reset_policy_tests {
     use xai_grok_sampling_types::{ApiBackend, CodeModeTransport, ModelProvider, ToolMode};
 
     #[test]
-    fn provider_or_transport_boundary_resets_but_presentation_only_change_does_not() {
+    fn provider_or_tool_mode_boundary_resets_code_mode_runtime() {
         assert!(code_mode_runtime_reset_required(
             ModelProvider::Xai,
             ModelProvider::Codex,
@@ -741,18 +753,93 @@ mod runtime_reset_policy_tests {
             ToolMode::Direct,
             ToolMode::CodeMode,
         ));
-        assert!(!code_mode_runtime_reset_required(
+        assert!(code_mode_runtime_reset_required(
             ModelProvider::Xai,
             ModelProvider::Xai,
             ToolMode::CodeMode,
             ToolMode::CodeModeOnly,
         ));
+        assert!(code_mode_runtime_reset_required(
+            ModelProvider::Xai,
+            ModelProvider::Xai,
+            ToolMode::CodeModeOnly,
+            ToolMode::CodeMode,
+        ));
+        assert!(!code_mode_runtime_reset_required(
+            ModelProvider::Xai,
+            ModelProvider::Xai,
+            ToolMode::CodeMode,
+            ToolMode::CodeMode,
+        ));
         assert!(!code_mode_runtime_reset_required(
             ModelProvider::Xai,
             ModelProvider::Xai,
             ToolMode::Direct,
             ToolMode::Direct,
         ));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn web_search_reload_defers_while_finalization_gate_or_toolset_reload_is_active() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let (actor, _) = super::super::support::build_actor().await;
+                let ws_state = crate::session::agent_rebuild::ResolvedWebSearchState::pending(
+                    crate::tools::config::WebSearchCandidates::disabled(),
+                );
+
+                // 1) Active finalization gate must defer the reload instead of rebuilding.
+                let mut lease = actor.state.lock().await.claim_cancel_finalization().unwrap();
+                let (tx1, mut rx1) = tokio::sync::oneshot::channel();
+                actor
+                    .handle_reload_web_search_toolset(ws_state.clone(), tx1)
+                    .await;
+                assert!(rx1.try_recv().is_err(), "reload must be deferred under finalization gate");
+                assert!(actor.state.lock().await.pending_web_search_reload.is_some());
+                // A second reload while one is already pending must be rejected.
+                let (tx2, rx2) = tokio::sync::oneshot::channel();
+                actor
+                    .handle_reload_web_search_toolset(ws_state.clone(), tx2)
+                    .await;
+                assert!(rx2.await.unwrap().is_err());
+                // Release lease & clear pending.
+                let _ = actor.state.lock().await.pending_web_search_reload.take();
+                assert!(actor.state.lock().await.finish_finalization(&mut lease));
+
+                // 2) Active ToolsetReload must NOT allow a second concurrent reload to enter.
+                actor.state.lock().await.lifecycle_mutation =
+                    Some(super::LifecycleMutationKind::ToolsetReload);
+                let (tx3, mut rx3) = tokio::sync::oneshot::channel();
+                actor
+                    .handle_reload_web_search_toolset(ws_state.clone(), tx3)
+                    .await;
+                assert!(
+                    rx3.try_recv().is_err(),
+                    "concurrent ToolsetReload must queue instead of running immediately"
+                );
+                assert!(actor.state.lock().await.pending_web_search_reload.is_some());
+                let (tx4, rx4) = tokio::sync::oneshot::channel();
+                actor
+                    .handle_reload_web_search_toolset(ws_state.clone(), tx4)
+                    .await;
+                assert!(rx4.await.unwrap().is_err());
+
+                // 3) Clear artificial state and run a real reload; whether rebuild
+                // succeeds or errors, lifecycle_mutation must be released (never wedged).
+                {
+                    let mut st = actor.state.lock().await;
+                    st.lifecycle_mutation = None;
+                    st.pending_web_search_reload = None;
+                }
+                let (tx5, rx5) = tokio::sync::oneshot::channel();
+                actor.handle_reload_web_search_toolset(ws_state, tx5).await;
+                let _ = rx5.await.expect("reload caller receives result");
+                assert!(
+                    actor.state.lock().await.lifecycle_mutation.is_none(),
+                    "ToolsetReload gate must always be cleared after apply_claimed_web_search_reload"
+                );
+            })
+            .await;
     }
 
     #[test]

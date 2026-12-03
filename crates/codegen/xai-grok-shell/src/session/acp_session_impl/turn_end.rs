@@ -236,6 +236,7 @@ impl SessionActor {
         // the Cancel path already finalized can leave a stale completion here.
         let mut owned_completion = false;
         let mut broadcast_queue = false;
+        let mut pending_respond_to = None;
         if state
             .pending_inputs
             .front()
@@ -245,7 +246,7 @@ impl SessionActor {
                 return false;
             };
             owned_completion = true;
-            let _ = input.respond_to.send(result.clone()).ok();
+            pending_respond_to = Some(input.respond_to);
             // The completed prompt left the queue; re-broadcast (below, after
             // `running_task` clears so the wire's `running_prompt_id` doesn't
             // advertise the finished turn) the authoritative queue.
@@ -379,6 +380,12 @@ impl SessionActor {
         }
         if !self.finish_finalization_lease(&mut lease).await {
             tracing::error!(%prompt_id, "turn finalization lease could not be released");
+        }
+        // Resolve the `session/prompt` caller strictly AFTER `emit_turn_completed`
+        // has enqueued `TurnCompleted` on the gateway and the finalization lease
+        // is released, preserving causal ordering (INV-CM-17).
+        if let Some(respond_to) = pending_respond_to.take() {
+            let _ = respond_to.send(result.clone()).ok();
         }
         owned_completion
     }
@@ -605,5 +612,77 @@ impl SessionActor {
         err: &xai_grok_agent::plugins::install_registry::InstallError,
     ) -> String {
         crate::plugin::classify_install_error(err)
+    }
+}
+
+#[cfg(test)]
+mod turn_end_ordering_tests {
+    use super::*;
+
+    /// Regression (INV-CM-17): `TurnCompleted` must be enqueued on the ACP
+    /// gateway strictly before `input.respond_to` resolves the `session/prompt`
+    /// caller.
+    #[tokio::test(flavor = "current_thread")]
+    async fn turn_completed_enqueued_before_prompt_response_resolves() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let (actor, mut gateway_rx) = super::super::support::build_actor().await;
+                let (tx, mut rx) = tokio::sync::oneshot::channel();
+                let mut item = super::super::support::user_item("p-order", "owner");
+                item.respond_to = tx;
+                let task = super::super::support::running_task_stub("p-order");
+                let epoch = task.epoch;
+                let identity = task.identity.clone();
+                {
+                    let mut state = actor.state.lock().await;
+                    state.pending_inputs.push_back(item);
+                    state.running_task = Some(task);
+                }
+
+                // Spawn handle_completion and observe gateway_rx vs rx resolution.
+                let actor_clone = Arc::clone(&actor);
+                let handle = tokio::task::spawn_local(async move {
+                    actor_clone
+                        .handle_completion(
+                            "p-order".to_string(),
+                            epoch,
+                            &identity,
+                            Ok(PromptTurnOk {
+                                stop_reason: acp::StopReason::EndTurn,
+                                total_tokens: 10,
+                                turn_snapshot: None,
+                                completion_kind: PromptCompletionKind::Completed,
+                                structured_output: None,
+                                usage: None,
+                                tool_overrides: Default::default(),
+                            }),
+                            Some(12),
+                        )
+                        .await
+                });
+
+                // Wait for prompt response to resolve; by that instant,
+                // TurnCompleted must ALREADY be present in `gateway_rx`.
+                let turn_result = (&mut rx).await.expect("prompt response sent");
+                assert!(turn_result.is_ok());
+                let mut saw_turn_completed = false;
+                while let Ok(msg) = gateway_rx.try_recv() {
+                    if let xai_acp_lib::AcpClientMessage::ExtNotification(args) = msg
+                        && args.request.method.as_ref() == "x.ai/session_notification"
+                        && let Ok(notification) =
+                            serde_json::from_str::<serde_json::Value>(args.request.params.get())
+                        && notification["update"]["sessionUpdate"] == "turn_completed"
+                    {
+                        saw_turn_completed = true;
+                        break;
+                    }
+                }
+                assert!(
+                    saw_turn_completed,
+                    "TurnCompleted must already be enqueued on gateway when prompt response resolves"
+                );
+                assert!(handle.await.unwrap());
+            })
+            .await;
     }
 }

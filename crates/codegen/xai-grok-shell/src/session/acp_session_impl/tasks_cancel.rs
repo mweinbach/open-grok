@@ -89,13 +89,11 @@ impl SessionActor {
         }
     }
 
-    /// Takes the state lock with `try_lock`, so it must run before its caller's first await: a
-    /// task suspended across one still holds the guard.
-    fn arm_wake_barrier(&self, trigger: Option<&crate::session::CancelTrigger>) {
+    async fn arm_wake_barrier(&self, trigger: Option<&crate::session::CancelTrigger>) {
         if let Some(gate) = &self.tool_context.task_wake_suppressed {
             gate.set(true);
         }
-        let mut state = self.state.try_lock().expect("session state is actor-owned");
+        let mut state = self.state.lock().await;
         state.notifications_suppressed = true;
         xai_grok_telemetry::unified_log::info(
             "shell.task_wake.cancel_barrier",
@@ -240,7 +238,7 @@ impl SessionActor {
             })
         };
         if hold_agent_messages {
-            self.arm_wake_barrier(trigger);
+            self.arm_wake_barrier(trigger).await;
         }
         let _ = input.respond_to.send(Ok(PromptTurnOk {
             stop_reason: acp::StopReason::Cancelled,
@@ -430,7 +428,7 @@ impl SessionActor {
         // pre-replace guard). Safe when no compact is running.
         self.compaction.cancel.request_cancel();
         if suppress_task_wakes {
-            self.arm_wake_barrier(trigger.as_ref());
+            self.arm_wake_barrier(trigger.as_ref()).await;
         }
 
         // Unified-log processing marker (counterpart of `shell.cancel.received`
@@ -554,6 +552,7 @@ impl SessionActor {
                     binding = ?lease.binding,
                     "claimed cancel lost its exact finalization binding"
                 );
+                state.release_finalization_gate(&mut lease);
                 if suppress_task_wakes {
                     if let Some(gate) = &self.tool_context.task_wake_suppressed {
                         gate.set(false);
@@ -1106,5 +1105,37 @@ mod task_slot_tests {
             10,
             "only the re-armed task fires"
         );
+    }
+
+    /// Regression (INV-SHELL-01): `arm_wake_barrier` must await the Tokio FIFO
+    /// state mutex rather than panicking on `try_lock()` when another local
+    /// task holds or queues behind `self.state`.
+    #[tokio::test(flavor = "current_thread")]
+    async fn arm_wake_barrier_awaits_contended_state_mutex_without_panicking() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let (actor, _) = super::super::support::build_actor().await;
+                let guard = actor.state.lock().await;
+                let waiter_actor = Arc::clone(&actor);
+                let waiter = tokio::task::spawn_local(async move {
+                    let _g = waiter_actor.state.lock().await;
+                });
+                // Let the waiter enqueue on Tokio's FIFO mutex before we drop `guard`.
+                tokio::task::yield_now().await;
+                let barrier_actor = Arc::clone(&actor);
+                let barrier = tokio::task::spawn_local(async move {
+                    barrier_actor
+                        .arm_wake_barrier(Some(&crate::session::CancelTrigger::Esc))
+                        .await;
+                });
+                tokio::task::yield_now().await;
+                drop(guard);
+                waiter.await.expect("waiter must finish");
+                barrier
+                    .await
+                    .expect("arm_wake_barrier must not panic under mutex contention");
+                assert!(actor.state.lock().await.notifications_suppressed);
+            })
+            .await;
     }
 }
