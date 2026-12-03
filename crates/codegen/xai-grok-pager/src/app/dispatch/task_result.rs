@@ -2492,8 +2492,7 @@ fn handle_opencode_go_model_rebind_complete(
 
 fn opencode_go_credential_configured() -> bool {
     xai_grok_shell::opencode_go_models::environment_api_key_is_configured()
-        || xai_grok_shell::auth::provider_api_key_is_configured(
-            &xai_grok_tools::util::grok_home::grok_home(),
+        || super::settings::disk_cache::cached_provider_api_key_stored(
             xai_grok_shell::sampling::types::ModelProvider::OpenCodeGo,
         )
 }
@@ -2727,64 +2726,56 @@ fn handle_openrouter_model_rebind_complete(
 
 fn openrouter_credential_configured() -> bool {
     xai_grok_shell::openrouter_models::environment_api_key_is_configured()
-        || xai_grok_shell::auth::provider_api_key_is_configured(
-            &xai_grok_tools::util::grok_home::grok_home(),
+        || super::settings::disk_cache::cached_provider_api_key_stored(
             xai_grok_shell::sampling::types::ModelProvider::OpenRouter,
         )
 }
 
 fn fireworks_credential_configured() -> bool {
     xai_grok_shell::fireworks_models::environment_api_key_is_configured()
-        || xai_grok_shell::auth::provider_api_key_is_configured(
-            &xai_grok_tools::util::grok_home::grok_home(),
+        || super::settings::disk_cache::cached_provider_api_key_stored(
             xai_grok_shell::sampling::types::ModelProvider::Fireworks,
         )
 }
 
 fn deepseek_credential_configured() -> bool {
     xai_grok_shell::deepseek_models::environment_api_key_is_configured()
-        || xai_grok_shell::auth::provider_api_key_is_configured(
-            &xai_grok_tools::util::grok_home::grok_home(),
+        || super::settings::disk_cache::cached_provider_api_key_stored(
             xai_grok_shell::sampling::types::ModelProvider::DeepSeek,
         )
 }
 
 fn meta_credential_configured() -> bool {
     xai_grok_shell::meta_models::environment_api_key_is_configured()
-        || xai_grok_shell::auth::provider_api_key_is_configured(
-            &xai_grok_tools::util::grok_home::grok_home(),
+        || super::settings::disk_cache::cached_provider_api_key_stored(
             xai_grok_shell::sampling::types::ModelProvider::Meta,
         )
 }
 
 fn wafer_credential_configured() -> bool {
     xai_grok_shell::wafer_models::environment_api_key_is_configured()
-        || xai_grok_shell::auth::provider_api_key_is_configured(
-            &xai_grok_tools::util::grok_home::grok_home(),
+        || super::settings::disk_cache::cached_provider_api_key_stored(
             xai_grok_shell::sampling::types::ModelProvider::Wafer,
         )
 }
 
 fn zai_credential_configured() -> bool {
     xai_grok_shell::zai_models::environment_api_key_is_configured()
-        || xai_grok_shell::auth::provider_api_key_is_configured(
-            &xai_grok_tools::util::grok_home::grok_home(),
+        || super::settings::disk_cache::cached_provider_api_key_stored(
             xai_grok_shell::sampling::types::ModelProvider::Zai,
         )
 }
 
 fn runinfra_credential_configured() -> bool {
     xai_grok_shell::runinfra_models::environment_api_key_is_configured()
-        || xai_grok_shell::auth::provider_api_key_is_configured(
-            &xai_grok_tools::util::grok_home::grok_home(),
+        || super::settings::disk_cache::cached_provider_api_key_stored(
             xai_grok_shell::sampling::types::ModelProvider::Runinfra,
         )
 }
 
 fn gemini_credential_configured() -> bool {
     xai_grok_shell::gemini_models::environment_api_key_is_configured()
-        || xai_grok_shell::auth::provider_api_key_is_configured(
-            &xai_grok_tools::util::grok_home::grok_home(),
+        || super::settings::disk_cache::cached_provider_api_key_stored(
             xai_grok_shell::sampling::types::ModelProvider::Gemini,
         )
 }
@@ -2798,10 +2789,7 @@ fn kimi_endpoint_label(endpoint: xai_grok_shell::kimi_models::KimiApiEndpoint) -
 
 fn kimi_credential_configured(endpoint: xai_grok_shell::kimi_models::KimiApiEndpoint) -> bool {
     xai_grok_shell::kimi_models::environment_api_key_is_configured(endpoint)
-        || xai_grok_shell::auth::kimi_api_key_is_configured(
-            &xai_grok_tools::util::grok_home::grok_home(),
-            endpoint,
-        )
+        || super::settings::disk_cache::cached_kimi_api_key_stored(endpoint)
 }
 
 fn handle_swarm_prompt_setup_failed(
@@ -5144,24 +5132,24 @@ pub(super) fn dispatch_task_result(result: TaskResult, app: &mut AppView) -> Vec
                 None
             };
             let completion = apply_clipboard_paste_result(ctx, image, file_urls, app);
-            let wrap_request_emitted = wrap_host_image_request_eligible(completion)
+            let should_request_wrap_host_image = wrap_host_image_request_eligible(completion)
                 && is_clipboard_key
-                && crate::wrap_clipboard_image::maybe_request_wrap_host_image(
-                    None,
-                    wrap_text.as_deref(),
-                    None,
-                );
-            let effects = drain_clipboard_target(&target, app);
-            maybe_show_x11_primary_paste_hint(
-                primary_hint_eligible && !wrap_request_emitted,
-                completion,
-                &target,
-                app,
-            );
-            if let ClipboardPasteCompletion::Failed(failure) = completion
-                && !wrap_request_emitted
-            {
-                show_clipboard_failure(&target, failure, app);
+                && crate::clipboard::osc52_sink_active()
+                && !wrap_text.as_deref().is_some_and(|t| !t.trim().is_empty());
+            let mut effects = drain_clipboard_target(&target, app);
+            if should_request_wrap_host_image {
+                // Defer the private OSC write on `stderr` to `app/effects/` so
+                // dispatch stays pure (no direct terminal/stderr I/O).
+                effects.push(Effect::RequestWrapHostClipboardImage {
+                    target,
+                    primary_hint_eligible,
+                    completion,
+                });
+            } else {
+                maybe_show_x11_primary_paste_hint(primary_hint_eligible, completion, &target, app);
+                if let ClipboardPasteCompletion::Failed(failure) = completion {
+                    show_clipboard_failure(&target, failure, app);
+                }
             }
             effects
         }
@@ -6780,6 +6768,199 @@ pub(super) fn dispatch_task_result(result: TaskResult, app: &mut AppView) -> Vec
         }
         TaskResult::FeatureOverridePersisted { feature, result } => {
             settings::handle_feature_override_persisted(app, feature, result)
+        }
+        TaskResult::ConversationExported {
+            agent_id,
+            path,
+            result,
+        } => {
+            if let Some(agent) = app.agents.get_mut(&agent_id) {
+                let msg = match result {
+                    Ok(()) => format!("Conversation exported to {}", path.display()),
+                    Err(e) => e,
+                };
+                agent.scrollback.push_block(RenderBlock::system(msg));
+            }
+            vec![]
+        }
+        TaskResult::CopyFileWritten {
+            agent_id,
+            stats,
+            result,
+        } => {
+            if let Some(agent) = app.agents.get_mut(&agent_id) {
+                let msg = match result {
+                    Ok(path) => format!("Copied to {}{stats}", path.display()),
+                    Err(e) => format!("Failed to write file: {e}"),
+                };
+                agent.scrollback.push_block(RenderBlock::system(msg));
+            }
+            vec![]
+        }
+        TaskResult::TextCopiedToClipboard { target, delivery } => {
+            use crate::app::actions::ClipboardCopyTarget;
+            match target {
+                ClipboardCopyTarget::AgentToast { agent_id } => {
+                    if let Some(agent) = app.agents.get_mut(&agent_id) {
+                        agent.show_toast_ticks(
+                            delivery.toast_message().as_ref(),
+                            delivery.toast_ticks(),
+                        );
+                    }
+                }
+                ClipboardCopyTarget::AppToast => {
+                    app.show_toast(delivery.toast_message().as_ref());
+                }
+                ClipboardCopyTarget::MemoryModal { agent_id } => {
+                    if let Some(agent) = app.agents.get_mut(&agent_id)
+                        && let Some(crate::views::modal::ActiveModal::MemoryBrowser { state }) =
+                            agent.active_modal.as_mut()
+                    {
+                        state.report_copy(&delivery);
+                    }
+                }
+                ClipboardCopyTarget::AssistantMessage { agent_id, stats } => {
+                    if let Some(agent) = app.agents.get_mut(&agent_id) {
+                        let block_msg = match &delivery {
+                            crate::clipboard::CopyDelivery::Clipboard { file, .. } => match file {
+                                Some(path) => format!(
+                                    "Copied to clipboard (also saved to {}){stats}",
+                                    crate::clipboard::display_copy_path(path)
+                                ),
+                                None => format!("Copied to clipboard{stats}"),
+                            },
+                            crate::clipboard::CopyDelivery::File { path } => format!(
+                                "Clipboard unreachable — wrote {}{stats}",
+                                crate::clipboard::display_copy_path(path)
+                            ),
+                            crate::clipboard::CopyDelivery::Failed { .. } => {
+                                format!("Copy failed{stats}")
+                            }
+                        };
+                        agent.scrollback.push_block(RenderBlock::system(block_msg));
+                        agent.show_toast_ticks(
+                            delivery.toast_message().as_ref(),
+                            delivery.toast_ticks(),
+                        );
+                    }
+                }
+                ClipboardCopyTarget::ExportConversation { agent_id, stats } => {
+                    if let Some(agent) = app.agents.get_mut(&agent_id) {
+                        let block_msg = match &delivery {
+                            crate::clipboard::CopyDelivery::Clipboard { file, .. } => match file {
+                                Some(path) => format!(
+                                    "Conversation copied to clipboard (also saved to {}){stats}",
+                                    crate::clipboard::display_copy_path(path)
+                                ),
+                                None => format!("Conversation copied to clipboard{stats}"),
+                            },
+                            crate::clipboard::CopyDelivery::File { path } => format!(
+                                "Clipboard unreachable — conversation written to {}{stats}",
+                                crate::clipboard::display_copy_path(path)
+                            ),
+                            crate::clipboard::CopyDelivery::Failed { .. } => {
+                                format!("Conversation copy failed{stats}")
+                            }
+                        };
+                        agent.scrollback.push_block(RenderBlock::system(block_msg));
+                        agent.show_toast_ticks(
+                            delivery.toast_message().as_ref(),
+                            delivery.toast_ticks(),
+                        );
+                    }
+                }
+            }
+            vec![]
+        }
+        TaskResult::AuthUrlCopiedToClipboard { delivery } => {
+            app.auth_clipboard_delivery = Some(delivery);
+            app.auth_clipboard_feedback_generation =
+                app.auth_clipboard_feedback_generation.wrapping_add(1);
+            vec![Effect::ScheduleClearAuthCopyFeedback {
+                generation: app.auth_clipboard_feedback_generation,
+            }]
+        }
+        TaskResult::TranscriptTempFileWritten { agent_id, result } => {
+            match result {
+                Ok(path) => {
+                    app.pending_pager_path = Some(path);
+                    app.pending_pager_ansi = false;
+                }
+                Err(e) => {
+                    if let Some(agent) = app.agents.get_mut(&agent_id) {
+                        agent.scrollback.push_block(RenderBlock::system(format!(
+                            "Failed to write transcript: {e}"
+                        )));
+                    }
+                }
+            }
+            vec![]
+        }
+        TaskResult::InputLogDumped {
+            agent_id,
+            session_id,
+            entry_count,
+            time_span_ms,
+            result,
+        } => {
+            if let Some(agent) = app.agents.get_mut(&agent_id) {
+                match result {
+                    Ok(path) => {
+                        let display_path = path.display();
+                        agent.show_toast(&format!(
+                            "Input log ({entry_count} events) → {display_path}"
+                        ));
+                        crate::unified_log::info(
+                            &format!(
+                                "input debug dump: {entry_count} events, {time_span_ms}ms span"
+                            ),
+                            session_id.as_deref(),
+                            None,
+                        );
+                    }
+                    Err(e) => {
+                        agent.show_toast(&format!("Failed to write input log: {e}"));
+                    }
+                }
+            }
+            vec![]
+        }
+        TaskResult::WrapHostClipboardImageRequested {
+            target,
+            primary_hint_eligible,
+            completion,
+            emitted,
+        } => {
+            maybe_show_x11_primary_paste_hint(
+                primary_hint_eligible && !emitted,
+                completion,
+                &target,
+                app,
+            );
+            if let ClipboardPasteCompletion::Failed(failure) = completion
+                && !emitted
+            {
+                show_clipboard_failure(&target, failure, app);
+            }
+            vec![]
+        }
+        TaskResult::PlanPreviewLoaded { agent_id, content } => {
+            if let Some(agent) = app.agents.get_mut(&agent_id) {
+                super::modes::open_plan_preview_from_content(agent, content);
+            }
+            vec![]
+        }
+        TaskResult::DiskSettingsSnapshotLoaded { snapshot } => {
+            super::settings::disk_cache::apply_disk_settings_snapshot(snapshot);
+            refresh_open_settings_modals(app);
+            vec![]
+        }
+        TaskResult::MissionsDiscovered { agent_id, missions } => {
+            if let Some(agent) = app.agents.get_mut(&agent_id) {
+                let text = crate::slash::commands::mission::format_mission_list_text(&missions);
+                agent.scrollback.push_block(RenderBlock::system(text));
+            }
+            vec![]
         }
     }
 }

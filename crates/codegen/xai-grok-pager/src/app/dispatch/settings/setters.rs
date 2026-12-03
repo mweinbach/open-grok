@@ -1197,7 +1197,7 @@ pub(in crate::app::dispatch) fn set_web_search_source(
     choice: &'static str,
 ) -> Vec<Effect> {
     let prev = {
-        use xai_grok_shell::tools::config::WebSearchSourceTarget;
+        use xai_grok_shell::tools::config::{WebSearchSource, WebSearchSourceTarget};
         let target = match key {
             "toolset.web_search_source.xai" => WebSearchSourceTarget::Xai,
             "toolset.web_search_source.codex" => WebSearchSourceTarget::Codex,
@@ -1209,9 +1209,11 @@ pub(in crate::app::dispatch) fn set_web_search_source(
             "toolset.web_search_source.openrouter" => WebSearchSourceTarget::OpenRouter,
             _ => WebSearchSourceTarget::KimiCode,
         };
-        xai_grok_shell::util::config::load_web_search_source_sync()
-            .source_for(target)
-            .as_str()
+        super::disk_cache::set_cached_web_search_source(
+            target,
+            WebSearchSource::from_str_opt(choice),
+        )
+        .as_str()
     };
     refresh_open_settings_modals(app);
     tracing::info!(
@@ -1230,7 +1232,7 @@ pub(in crate::app::dispatch) fn set_web_search_source(
 
 /// Commit `[toolset.x_search].enabled` (registry-driven path).
 pub(in crate::app::dispatch) fn set_x_search_enabled(app: &mut AppView, new: bool) -> Vec<Effect> {
-    let prev = xai_grok_shell::util::config::load_x_search_config_sync().enabled;
+    let prev = super::disk_cache::set_cached_x_search_enabled(new);
     refresh_open_settings_modals(app);
     tracing::info!(
         target: "settings",
@@ -1251,7 +1253,7 @@ pub(in crate::app::dispatch) fn set_local_feature_flag(
     key: crate::settings::SettingKey,
     new: bool,
 ) -> Vec<Effect> {
-    let Some(prev) = xai_grok_shell::util::config::load_local_feature_flag_sync(key) else {
+    let Some(prev) = super::disk_cache::set_cached_local_feature_flag(key, new) else {
         tracing::error!(target: "settings", key, "unsupported local feature flag");
         return vec![];
     };

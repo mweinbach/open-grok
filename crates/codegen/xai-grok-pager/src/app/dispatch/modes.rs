@@ -1,6 +1,6 @@
 //! Plan, yolo, auto, and permission mode transitions and toasts.
 
-use super::ctx::{NO_SESSION_NOTICE, with_active_agent};
+use super::ctx::NO_SESSION_NOTICE;
 use super::queue::{maybe_drain_queue, note_peek_page_flip};
 use super::settings::ui::{refresh_open_settings_modals, save_success_toast};
 use crate::app::actions::Effect;
@@ -9,19 +9,95 @@ use agent_client_protocol as acp;
 use xai_grok_telemetry::session_ctx::log_event;
 use xai_grok_tools::types::SessionMode;
 
-/// Show the current plan: if a plan file exists, open it in the preview
-/// overlay popover. If no plan has been written yet, show a toast.
-///
-/// Delegates to `AgentView::show_plan_preview()` which reads the plan file
-/// from `~/.opengrok/sessions/<urlencoded_cwd>/<session_id>/plan.md`.
-pub(super) fn dispatch_show_plan(app: &mut AppView) -> Vec<Effect> {
-    with_active_agent(app, |agent| {
-        if agent.plan_approval_view.is_some() {
-            agent.reopen_plan_approval();
-        } else {
-            agent.show_plan_preview();
-        }
+/// Open the plan preview line-viewer overlay from in-memory content (pure).
+pub(super) fn open_plan_preview_from_content(
+    agent: &mut crate::app::agent_view::AgentView,
+    content: Option<String>,
+) {
+    use crate::views::file_search::line_viewer::{LineViewerKind, LineViewerState};
+    let approval_empty = agent
+        .plan_approval_view
+        .as_ref()
+        .is_some_and(|p| !p.has_plan);
+    let Some(mut viewer) = (if let Some(body) = content {
+        LineViewerState::open_markdown_content("plan.md", body, None)
+    } else if approval_empty {
+        LineViewerState::open_markdown_content(
+            "plan.md",
+            crate::views::plan_approval_view::EMPTY_PLAN_PLACEHOLDER.to_owned(),
+            None,
+        )
+    } else {
+        None
+    }) else {
+        agent.show_toast("No plan written yet.");
+        return;
+    };
+    viewer.kind = LineViewerKind::PlanPreview;
+    viewer.title_override = Some(if approval_empty {
+        "plan.md (empty)".to_string()
+    } else {
+        "plan.md".to_string()
     });
+    viewer.fullscreen = true;
+    {
+        let plan = viewer.plan_mut();
+        plan.show_action_buttons = agent.plan_approval_view.is_none();
+        plan.feedback_active = agent.plan_approval_view.is_some();
+    }
+    if let Some(ref pav) = agent.plan_approval_view
+        && !pav.comments.is_empty()
+    {
+        viewer.rebuild_with_comments(&pav.comments);
+    } else if !agent.plan_comments.is_empty() {
+        viewer.rebuild_with_comments(&agent.plan_comments);
+    }
+    agent.line_viewer = Some(viewer);
+}
+
+/// Show the current plan: open in-memory plan content directly, or emit
+/// [`Effect::LoadPlanPreview`] to read `plan.md` off the dispatch thread.
+pub(super) fn dispatch_show_plan(app: &mut AppView) -> Vec<Effect> {
+    let ActiveView::Agent(id) = app.active_view else {
+        return vec![];
+    };
+    let Some(agent) = app.agents.get_mut(&id) else {
+        return vec![];
+    };
+    if let Some(ref pav) = agent.plan_approval_view {
+        let inline_body = pav
+            .plan_content
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_owned);
+        if inline_body.is_some() || !pav.has_plan {
+            open_plan_preview_from_content(agent, inline_body);
+            return vec![];
+        }
+    }
+    if let Some(inline_body) = agent
+        .latest_inline_plan_content
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_owned)
+    {
+        open_plan_preview_from_content(agent, Some(inline_body));
+        return vec![];
+    }
+    if let Some(session_id) = agent.session.session_id.as_ref() {
+        let cwd_str = agent.session.cwd.to_string_lossy().into_owned();
+        let encoded_cwd = urlencoding::encode(&cwd_str);
+        let plan_path = xai_grok_shell::util::grok_home::grok_home()
+            .join("sessions")
+            .join(encoded_cwd.as_ref())
+            .join(session_id.0.as_ref())
+            .join("plan.md");
+        return vec![Effect::LoadPlanPreview {
+            agent_id: id,
+            plan_path,
+        }];
+    }
+    agent.show_toast("No plan written yet.");
     vec![]
 }
 

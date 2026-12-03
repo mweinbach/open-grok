@@ -1,7 +1,7 @@
 //! Transcript export, block copying, viewer/modal, and input-log dump dispatchers.
 
 use super::ctx::with_active_agent;
-use crate::app::actions::Effect;
+use crate::app::actions::{ClipboardCopyTarget, Effect};
 use crate::app::agent::AgentId;
 use crate::app::app_view::{ActiveView, AppView};
 use crate::scrollback::block::{BlockContent, RenderBlock};
@@ -13,41 +13,49 @@ use xai_grok_telemetry::session_ctx::log_event;
 ///
 /// Respects the block's raw/pretty mode for markdown content.
 /// Shows a toast notification on theExtensionsTab
-pub(super) fn dispatch_copy_block_content(app: &mut AppView) {
-    with_active_agent(app, |agent| {
-        let Some(idx) = agent.scrollback.selected() else {
-            return;
-        };
-        if agent.scrollback.entry_content_hidden_by_group(idx) {
-            return;
-        }
-        let Some(entry) = agent.scrollback.entry(idx) else {
-            return;
-        };
+pub(super) fn dispatch_copy_block_content(app: &mut AppView) -> Vec<Effect> {
+    let ActiveView::Agent(id) = app.active_view else {
+        return vec![];
+    };
+    let Some(agent) = app.agents.get(&id) else {
+        return vec![];
+    };
+    let Some(idx) = agent.scrollback.selected() else {
+        return vec![];
+    };
+    if agent.scrollback.entry_content_hidden_by_group(idx) {
+        return vec![];
+    }
+    let Some(entry) = agent.scrollback.entry(idx) else {
+        return vec![];
+    };
 
-        // BgTask blocks: copy stdout from central store
-        let text = if let RenderBlock::BgTask(block) = &entry.block {
-            let stdout = agent
-                .session
-                .bg_tasks
-                .get(&block.task_id)
-                .map(|t| t.stdout.clone())
-                .unwrap_or_default();
-            if stdout.is_empty() {
-                None
-            } else {
-                Some(stdout)
-            }
+    // BgTask blocks: copy stdout from central store
+    let text = if let RenderBlock::BgTask(block) = &entry.block {
+        let stdout = agent
+            .session
+            .bg_tasks
+            .get(&block.task_id)
+            .map(|t| t.stdout.clone())
+            .unwrap_or_default();
+        if stdout.is_empty() {
+            None
         } else {
-            entry.block.copy_text(entry.raw)
-        };
-
-        if let Some(text) = text
-            && !text.is_empty()
-        {
-            agent.copy_to_clipboard(&text);
+            Some(stdout)
         }
-    });
+    } else {
+        entry.block.copy_text(entry.raw)
+    };
+
+    if let Some(text) = text
+        && !text.is_empty()
+    {
+        return vec![Effect::CopyTextToClipboard {
+            target: ClipboardCopyTarget::AgentToast { agent_id: id },
+            text,
+        }];
+    }
+    vec![]
 }
 
 /// Copy the Nth most recent assistant message to the clipboard, or to `file_path`.
@@ -55,227 +63,148 @@ pub(super) fn dispatch_copy_assistant_message(
     app: &mut AppView,
     n: usize,
     file_path: Option<std::path::PathBuf>,
-) {
-    with_active_agent(app, |agent| {
-        // Collect agent messages in reverse order (most recent first).
-        let mut agent_messages: Vec<String> = Vec::new();
-        for i in (0..agent.scrollback.len()).rev() {
-            if let Some(entry) = agent.scrollback.entry(i)
-                && let RenderBlock::AgentMessage(msg) = &entry.block
-            {
-                agent_messages.push(msg.copy_text(true));
+) -> Vec<Effect> {
+    let ActiveView::Agent(id) = app.active_view else {
+        return vec![];
+    };
+    let Some(agent) = app.agents.get_mut(&id) else {
+        return vec![];
+    };
+    // Collect agent messages in reverse order (most recent first).
+    let mut agent_messages: Vec<String> = Vec::new();
+    for i in (0..agent.scrollback.len()).rev() {
+        if let Some(entry) = agent.scrollback.entry(i)
+            && let RenderBlock::AgentMessage(msg) = &entry.block
+        {
+            agent_messages.push(msg.copy_text(true));
+        }
+    }
+
+    if agent_messages.is_empty() {
+        agent
+            .scrollback
+            .push_block(RenderBlock::system("No assistant messages to copy"));
+        return vec![];
+    }
+
+    if n == 0 || n > agent_messages.len() {
+        agent.scrollback.push_block(RenderBlock::system(format!(
+            "Only {} assistant {} available to copy",
+            agent_messages.len(),
+            if agent_messages.len() == 1 {
+                "message"
+            } else {
+                "messages"
             }
-        }
+        )));
+        return vec![];
+    }
 
-        if agent_messages.is_empty() {
-            agent
-                .scrollback
-                .push_block(RenderBlock::system("No assistant messages to copy"));
-            return;
-        }
+    let text = agent_messages.swap_remove(n - 1);
+    if text.is_empty() {
+        agent
+            .scrollback
+            .push_block(RenderBlock::system("Assistant message is empty"));
+        return vec![];
+    }
 
-        if n > agent_messages.len() {
-            agent.scrollback.push_block(RenderBlock::system(format!(
-                "Only {} assistant {} available to copy",
-                agent_messages.len(),
-                if agent_messages.len() == 1 {
-                    "message"
-                } else {
-                    "messages"
-                }
-            )));
-            return;
-        }
+    let stats = crate::clipboard::clipboard_stats_suffix(&text);
 
-        let text = &agent_messages[n - 1];
-        if text.is_empty() {
-            agent
-                .scrollback
-                .push_block(RenderBlock::system("Assistant message is empty"));
-            return;
-        }
+    if let Some(path) = file_path {
+        return vec![Effect::WriteCopyFile {
+            agent_id: id,
+            path,
+            text,
+            stats,
+        }];
+    }
 
-        let stats = crate::clipboard::clipboard_stats_suffix(text);
-
-        if let Some(p) = file_path {
-            match crate::clipboard::write_text_to_copy_file(text, &p) {
-                Ok(path) => {
-                    agent.scrollback.push_block(RenderBlock::system(format!(
-                        "Copied to {}{stats}",
-                        path.display()
-                    )));
-                }
-                Err(e) => {
-                    agent
-                        .scrollback
-                        .push_block(RenderBlock::system(format!("Failed to write file: {e}")));
-                }
-            }
-            return;
-        }
-
-        let delivery = crate::clipboard::copy_text_or_file(text);
-        match &delivery {
-            crate::clipboard::CopyDelivery::Clipboard { file, .. } => {
-                let block_msg = match file {
-                    Some(path) => format!(
-                        "Copied to clipboard (also saved to {}){stats}",
-                        crate::clipboard::display_copy_path(path)
-                    ),
-                    None => format!("Copied to clipboard{stats}"),
-                };
-                agent.scrollback.push_block(RenderBlock::system(block_msg));
-            }
-            crate::clipboard::CopyDelivery::File { path } => {
-                agent.scrollback.push_block(RenderBlock::system(format!(
-                    "Clipboard unreachable — wrote {}{stats}",
-                    crate::clipboard::display_copy_path(path)
-                )));
-            }
-            crate::clipboard::CopyDelivery::Failed { .. } => {
-                agent
-                    .scrollback
-                    .push_block(RenderBlock::system(format!("Copy failed{stats}")));
-            }
-        }
-        agent.show_toast_ticks(delivery.toast_message().as_ref(), delivery.toast_ticks());
-    });
+    vec![Effect::CopyTextToClipboard {
+        target: ClipboardCopyTarget::AssistantMessage {
+            agent_id: id,
+            stats,
+        },
+        text,
+    }]
 }
 
 /// Dispatch for the `/export` command.
 /// Collects the active (sub)agent's scrollback, renders a clean Markdown transcript,
-/// and either writes it to the (expanded) file or copies it to the clipboard using the
-/// full route (native + tmux + OSC 52) with appropriate feedback.
+/// and emits an effect to write it to the file or copy it to the clipboard.
 pub(super) fn dispatch_export_conversation(
     app: &mut AppView,
     file_path: Option<std::path::PathBuf>,
-) {
-    with_active_agent(app, |agent| {
-        let blocks: Vec<_> = (0..agent.scrollback.len())
-            .filter_map(|i| agent.scrollback.entry(i).map(|e| &e.block))
-            .collect();
+) -> Vec<Effect> {
+    let ActiveView::Agent(id) = app.active_view else {
+        return vec![];
+    };
+    let Some(agent) = app.agents.get_mut(&id) else {
+        return vec![];
+    };
+    let blocks: Vec<_> = (0..agent.scrollback.len())
+        .filter_map(|i| agent.scrollback.entry(i).map(|e| &e.block))
+        .collect();
 
-        let md = crate::scrollback::export::render_blocks_to_markdown(blocks);
+    let md = crate::scrollback::export::render_blocks_to_markdown(blocks);
 
-        if md.is_empty() {
-            agent
-                .scrollback
-                .push_block(RenderBlock::system("No conversation content to export"));
-            return;
-        }
+    if md.is_empty() {
+        agent
+            .scrollback
+            .push_block(RenderBlock::system("No conversation content to export"));
+        return vec![];
+    }
 
-        if let Some(p) = file_path {
-            // All fs logic (tilde, mkdir, write) lives here (single owner, thin command layer).
-            let expanded =
-                std::path::PathBuf::from(shellexpand::tilde(&p.to_string_lossy()).as_ref());
-            if let Some(parent) = expanded.parent()
-                && let Err(e) = std::fs::create_dir_all(parent)
-            {
-                agent.scrollback.push_block(RenderBlock::system(format!(
-                    "Failed to create directory: {e}"
-                )));
-                return;
-            }
-            match std::fs::write(&expanded, &md) {
-                Ok(()) => {
-                    agent.scrollback.push_block(RenderBlock::system(format!(
-                        "Conversation exported to {}",
-                        expanded.display()
-                    )));
-                }
-                Err(e) => {
-                    // Do not blindly re-emit a user-supplied path in the error message
-                    // (it may contain secrets or PII); the generic failure is sufficient.
-                    agent
-                        .scrollback
-                        .push_block(RenderBlock::system(format!("Failed to write file: {}", e)));
-                }
-            }
-        } else {
-            // Clipboard path: stats block (like assistant copy) + route-aware toast
-            // (like block content copy / selection). Good UX for a potentially large transcript.
-            // The scrollback line reflects where the copy actually landed —
-            // same pattern as /copy N — instead of claiming clipboard success
-            // when the delivery fell back to the backup file.
-            let stats = crate::clipboard::clipboard_stats_suffix(&md);
-            let delivery = agent.copy_to_clipboard(&md);
-            let block_msg = match &delivery {
-                crate::clipboard::CopyDelivery::Clipboard { file, .. } => match file {
-                    Some(path) => format!(
-                        "Conversation copied to clipboard (also saved to {}){stats}",
-                        crate::clipboard::display_copy_path(path)
-                    ),
-                    None => format!("Conversation copied to clipboard{stats}"),
-                },
-                crate::clipboard::CopyDelivery::File { path } => format!(
-                    "Clipboard unreachable — conversation written to {}{stats}",
-                    crate::clipboard::display_copy_path(path)
-                ),
-                crate::clipboard::CopyDelivery::Failed { .. } => {
-                    format!("Conversation copy failed{stats}")
-                }
-            };
-            agent.scrollback.push_block(RenderBlock::system(block_msg));
-        }
-    });
+    if let Some(path) = file_path {
+        vec![Effect::ExportConversationToFile {
+            agent_id: id,
+            path,
+            content: md,
+        }]
+    } else {
+        let stats = crate::clipboard::clipboard_stats_suffix(&md);
+        vec![Effect::CopyTextToClipboard {
+            target: ClipboardCopyTarget::ExportConversation {
+                agent_id: id,
+                stats,
+            },
+            text: md,
+        }]
+    }
 }
 
 /// Open the full transcript in `$PAGER`.
 ///
-/// **Minimal mode** renders a full-fidelity ANSI transcript — every block
-/// fully expanded (reasoning in full, tool output uncapped, diff colors kept)
-/// — a full layout + syntax-highlight + ANSI-serialization pass over the whole
-/// session. Rendering that inline froze the event loop for seconds on long
-/// sessions ("laggy /transcript"), and the block model is `!Send` (syntect's
-/// resumable highlighter state lives inside markdown blocks), so it can't be
-/// shipped to a worker either. Instead this only ARMS the request; the minimal
-/// render loop builds the transcript **incrementally, a time-budgeted slice
-/// per frame** (`full_view::pump_transcript`, the same time-sliced amortization
-/// pattern other TUIs use for heavy transcript work), then arms `pending_pager_path`
-/// for the event loop's suspend-into-`$PAGER`.
-///
-/// **Other modes** keep the compact markdown export (string concatenation, no
-/// layout or highlighting — cheap enough to stay synchronous).
-pub(crate) fn dispatch_open_transcript_pager(app: &mut AppView) {
+/// **Minimal mode** renders a full-fidelity ANSI transcript incrementally per
+/// frame (`full_view::pump_transcript`), then arms `pending_pager_path`.
+/// **Other modes** render the compact markdown export in memory and emit
+/// [`Effect::WriteTranscriptTempFile`] so disk I/O happens off the dispatch thread.
+pub(crate) fn dispatch_open_transcript_pager(app: &mut AppView) -> Vec<Effect> {
     if app.screen_mode.is_minimal() {
         crate::minimal_api::request_minimal_transcript(app);
-        return;
+        return vec![];
     }
 
-    let mut md = None;
-    with_active_agent(app, |agent| {
-        let blocks: Vec<_> = (0..agent.scrollback.len())
-            .filter_map(|i| agent.scrollback.entry(i).map(|e| &e.block))
-            .collect();
-        let rendered = crate::scrollback::export::render_blocks_to_markdown(blocks);
-        if !rendered.is_empty() {
-            md = Some(rendered);
-        }
-    });
-
-    let Some(content) = md else {
-        with_active_agent(app, |agent| {
-            agent.scrollback.push_block(RenderBlock::system(
-                "No conversation transcript to view yet",
-            ));
-        });
-        return;
+    let ActiveView::Agent(id) = app.active_view else {
+        return vec![];
     };
-
-    let path = std::env::temp_dir().join(format!("grok-transcript-{}.md", uuid::Uuid::new_v4()));
-    match std::fs::write(&path, content) {
-        Ok(()) => {
-            app.pending_pager_path = Some(path);
-            app.pending_pager_ansi = false;
-        }
-        Err(e) => {
-            with_active_agent(app, |agent| {
-                agent.scrollback.push_block(RenderBlock::system(format!(
-                    "Failed to write transcript: {e}"
-                )));
-            });
-        }
+    let Some(agent) = app.agents.get_mut(&id) else {
+        return vec![];
+    };
+    let blocks: Vec<_> = (0..agent.scrollback.len())
+        .filter_map(|i| agent.scrollback.entry(i).map(|e| &e.block))
+        .collect();
+    let content = crate::scrollback::export::render_blocks_to_markdown(blocks);
+    if content.is_empty() {
+        agent.scrollback.push_block(RenderBlock::system(
+            "No conversation transcript to view yet",
+        ));
+        return vec![];
     }
+
+    vec![Effect::WriteTranscriptTempFile {
+        agent_id: id,
+        content,
+    }]
 }
 
 /// Open the fullscreen block viewer for the selected entry.
@@ -564,7 +493,7 @@ pub(super) fn dispatch_open_config_agents_modal(
     app: &mut AppView,
     initial_tab: Option<crate::views::agents_modal::AgentsTab>,
 ) -> Vec<Effect> {
-    use crate::views::agents_modal::{AgentsModalState, load_agent_toggle};
+    use crate::views::agents_modal::{AgentsModalState, cached_agent_toggle};
 
     let ActiveView::Agent(id) = app.active_view else {
         toast_session_only_slash(app, config_agents_slash_name(initial_tab));
@@ -579,7 +508,7 @@ pub(super) fn dispatch_open_config_agents_modal(
     agent.extensions_modal = None;
 
     let cwd = agent.session.cwd.clone();
-    let toggle = load_agent_toggle();
+    let toggle = cached_agent_toggle();
     let model_agent_type = agent
         .session
         .models
@@ -627,23 +556,31 @@ fn model_agent_type_from_info(info: &agent_client_protocol::ModelInfo) -> Option
 }
 
 /// Copy the selected block's metadata (e.g., command) to clipboard.
-pub(super) fn dispatch_copy_block_meta(app: &mut AppView) {
-    with_active_agent(app, |agent| {
-        let Some(idx) = agent.scrollback.selected() else {
-            return;
-        };
-        if agent.scrollback.entry_content_hidden_by_group(idx) {
-            return;
-        }
-        let Some(entry) = agent.scrollback.entry(idx) else {
-            return;
-        };
-        if let Some(text) = entry.block.copy_meta()
-            && !text.is_empty()
-        {
-            agent.copy_to_clipboard(&text);
-        }
-    });
+pub(super) fn dispatch_copy_block_meta(app: &mut AppView) -> Vec<Effect> {
+    let ActiveView::Agent(id) = app.active_view else {
+        return vec![];
+    };
+    let Some(agent) = app.agents.get(&id) else {
+        return vec![];
+    };
+    let Some(idx) = agent.scrollback.selected() else {
+        return vec![];
+    };
+    if agent.scrollback.entry_content_hidden_by_group(idx) {
+        return vec![];
+    }
+    let Some(entry) = agent.scrollback.entry(idx) else {
+        return vec![];
+    };
+    if let Some(text) = entry.block.copy_meta()
+        && !text.is_empty()
+    {
+        return vec![Effect::CopyTextToClipboard {
+            target: ClipboardCopyTarget::AgentToast { agent_id: id },
+            text,
+        }];
+    }
+    vec![]
 }
 
 /// Dump the input flight recorder to a JSON file for debugging.
@@ -691,29 +628,15 @@ pub(super) fn dispatch_dump_input_log(app: &mut AppView) -> Vec<Effect> {
         }
     };
 
-    let grok_home = xai_grok_tools::util::grok_home::grok_home();
-    let logs_dir = grok_home.join("logs");
-    let _ = std::fs::create_dir_all(&logs_dir);
-    let ts = now.format("%Y%m%d-%H%M%S");
-    let path = logs_dir.join(format!("input-debug-{ts}.json"));
-
-    match std::fs::write(&path, json) {
-        Ok(()) => {
-            let display_path = path.display();
-            agent.show_toast(&format!(
-                "Input log ({entry_count} events) → {display_path}"
-            ));
-            crate::unified_log::info(
-                &format!("input debug dump: {entry_count} events, {time_span_ms}ms span"),
-                session_id.as_deref(),
-                None,
-            );
-        }
-        Err(e) => {
-            agent.show_toast(&format!("Failed to write input log: {e}"));
-        }
-    }
-    vec![]
+    let timestamp = now.format("%Y%m%d-%H%M%S").to_string();
+    vec![Effect::WriteInputLogDump {
+        agent_id: id,
+        session_id,
+        entry_count,
+        time_span_ms,
+        timestamp,
+        json,
+    }]
 }
 
 // TaskResult handlers.

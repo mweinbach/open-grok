@@ -72,9 +72,22 @@ pub struct AgentsPluginCatalog {
     entries: Vec<AgentListEntry>,
 }
 
+static CACHED_AGENT_TOGGLE: std::sync::LazyLock<std::sync::Mutex<HashMap<String, bool>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+
+/// Pure in-memory view of the last hydrated `[subagents.toggle]` map so
+/// `dispatch_open_config_agents_modal` never reads disk synchronously.
+pub fn cached_agent_toggle() -> HashMap<String, bool> {
+    CACHED_AGENT_TOGGLE
+        .lock()
+        .expect("agent toggle cache")
+        .clone()
+}
+
 pub fn load_agents_plugin_catalog(cwd: &Path) -> AgentsPluginCatalog {
     let registry = xai_grok_shell::util::config::load_cli_plugin_registry(cwd);
     let toggle = load_agent_toggle();
+    *CACHED_AGENT_TOGGLE.lock().expect("agent toggle cache") = toggle.clone();
     let entries = build_agent_list(cwd, &toggle, Some(&registry));
     AgentsPluginCatalog { registry, entries }
 }
@@ -369,7 +382,6 @@ impl AgentsModalState {
                 .find(|previous| previous.name == entry.name)
             {
                 entry.expanded = previous.expanded;
-                entry.enabled = previous.enabled;
             }
         }
         self.selected = selected_name

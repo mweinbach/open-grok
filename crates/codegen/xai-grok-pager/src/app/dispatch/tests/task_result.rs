@@ -3766,6 +3766,14 @@ fn set_web_search_source_deepseek_captures_deepseek_not_kimi_code() {
     });
 
     let mut app = test_app_with_agent();
+    // Hydrate the in-memory disk-settings cache via the pure TaskResult path
+    // (as `Effect::RefreshDiskSettingsSnapshot` does off-thread in production).
+    let snapshot =
+        crate::app::dispatch::settings::disk_cache::load_disk_settings_snapshot_from_disk();
+    let _ = dispatch(
+        Action::TaskComplete(TaskResult::DiskSettingsSnapshotLoaded { snapshot }),
+        &mut app,
+    );
     let effects = dispatch(
         Action::SetWebSearchSource {
             key: "toolset.web_search_source.deepseek",

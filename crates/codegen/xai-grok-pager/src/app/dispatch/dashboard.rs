@@ -1452,8 +1452,8 @@ pub(super) fn dispatch_dashboard_dispatch_slash(app: &mut AppView, text: String)
                 custom_model_save: false,
                 custom_provider_wizard: false,
                 perplexity_web_search_enabled: app.perplexity_web_search_enabled,
-                web_search_source: xai_grok_shell::util::config::load_web_search_source_sync(),
-                x_search_enabled: xai_grok_shell::util::config::load_x_search_config_sync().enabled,
+                web_search_source: super::settings::disk_cache::cached_web_search_source(),
+                x_search_enabled: super::settings::disk_cache::cached_x_search_enabled(),
                 perplexity_api_key_status:
                     crate::app::dispatch::settings::ui::perplexity_api_key_status(),
                 kimi_api_endpoint: app.kimi_api_endpoint.clone(),
@@ -1472,7 +1472,7 @@ pub(super) fn dispatch_dashboard_dispatch_slash(app: &mut AppView, text: String)
                 voice_stt_language: voice_stt_language_from_app,
                 subagent_model_inheritance: subagent_model_inheritance_from_app,
                 scheduler_background_loops: scheduler_background_loops_seed,
-                local_feature_flags: xai_grok_shell::util::config::load_local_feature_flags_sync(),
+                local_feature_flags: super::settings::disk_cache::cached_local_feature_flags(),
             },
         };
         command.run(&mut ctx, invocation.args)

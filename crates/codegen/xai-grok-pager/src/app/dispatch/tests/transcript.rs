@@ -555,3 +555,159 @@ fn extensions_modal_parallel_tab_loads_preserve_mcp_pending_action_and_reject_st
         );
     }
 }
+
+#[test]
+fn pure_dispatch_routes_export_transcript_plan_and_clipboard_via_effects() {
+    use crate::app::actions::ClipboardCopyTarget;
+
+    let mut app = test_app_with_agent();
+    let id = AgentId(0);
+    {
+        let agent = app.agents.get_mut(&id).unwrap();
+        agent
+            .scrollback
+            .push_block(RenderBlock::user_prompt("hello"));
+        agent
+            .scrollback
+            .push_block(RenderBlock::agent_message("world"));
+        agent.scrollback.set_selected(Some(1));
+    }
+
+    // 1. ExportConversation to file must emit Effect without touching disk synchronously.
+    let tmp = tempfile::tempdir().unwrap();
+    let export_path = tmp.path().join("nested").join("export.md");
+    let export_effects = dispatch(
+        Action::ExportConversation {
+            file_path: Some(export_path.clone()),
+        },
+        &mut app,
+    );
+    assert!(
+        !export_path.exists() && !export_path.parent().unwrap().exists(),
+        "dispatch must not create directories or write files synchronously"
+    );
+    assert!(matches!(
+        export_effects.as_slice(),
+        [Effect::ExportConversationToFile {
+            agent_id,
+            path,
+            content,
+        }] if *agent_id == id && path == &export_path && content.contains("world")
+    ));
+    dispatch(
+        Action::TaskComplete(TaskResult::ConversationExported {
+            agent_id: id,
+            path: export_path.clone(),
+            result: Ok(()),
+        }),
+        &mut app,
+    );
+    assert!(last_system_text(&app, id).contains("Conversation exported to"));
+
+    // 2. ExportConversation to clipboard and CopyBlockContent emit CopyTextToClipboard.
+    let clip_export = dispatch(Action::ExportConversation { file_path: None }, &mut app);
+    assert!(matches!(
+        clip_export.as_slice(),
+        [Effect::CopyTextToClipboard {
+            target: ClipboardCopyTarget::ExportConversation { agent_id, .. },
+            ..
+        }] if *agent_id == id
+    ));
+    let copy_block = dispatch(Action::CopyBlockContent, &mut app);
+    assert!(matches!(
+        copy_block.as_slice(),
+        [Effect::CopyTextToClipboard {
+            target: ClipboardCopyTarget::AgentToast { agent_id },
+            text,
+        }] if *agent_id == id && text.contains("world")
+    ));
+
+    // 3. OpenTranscriptPager emits WriteTranscriptTempFile without setting pending_pager_path yet.
+    let pager_effects = dispatch(Action::OpenTranscriptPager, &mut app);
+    assert!(app.pending_pager_path.is_none());
+    assert!(matches!(
+        pager_effects.as_slice(),
+        [Effect::WriteTranscriptTempFile { agent_id, content }]
+            if *agent_id == id && content.contains("hello")
+    ));
+    let written_path = tmp.path().join("transcript.md");
+    dispatch(
+        Action::TaskComplete(TaskResult::TranscriptTempFileWritten {
+            agent_id: id,
+            result: Ok(written_path.clone()),
+        }),
+        &mut app,
+    );
+    assert_eq!(app.pending_pager_path.as_ref(), Some(&written_path));
+
+    // 4. ShowPlan with no inline plan body emits LoadPlanPreview instead of reading disk in dispatch.
+    let plan_effects = dispatch(Action::ShowPlan, &mut app);
+    assert!(app.agents[&id].line_viewer.is_none());
+    assert!(matches!(
+        plan_effects.as_slice(),
+        [Effect::LoadPlanPreview { agent_id, .. }] if *agent_id == id
+    ));
+    dispatch(
+        Action::TaskComplete(TaskResult::PlanPreviewLoaded {
+            agent_id: id,
+            content: Some("# My Plan\n- step 1".into()),
+        }),
+        &mut app,
+    );
+    assert!(app.agents[&id].line_viewer.is_some());
+
+    // 5. ListMissions emits DiscoverMissions off the dispatch thread.
+    let mission_effects = dispatch(Action::ListMissions, &mut app);
+    assert!(matches!(
+        mission_effects.as_slice(),
+        [Effect::DiscoverMissions { agent_id }] if *agent_id == id
+    ));
+}
+
+#[serial_test::serial]
+#[test]
+fn clipboard_probe_wrap_host_image_request_is_emitted_as_effect_not_direct_stderr() {
+    use crate::app::actions::{
+        ClipboardPasteContext, ClipboardPasteSource, ClipboardPasteTarget, ClipboardTextRead,
+        ProbedAttachment,
+    };
+
+    let prev = std::env::var_os("GROK_OSC52_SINK");
+    unsafe {
+        std::env::set_var("GROK_OSC52_SINK", "1");
+    }
+    let mut app = test_app_with_agent();
+    let id = AgentId(0);
+    let effects = dispatch(
+        Action::TaskComplete(TaskResult::ClipboardAttachmentProbed {
+            ctx: ClipboardPasteContext {
+                target: ClipboardPasteTarget::AgentPrompt {
+                    agent_id: id,
+                    binding_epoch: 0,
+                    images_dir: None,
+                    feedback_tool_call_id: None,
+                },
+                source: ClipboardPasteSource::ClipboardKey {
+                    text: ClipboardTextRead::Success(None),
+                    tip_showing: false,
+                },
+            },
+            image: ProbedAttachment::NoRaster,
+            file_urls: None,
+        }),
+        &mut app,
+    );
+    unsafe {
+        match prev {
+            Some(v) => std::env::set_var("GROK_OSC52_SINK", v),
+            None => std::env::remove_var("GROK_OSC52_SINK"),
+        }
+    }
+
+    assert!(
+        effects
+            .iter()
+            .any(|e| matches!(e, Effect::RequestWrapHostClipboardImage { .. })),
+        "remote wrap clipboard miss must emit Effect::RequestWrapHostClipboardImage instead of writing OSC directly to stderr, got {effects:?}"
+    );
+}

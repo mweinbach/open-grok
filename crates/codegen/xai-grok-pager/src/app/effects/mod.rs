@@ -5654,6 +5654,185 @@ pub(crate) fn execute(
                     }
                 });
         }
+        Effect::ExportConversationToFile {
+            agent_id,
+            path,
+            content,
+        } => {
+            tasks.spawn(async move {
+                let (expanded, result) = tokio::task::spawn_blocking(move || {
+                    let expanded = std::path::PathBuf::from(
+                        shellexpand::tilde(&path.to_string_lossy()).as_ref(),
+                    );
+                    if let Some(parent) = expanded.parent()
+                        && let Err(e) = std::fs::create_dir_all(parent)
+                    {
+                        return (expanded, Err(format!("Failed to create directory: {e}")));
+                    }
+                    let res = std::fs::write(&expanded, &content)
+                        .map_err(|e| format!("Failed to write file: {e}"));
+                    (expanded, res)
+                })
+                .await
+                .unwrap_or_else(|e| {
+                    (
+                        std::path::PathBuf::new(),
+                        Err(format!("Failed to write file: {e}")),
+                    )
+                });
+                TaskResult::ConversationExported {
+                    agent_id,
+                    path: expanded,
+                    result,
+                }
+            });
+        }
+        Effect::WriteCopyFile {
+            agent_id,
+            path,
+            text,
+            stats,
+        } => {
+            tasks.spawn(async move {
+                let result = tokio::task::spawn_blocking(move || {
+                    crate::clipboard::write_text_to_copy_file(&text, &path)
+                        .map_err(|e| e.to_string())
+                })
+                .await
+                .unwrap_or_else(|e| Err(e.to_string()));
+                TaskResult::CopyFileWritten {
+                    agent_id,
+                    stats,
+                    result,
+                }
+            });
+        }
+        Effect::CopyTextToClipboard { target, text } => {
+            tasks.spawn(async move {
+                let delivery = tokio::task::spawn_blocking(move || {
+                    crate::clipboard::copy_text_or_file(&text)
+                })
+                .await
+                .unwrap_or_else(|e| crate::clipboard::CopyDelivery::Failed {
+                    clipboard: crate::clipboard::CopyResult {
+                        message: "Copy failed",
+                        message_lead: "Copy failed",
+                        ticks: 60,
+                        delivery: crate::clipboard::ClipboardDelivery::Failed,
+                    },
+                    file_error: std::io::Error::other(format!("copy task failed: {e}")),
+                });
+                TaskResult::TextCopiedToClipboard { target, delivery }
+            });
+        }
+        Effect::CopyAuthUrlToClipboard { url } => {
+            tasks.spawn(async move {
+                let delivery = tokio::task::spawn_blocking(move || {
+                    crate::clipboard::SystemClipboard::try_set(&url)
+                })
+                .await
+                .unwrap_or(crate::clipboard::ClipboardDelivery::Failed);
+                TaskResult::AuthUrlCopiedToClipboard { delivery }
+            });
+        }
+        Effect::WriteTranscriptTempFile { agent_id, content } => {
+            tasks.spawn(async move {
+                let result = tokio::task::spawn_blocking(move || {
+                    let path = std::env::temp_dir()
+                        .join(format!("grok-transcript-{}.md", uuid::Uuid::new_v4()));
+                    std::fs::write(&path, content)
+                        .map(|()| path)
+                        .map_err(|e| e.to_string())
+                })
+                .await
+                .unwrap_or_else(|e| Err(e.to_string()));
+                TaskResult::TranscriptTempFileWritten { agent_id, result }
+            });
+        }
+        Effect::WriteInputLogDump {
+            agent_id,
+            session_id,
+            entry_count,
+            time_span_ms,
+            timestamp,
+            json,
+        } => {
+            tasks.spawn(async move {
+                let result = tokio::task::spawn_blocking(move || {
+                    let grok_home = xai_grok_tools::util::grok_home::grok_home();
+                    let logs_dir = grok_home.join("logs");
+                    let _ = std::fs::create_dir_all(&logs_dir);
+                    let path = logs_dir.join(format!("input-debug-{timestamp}.json"));
+                    std::fs::write(&path, json)
+                        .map(|()| path)
+                        .map_err(|e| e.to_string())
+                })
+                .await
+                .unwrap_or_else(|e| Err(e.to_string()));
+                TaskResult::InputLogDumped {
+                    agent_id,
+                    session_id,
+                    entry_count,
+                    time_span_ms,
+                    result,
+                }
+            });
+        }
+        Effect::RequestWrapHostClipboardImage {
+            target,
+            primary_hint_eligible,
+            completion,
+        } => {
+            tasks.spawn(async move {
+                let emitted = tokio::task::spawn_blocking(move || {
+                    crate::wrap_clipboard_image::maybe_request_wrap_host_image(None, None, None)
+                })
+                .await
+                .unwrap_or(false);
+                TaskResult::WrapHostClipboardImageRequested {
+                    target,
+                    primary_hint_eligible,
+                    completion,
+                    emitted,
+                }
+            });
+        }
+        Effect::LoadPlanPreview {
+            agent_id,
+            plan_path,
+        } => {
+            tasks.spawn(async move {
+                let content = tokio::task::spawn_blocking(move || {
+                    std::fs::read_to_string(&plan_path)
+                        .ok()
+                        .filter(|s| !s.trim().is_empty())
+                })
+                .await
+                .ok()
+                .flatten();
+                TaskResult::PlanPreviewLoaded { agent_id, content }
+            });
+        }
+        Effect::RefreshDiskSettingsSnapshot => {
+            tasks.spawn(async move {
+                let snapshot = tokio::task::spawn_blocking(
+                    crate::app::dispatch::settings::disk_cache::load_disk_settings_snapshot_from_disk,
+                )
+                .await
+                .unwrap_or_default();
+                TaskResult::DiskSettingsSnapshotLoaded { snapshot }
+            });
+        }
+        Effect::DiscoverMissions { agent_id } => {
+            tasks.spawn(async move {
+                let missions = tokio::task::spawn_blocking(
+                    xai_grok_tools::mission::discover_all_missions,
+                )
+                .await
+                .unwrap_or_default();
+                TaskResult::MissionsDiscovered { agent_id, missions }
+            });
+        }
         Effect::FetchChangelog => {
             tasks
                 .spawn(async move {

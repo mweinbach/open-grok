@@ -787,8 +787,10 @@ pub(super) fn dispatch_copy_session_id(app: &mut AppView, index: usize) -> Vec<E
                 .map(|e| e.id.clone())
         });
     if let Some(id) = id {
-        let delivery = crate::clipboard::copy_text_or_file(&id);
-        app.show_toast(delivery.toast_message().as_ref());
+        return vec![Effect::CopyTextToClipboard {
+            target: crate::app::actions::ClipboardCopyTarget::AppToast,
+            text: id,
+        }];
     }
     vec![]
 }

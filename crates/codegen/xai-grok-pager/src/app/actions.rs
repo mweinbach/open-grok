@@ -1317,6 +1317,8 @@ pub enum Action {
     JumpPickerSelect(EntryId),
     /// Close the picker and restore the stashed viewport.
     JumpDismiss,
+    /// Discover and list missions off the dispatch thread (`/mission list`).
+    ListMissions,
 }
 /// A server-authoritative queue row plus the version its removal is checked against.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -2998,6 +3000,69 @@ pub enum Effect {
         target: DoctorFixTarget,
         plan: Box<crate::diagnostics::FixPlan>,
     },
+    /// Write exported markdown conversation to a user-specified file off-thread.
+    ExportConversationToFile {
+        agent_id: AgentId,
+        path: std::path::PathBuf,
+        content: String,
+    },
+    /// Write copied assistant message text to a user-specified file off-thread.
+    WriteCopyFile {
+        agent_id: AgentId,
+        path: std::path::PathBuf,
+        text: String,
+        stats: String,
+    },
+    /// Copy text to the OS clipboard (with backup-file fallback) off-thread.
+    CopyTextToClipboard {
+        target: ClipboardCopyTarget,
+        text: String,
+    },
+    /// Copy an OAuth URL to the OS clipboard off-thread.
+    CopyAuthUrlToClipboard {
+        url: String,
+    },
+    /// Write a markdown transcript temp file for `$PAGER` off-thread.
+    WriteTranscriptTempFile {
+        agent_id: AgentId,
+        content: String,
+    },
+    /// Write an input-log debug JSON dump under `$OPENGROK_HOME/logs` off-thread.
+    WriteInputLogDump {
+        agent_id: AgentId,
+        session_id: Option<String>,
+        entry_count: usize,
+        time_span_ms: u64,
+        timestamp: String,
+        json: String,
+    },
+    /// Emit the private wrap-host clipboard image request OSC on `stderr` off-thread.
+    RequestWrapHostClipboardImage {
+        target: ClipboardPasteTarget,
+        primary_hint_eligible: bool,
+        completion: ClipboardPasteCompletion,
+    },
+    /// Read a session `plan.md` file off-thread for `/view-plan`.
+    LoadPlanPreview {
+        agent_id: AgentId,
+        plan_path: std::path::PathBuf,
+    },
+    /// Hydrate shell-owned disk settings and stored provider API-key flags off-thread.
+    RefreshDiskSettingsSnapshot,
+    /// Discover local missions off-thread for `/mission list`.
+    DiscoverMissions {
+        agent_id: AgentId,
+    },
+}
+
+/// Destination surface that reports feedback after [`Effect::CopyTextToClipboard`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClipboardCopyTarget {
+    AgentToast { agent_id: AgentId },
+    AppToast,
+    MemoryModal { agent_id: AgentId },
+    AssistantMessage { agent_id: AgentId, stats: String },
+    ExportConversation { agent_id: AgentId, stats: String },
 }
 
 /// Wire params for `x.ai/session/rename`. Shared with the effect executor
@@ -4342,6 +4407,51 @@ pub enum TaskResult {
     DoctorFixApplied {
         target: DoctorFixTarget,
         result: Result<crate::diagnostics::FixOutcome, String>,
+    },
+    ConversationExported {
+        agent_id: AgentId,
+        path: std::path::PathBuf,
+        result: Result<(), String>,
+    },
+    CopyFileWritten {
+        agent_id: AgentId,
+        stats: String,
+        result: Result<std::path::PathBuf, String>,
+    },
+    TextCopiedToClipboard {
+        target: ClipboardCopyTarget,
+        delivery: crate::clipboard::CopyDelivery,
+    },
+    AuthUrlCopiedToClipboard {
+        delivery: crate::clipboard::ClipboardDelivery,
+    },
+    TranscriptTempFileWritten {
+        agent_id: AgentId,
+        result: Result<std::path::PathBuf, String>,
+    },
+    InputLogDumped {
+        agent_id: AgentId,
+        session_id: Option<String>,
+        entry_count: usize,
+        time_span_ms: u64,
+        result: Result<std::path::PathBuf, String>,
+    },
+    WrapHostClipboardImageRequested {
+        target: ClipboardPasteTarget,
+        primary_hint_eligible: bool,
+        completion: ClipboardPasteCompletion,
+        emitted: bool,
+    },
+    PlanPreviewLoaded {
+        agent_id: AgentId,
+        content: Option<String>,
+    },
+    DiskSettingsSnapshotLoaded {
+        snapshot: crate::app::dispatch::settings::disk_cache::DiskSettingsSnapshot,
+    },
+    MissionsDiscovered {
+        agent_id: AgentId,
+        missions: Vec<xai_grok_tools::mission::MissionSummary>,
     },
 }
 #[cfg(test)]

@@ -156,6 +156,7 @@ use crate::app::app_view::{ActiveView, AppView, AuthState};
 use crate::scrollback::types::DisplayMode;
 use crate::views::session_picker::CONTENT_EXPAND_OFFSET;
 use xai_grok_telemetry::session_ctx::log_event;
+#[cfg(test)]
 pub(super) fn dispatch_copy_auth_url(
     app: &mut AppView,
     copy: impl FnOnce(&str) -> crate::clipboard::ClipboardDelivery,
@@ -751,30 +752,17 @@ fn dispatch_inner(action: Action, app: &mut AppView) -> Vec<Effect> {
             }
             vec![]
         }
-        Action::CopyBlockContent => {
-            dispatch_copy_block_content(app);
-            vec![]
-        }
+        Action::CopyBlockContent => dispatch_copy_block_content(app),
         Action::CopyAssistantMessage { n, file_path } => {
-            dispatch_copy_assistant_message(app, n, file_path);
-            vec![]
+            dispatch_copy_assistant_message(app, n, file_path)
         }
-        Action::ExportConversation { file_path } => {
-            dispatch_export_conversation(app, file_path);
-            vec![]
-        }
-        Action::OpenTranscriptPager => {
-            dispatch_open_transcript_pager(app);
-            vec![]
-        }
+        Action::ExportConversation { file_path } => dispatch_export_conversation(app, file_path),
+        Action::OpenTranscriptPager => dispatch_open_transcript_pager(app),
         Action::MinimalExpandLast => {
             app.minimal_expand_last();
             vec![]
         }
-        Action::CopyBlockMeta => {
-            dispatch_copy_block_meta(app);
-            vec![]
-        }
+        Action::CopyBlockMeta => dispatch_copy_block_meta(app),
         Action::OpenBlockViewer => {
             let mut group_toggled = false;
             with_scrollback(app, |s| group_toggled = s.toggle_group_expansion());
@@ -1600,7 +1588,14 @@ fn dispatch_inner(action: Action, app: &mut AppView) -> Vec<Effect> {
         Action::CancelLogin => dispatch_cancel_login(app),
         Action::SubmitAuthCode(code) => dispatch_submit_auth_code(app, code),
         Action::CopyAuthUrl => {
-            dispatch_copy_auth_url(app, crate::clipboard::SystemClipboard::try_set)
+            let AuthState::Authenticating {
+                auth_url: Some(url),
+                ..
+            } = &app.auth_state
+            else {
+                return vec![];
+            };
+            vec![Effect::CopyAuthUrlToClipboard { url: url.clone() }]
         }
         Action::ShowRawAuthUrl => {
             app.auth_show_raw_url = true;
@@ -1766,14 +1761,12 @@ fn dispatch_inner(action: Action, app: &mut AppView) -> Vec<Effect> {
             vec![]
         }
         Action::MemoryCopy { text } => {
-            let delivery = crate::clipboard::copy_text_or_file(&text);
-            with_active_agent(app, |agent| {
-                if let Some(crate::views::modal::ActiveModal::MemoryBrowser { state }) =
-                    agent.active_modal.as_mut()
-                {
-                    state.report_copy(&delivery);
-                }
-            });
+            if let ActiveView::Agent(id) = app.active_view {
+                return vec![Effect::CopyTextToClipboard {
+                    target: crate::app::actions::ClipboardCopyTarget::MemoryModal { agent_id: id },
+                    text,
+                }];
+            }
             vec![]
         }
         Action::OpenGboom => dispatch_open_gboom(app),
@@ -1947,6 +1940,13 @@ fn dispatch_inner(action: Action, app: &mut AppView) -> Vec<Effect> {
         Action::JumpShowPicker => dispatch_jump_show_picker(app),
         Action::JumpPickerSelect(entry_id) => dispatch_jump_picker_select(app, entry_id),
         Action::JumpDismiss => dispatch_jump_dismiss(app),
+        Action::ListMissions => {
+            if let ActiveView::Agent(id) = app.active_view {
+                vec![Effect::DiscoverMissions { agent_id: id }]
+            } else {
+                vec![]
+            }
+        }
     };
     restore_stash_where_the_draft_was_consumed(app);
     app.reconcile_foreign_resume_launch();

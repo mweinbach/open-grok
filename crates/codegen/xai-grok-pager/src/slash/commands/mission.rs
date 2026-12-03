@@ -150,13 +150,13 @@ fn format_short_working_dir(wd: &str) -> String {
     }
 }
 
-fn format_mission_list(missions: &[xai_grok_tools::mission::MissionSummary]) -> CommandResult {
+pub(crate) fn format_mission_list_text(
+    missions: &[xai_grok_tools::mission::MissionSummary],
+) -> String {
     if missions.is_empty() {
-        return CommandResult::Message(
-            "No missions found in Open Grok (`$OPENGROK_HOME/missions`) or Factory Droid (`~/.factory/missions`).\n\
+        return "No missions found in Open Grok (`$OPENGROK_HOME/missions`) or Factory Droid (`~/.factory/missions`).\n\
              Use `/mission new <title>` to propose a new mission."
-                .to_string(),
-        );
+            .to_string();
     }
 
     let mut out = String::from("### Discovered Missions\n\n");
@@ -179,12 +179,16 @@ fn format_mission_list(missions: &[xai_grok_tools::mission::MissionSummary]) -> 
     }
 
     out.push_str("\n*Tip: Run `/mission status <id>` to inspect or `/mission continue <id>` to resume an existing Droid or Open Grok mission.*");
-    CommandResult::Message(out)
+    out
+}
+
+#[cfg(test)]
+fn format_mission_list(missions: &[xai_grok_tools::mission::MissionSummary]) -> CommandResult {
+    CommandResult::Message(format_mission_list_text(missions))
 }
 
 fn handle_list() -> CommandResult {
-    let missions = discover_all_missions();
-    format_mission_list(&missions)
+    CommandResult::Action(crate::app::actions::Action::ListMissions)
 }
 
 fn handle_status(target: &str) -> CommandResult {
@@ -415,13 +419,10 @@ mod tests {
         let bundle = BundleState::default();
         let mut ctx = make_ctx(&models, &bundle);
         let res = cmd.run(&mut ctx, "list");
-        match res {
-            CommandResult::Message(msg) => {
-                // If droid missions exist on machine, lists them; otherwise shows helpful empty message
-                assert!(msg.contains("Missions") || msg.contains("No missions found"));
-            }
-            _ => panic!("Expected Message result"),
-        }
+        assert!(matches!(
+            res,
+            CommandResult::Action(crate::app::actions::Action::ListMissions)
+        ));
     }
 
     #[test]

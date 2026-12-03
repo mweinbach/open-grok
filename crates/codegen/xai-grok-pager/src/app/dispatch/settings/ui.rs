@@ -38,8 +38,7 @@ pub(in crate::app::dispatch) fn kimi_code_api_key_status() -> crate::settings::S
 pub(in crate::app::dispatch) fn fireworks_api_key_status() -> crate::settings::SecretStatus {
     if xai_grok_shell::fireworks_models::environment_api_key_is_configured() {
         crate::settings::SecretStatus::EnvironmentOverride
-    } else if xai_grok_shell::auth::provider_api_key_is_configured(
-        &xai_grok_tools::util::grok_home::grok_home(),
+    } else if super::disk_cache::cached_provider_api_key_stored(
         xai_grok_shell::sampling::types::ModelProvider::Fireworks,
     ) {
         crate::settings::SecretStatus::Stored
@@ -51,8 +50,7 @@ pub(in crate::app::dispatch) fn fireworks_api_key_status() -> crate::settings::S
 pub(in crate::app::dispatch) fn wafer_api_key_status() -> crate::settings::SecretStatus {
     if xai_grok_shell::wafer_models::environment_api_key_is_configured() {
         crate::settings::SecretStatus::EnvironmentOverride
-    } else if xai_grok_shell::auth::provider_api_key_is_configured(
-        &xai_grok_tools::util::grok_home::grok_home(),
+    } else if super::disk_cache::cached_provider_api_key_stored(
         xai_grok_shell::sampling::types::ModelProvider::Wafer,
     ) {
         crate::settings::SecretStatus::Stored
@@ -64,8 +62,7 @@ pub(in crate::app::dispatch) fn wafer_api_key_status() -> crate::settings::Secre
 pub(in crate::app::dispatch) fn zai_api_key_status() -> crate::settings::SecretStatus {
     if xai_grok_shell::zai_models::environment_api_key_is_configured() {
         crate::settings::SecretStatus::EnvironmentOverride
-    } else if xai_grok_shell::auth::provider_api_key_is_configured(
-        &xai_grok_tools::util::grok_home::grok_home(),
+    } else if super::disk_cache::cached_provider_api_key_stored(
         xai_grok_shell::sampling::types::ModelProvider::Zai,
     ) {
         crate::settings::SecretStatus::Stored
@@ -77,8 +74,7 @@ pub(in crate::app::dispatch) fn zai_api_key_status() -> crate::settings::SecretS
 pub(in crate::app::dispatch) fn runinfra_api_key_status() -> crate::settings::SecretStatus {
     if xai_grok_shell::runinfra_models::environment_api_key_is_configured() {
         crate::settings::SecretStatus::EnvironmentOverride
-    } else if xai_grok_shell::auth::provider_api_key_is_configured(
-        &xai_grok_tools::util::grok_home::grok_home(),
+    } else if super::disk_cache::cached_provider_api_key_stored(
         xai_grok_shell::sampling::types::ModelProvider::Runinfra,
     ) {
         crate::settings::SecretStatus::Stored
@@ -90,8 +86,7 @@ pub(in crate::app::dispatch) fn runinfra_api_key_status() -> crate::settings::Se
 pub(in crate::app::dispatch) fn gemini_api_key_status() -> crate::settings::SecretStatus {
     if xai_grok_shell::gemini_models::environment_api_key_is_configured() {
         crate::settings::SecretStatus::EnvironmentOverride
-    } else if xai_grok_shell::auth::provider_api_key_is_configured(
-        &xai_grok_tools::util::grok_home::grok_home(),
+    } else if super::disk_cache::cached_provider_api_key_stored(
         xai_grok_shell::sampling::types::ModelProvider::Gemini,
     ) {
         crate::settings::SecretStatus::Stored
@@ -101,13 +96,7 @@ pub(in crate::app::dispatch) fn gemini_api_key_status() -> crate::settings::Secr
 }
 
 pub(in crate::app::dispatch) fn perplexity_api_key_status() -> crate::settings::SecretStatus {
-    if xai_grok_shell::auth::perplexity_api_key_is_configured(
-        &xai_grok_tools::util::grok_home::grok_home(),
-    ) {
-        crate::settings::SecretStatus::Stored
-    } else {
-        crate::settings::SecretStatus::Missing
-    }
+    super::disk_cache::cached_perplexity_api_key_status()
 }
 
 fn kimi_api_key_status_for(
@@ -115,10 +104,7 @@ fn kimi_api_key_status_for(
 ) -> crate::settings::SecretStatus {
     if xai_grok_shell::kimi_models::environment_api_key_is_configured(endpoint) {
         crate::settings::SecretStatus::EnvironmentOverride
-    } else if xai_grok_shell::auth::kimi_api_key_is_configured(
-        &xai_grok_tools::util::grok_home::grok_home(),
-        endpoint,
-    ) {
+    } else if super::disk_cache::cached_kimi_api_key_stored(endpoint) {
         crate::settings::SecretStatus::Stored
     } else {
         crate::settings::SecretStatus::Missing
@@ -180,9 +166,9 @@ pub(crate) fn refresh_open_settings_modals(app: &mut AppView) {
     let perplexity_api_key_status = perplexity_api_key_status();
     let kimi_api_endpoint = app.kimi_api_endpoint.clone();
     let perplexity_web_search_enabled = app.perplexity_web_search_enabled;
-    let web_search_source = xai_grok_shell::util::config::load_web_search_source_sync();
-    let x_search_enabled = xai_grok_shell::util::config::load_x_search_config_sync().enabled;
-    let local_feature_flags = xai_grok_shell::util::config::load_local_feature_flags_sync();
+    let web_search_source = super::disk_cache::cached_web_search_source();
+    let x_search_enabled = super::disk_cache::cached_x_search_enabled();
+    let local_feature_flags = super::disk_cache::cached_local_feature_flags();
     for agent in app.agents.values_mut() {
         // Walk both `Settings` and `ResetSettingsConfirm` — the
         // confirm dialog embeds settings state that must stay fresh
@@ -482,8 +468,8 @@ pub(in crate::app::dispatch) fn dispatch_open_settings(
         custom_model_save: false,
         custom_provider_wizard: false,
         perplexity_web_search_enabled: app.perplexity_web_search_enabled,
-        web_search_source: xai_grok_shell::util::config::load_web_search_source_sync(),
-        x_search_enabled: xai_grok_shell::util::config::load_x_search_config_sync().enabled,
+        web_search_source: super::disk_cache::cached_web_search_source(),
+        x_search_enabled: super::disk_cache::cached_x_search_enabled(),
         perplexity_api_key_status: perplexity_api_key_status(),
         kimi_api_endpoint,
         coding_data_sharing_opt_out: coding_data_sharing_opt_out_from_app,
@@ -500,7 +486,7 @@ pub(in crate::app::dispatch) fn dispatch_open_settings(
         ask_user_question_timeout_enabled: ask_user_question_timeout_enabled_from_app,
         voice_stt_language: voice_stt_language_from_app,
         subagent_model_inheritance: subagent_model_inheritance_from_app,
-        local_feature_flags: xai_grok_shell::util::config::load_local_feature_flags_sync(),
+        local_feature_flags: super::disk_cache::cached_local_feature_flags(),
         scheduler_background_loops: agent
             .scheduler_background_loops
             .unwrap_or(scheduler_background_loops_seed),
@@ -520,6 +506,7 @@ pub(in crate::app::dispatch) fn dispatch_open_settings(
         }
     }
     agent.active_modal = Some(ActiveModal::Settings { state });
+    effects.push(Effect::RefreshDiskSettingsSnapshot);
     effects
 }
 
@@ -1330,8 +1317,8 @@ pub(crate) fn build_pager_snapshot(app: &AppView) -> crate::settings::PagerLocal
         custom_model_save: false,
         custom_provider_wizard: false,
         perplexity_web_search_enabled: app.perplexity_web_search_enabled,
-        web_search_source: xai_grok_shell::util::config::load_web_search_source_sync(),
-        x_search_enabled: xai_grok_shell::util::config::load_x_search_config_sync().enabled,
+        web_search_source: super::disk_cache::cached_web_search_source(),
+        x_search_enabled: super::disk_cache::cached_x_search_enabled(),
         perplexity_api_key_status: perplexity_api_key_status(),
         kimi_api_endpoint: app.kimi_api_endpoint.clone(),
         coding_data_sharing_opt_out: app.coding_data_retention_opt_out,
@@ -1347,7 +1334,7 @@ pub(crate) fn build_pager_snapshot(app: &AppView) -> crate::settings::PagerLocal
         ask_user_question_timeout_enabled: app.ask_user_question_timeout_enabled,
         voice_stt_language: app.voice_config.language.clone(),
         subagent_model_inheritance: app.subagent_model_inheritance,
-        local_feature_flags: xai_grok_shell::util::config::load_local_feature_flags_sync(),
+        local_feature_flags: super::disk_cache::cached_local_feature_flags(),
         scheduler_background_loops: agent_scheduler_background_loops(app),
     }
 }
@@ -1355,8 +1342,7 @@ pub(crate) fn build_pager_snapshot(app: &AppView) -> crate::settings::PagerLocal
 pub(in crate::app::dispatch) fn opencode_go_api_key_status() -> crate::settings::SecretStatus {
     if xai_grok_shell::opencode_go_models::environment_api_key_is_configured() {
         crate::settings::SecretStatus::EnvironmentOverride
-    } else if xai_grok_shell::auth::provider_api_key_is_configured(
-        &xai_grok_tools::util::grok_home::grok_home(),
+    } else if super::disk_cache::cached_provider_api_key_stored(
         xai_grok_shell::sampling::types::ModelProvider::OpenCodeGo,
     ) {
         crate::settings::SecretStatus::Stored
@@ -1368,8 +1354,7 @@ pub(in crate::app::dispatch) fn opencode_go_api_key_status() -> crate::settings:
 pub(in crate::app::dispatch) fn openrouter_api_key_status() -> crate::settings::SecretStatus {
     if xai_grok_shell::openrouter_models::environment_api_key_is_configured() {
         crate::settings::SecretStatus::EnvironmentOverride
-    } else if xai_grok_shell::auth::provider_api_key_is_configured(
-        &xai_grok_tools::util::grok_home::grok_home(),
+    } else if super::disk_cache::cached_provider_api_key_stored(
         xai_grok_shell::sampling::types::ModelProvider::OpenRouter,
     ) {
         crate::settings::SecretStatus::Stored
@@ -1381,8 +1366,7 @@ pub(in crate::app::dispatch) fn openrouter_api_key_status() -> crate::settings::
 pub(in crate::app::dispatch) fn deepseek_api_key_status() -> crate::settings::SecretStatus {
     if xai_grok_shell::deepseek_models::environment_api_key_is_configured() {
         crate::settings::SecretStatus::EnvironmentOverride
-    } else if xai_grok_shell::auth::provider_api_key_is_configured(
-        &xai_grok_tools::util::grok_home::grok_home(),
+    } else if super::disk_cache::cached_provider_api_key_stored(
         xai_grok_shell::sampling::types::ModelProvider::DeepSeek,
     ) {
         crate::settings::SecretStatus::Stored
@@ -1394,8 +1378,7 @@ pub(in crate::app::dispatch) fn deepseek_api_key_status() -> crate::settings::Se
 pub(in crate::app::dispatch) fn meta_api_key_status() -> crate::settings::SecretStatus {
     if xai_grok_shell::meta_models::environment_api_key_is_configured() {
         crate::settings::SecretStatus::EnvironmentOverride
-    } else if xai_grok_shell::auth::provider_api_key_is_configured(
-        &xai_grok_tools::util::grok_home::grok_home(),
+    } else if super::disk_cache::cached_provider_api_key_stored(
         xai_grok_shell::sampling::types::ModelProvider::Meta,
     ) {
         crate::settings::SecretStatus::Stored
@@ -1798,9 +1781,6 @@ pub(in crate::app::dispatch) fn apply_setting_rollback(
     use crate::settings::SettingValue;
     let mut companion_effects: Vec<Effect> = Vec::new();
     match (key, rollback_value) {
-        // Web-search source and X search hold no in-memory pager state — the
-        // modal reads them fresh from disk at snapshot time, so rolling back
-        // is just a modal refresh (done unconditionally below).
         (
             "toolset.web_search_source.xai"
             | "toolset.web_search_source.codex"
@@ -1810,10 +1790,30 @@ pub(in crate::app::dispatch) fn apply_setting_rollback(
             | "toolset.web_search_source.deepseek"
             | "toolset.web_search_source.opencode_go"
             | "toolset.web_search_source.openrouter",
-            SettingValue::Enum(_),
-        )
-        | ("toolset.x_search.enabled", SettingValue::Bool(_)) => {}
+            SettingValue::Enum(s),
+        ) => {
+            use xai_grok_shell::tools::config::{WebSearchSource, WebSearchSourceTarget};
+            let target = match key {
+                "toolset.web_search_source.xai" => WebSearchSourceTarget::Xai,
+                "toolset.web_search_source.codex" => WebSearchSourceTarget::Codex,
+                "toolset.web_search_source.kimi_platform" => WebSearchSourceTarget::KimiPlatform,
+                "toolset.web_search_source.kimi_code" => WebSearchSourceTarget::KimiCode,
+                "toolset.web_search_source.fireworks" => WebSearchSourceTarget::Fireworks,
+                "toolset.web_search_source.deepseek" => WebSearchSourceTarget::DeepSeek,
+                "toolset.web_search_source.opencode_go" => WebSearchSourceTarget::OpenCodeGo,
+                "toolset.web_search_source.openrouter" => WebSearchSourceTarget::OpenRouter,
+                _ => WebSearchSourceTarget::KimiCode,
+            };
+            super::disk_cache::set_cached_web_search_source(
+                target,
+                WebSearchSource::from_str_opt(s),
+            );
+        }
+        ("toolset.x_search.enabled", SettingValue::Bool(enabled)) => {
+            super::disk_cache::set_cached_x_search_enabled(*enabled);
+        }
         (key, SettingValue::Bool(value)) if crate::settings::is_local_feature_flag(key) => {
+            super::disk_cache::set_cached_local_feature_flag(key, *value);
             update_open_settings_local_feature_flag(app, key, *value);
         }
         ("compact_mode", SettingValue::Bool(b)) => set_compact_mode_inner(app, *b),

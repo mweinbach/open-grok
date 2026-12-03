@@ -720,9 +720,8 @@ pub(super) fn dispatch_send_prompt_inner(
                     custom_model_save: false,
                     custom_provider_wizard: false,
                     perplexity_web_search_enabled: app.perplexity_web_search_enabled,
-                    web_search_source: xai_grok_shell::util::config::load_web_search_source_sync(),
-                    x_search_enabled: xai_grok_shell::util::config::load_x_search_config_sync()
-                        .enabled,
+                    web_search_source: super::settings::disk_cache::cached_web_search_source(),
+                    x_search_enabled: super::settings::disk_cache::cached_x_search_enabled(),
                     perplexity_api_key_status:
                         crate::app::dispatch::settings::ui::perplexity_api_key_status(),
                     kimi_api_endpoint: app.kimi_api_endpoint.clone(),
@@ -745,8 +744,7 @@ pub(super) fn dispatch_send_prompt_inner(
                     scheduler_background_loops: agent
                         .scheduler_background_loops
                         .unwrap_or(scheduler_background_loops_seed),
-                    local_feature_flags:
-                        xai_grok_shell::util::config::load_local_feature_flags_sync(),
+                    local_feature_flags: super::settings::disk_cache::cached_local_feature_flags(),
                 },
             };
 
