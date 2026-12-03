@@ -4,9 +4,13 @@ use std::time::Duration;
 
 use notify::{RecursiveMode, Watcher};
 use notify_debouncer_mini::{DebounceEventResult, Debouncer, new_debouncer_opt};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
 const DEFAULT_DEBOUNCE: Duration = Duration::from_millis(1000);
+
+/// Attach time past which a backgrounded skills watcher start is worth a
+/// warning: healthy attaches finish in single-digit milliseconds.
+const SLOW_SKILLS_ATTACH_WARN_MS: u64 = 1000;
 
 /// A [`notify::Watcher`] that drops `EventKind::Access` before it reaches the
 /// debouncer, breaking the MCP/skills reload storm.
@@ -771,6 +775,9 @@ impl ProjectDiscoveryWatcher {
     }
 }
 
+/// A started [`SkillsFileWatcher`] and the stream of changes it classifies.
+pub type StartedSkillsWatcher = (SkillsFileWatcher, mpsc::UnboundedReceiver<DiscoveryChange>);
+
 /// Watches skill/command/workflow discovery dirs and classifies disk changes.
 pub struct SkillsFileWatcher {
     debouncer: Debouncer<AccessFilteredWatcher>,
@@ -788,7 +795,7 @@ impl SkillsFileWatcher {
         cwd: Option<&Path>,
         monorepo_user_dir: Option<&Path>,
         config_paths: &[String],
-    ) -> Option<(Self, mpsc::UnboundedReceiver<DiscoveryChange>)> {
+    ) -> Option<StartedSkillsWatcher> {
         let grok_home = xai_grok_tools::util::grok_home::grok_home();
         // Watch the full superset of vendor dirs (all-on compat). This watcher
         // is leader-global (no per-session compat resolved here); the actual
@@ -804,6 +811,55 @@ impl SkillsFileWatcher {
         );
         let project_root = cwd.map(crate::session::workflow::registry::project_root);
         Self::start_with_dirs(&dirs_to_watch, &grok_home, project_root.as_deref())
+    }
+
+    /// [`Self::start`] on a dedicated thread, for callers that must not block.
+    ///
+    /// Attaching watches is synchronous and its cost belongs to the OS: on
+    /// macOS every `watch()` restarts the FSEvents stream and waits on
+    /// `fseventsd`, which takes seconds per directory when the daemon is
+    /// saturated by another process. An ACP worker that attaches inline cannot
+    /// answer `initialize` until every watch is in, so the client sits on a
+    /// blank screen until its connect timeout. Await the receiver from a task
+    /// instead.
+    ///
+    /// Resolves to `None` when nothing could be watched, and to a closed
+    /// channel when the thread could not be spawned. Dropping the receiver
+    /// discards the watcher once it finishes attaching. Sessions created before
+    /// the receiver resolves scanned the disk without a watch in place, so
+    /// reload them once on resolve.
+    pub fn start_in_background(
+        cwd: Option<PathBuf>,
+        monorepo_user_dir: Option<PathBuf>,
+        config_paths: Vec<String>,
+    ) -> oneshot::Receiver<Option<StartedSkillsWatcher>> {
+        Self::start_on_thread(move || {
+            Self::start(cwd.as_deref(), monorepo_user_dir.as_deref(), &config_paths)
+        })
+    }
+
+    fn start_on_thread(
+        start: impl FnOnce() -> Option<StartedSkillsWatcher> + Send + 'static,
+    ) -> oneshot::Receiver<Option<StartedSkillsWatcher>> {
+        let (tx, rx) = oneshot::channel();
+        let spawned = std::thread::Builder::new()
+            .name("skills-watcher-start".into())
+            .spawn(move || {
+                let attach_started = std::time::Instant::now();
+                let started = start();
+                let attach_ms = attach_started.elapsed().as_millis() as u64;
+                if attach_ms >= SLOW_SKILLS_ATTACH_WARN_MS {
+                    tracing::warn!(
+                        attach_ms,
+                        "skills file watcher was slow to attach; the OS file-event service may be overloaded"
+                    );
+                }
+                let _ = tx.send(started);
+            });
+        if let Err(error) = spawned {
+            tracing::warn!(%error, "failed to spawn skills watcher thread; skill hot-reload disabled");
+        }
+        rx
     }
 
     /// Start with explicit discovery roots (benches and isolated tests).
@@ -1093,6 +1149,61 @@ mod tests {
             expected.extend(vendor_skill_refresh_dirs(&root));
         }
         expected
+    }
+
+    /// A watch backend that is slow to attach must not hold up the caller:
+    /// the embedded ACP worker answers `initialize` on the thread that asks.
+    #[tokio::test]
+    async fn start_on_thread_returns_before_a_slow_attach_finishes() {
+        let tmp = TempDir::new().unwrap();
+        let project = tmp.path().to_path_buf();
+        let grok_home = project.join("home-grok");
+        fs::create_dir_all(&grok_home).unwrap();
+
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let mut started = SkillsFileWatcher::start_on_thread(move || {
+            // Stands in for an attach stuck on the OS file-event service.
+            release_rx.recv().ok()?;
+            SkillsFileWatcher::start_with_dirs(&[], &grok_home, Some(&project))
+        });
+
+        assert!(
+            matches!(started.try_recv(), Err(oneshot::error::TryRecvError::Empty)),
+            "caller must get control back while the attach is still blocked"
+        );
+
+        release_tx.send(()).unwrap();
+        let (watcher, _rx) = tokio::time::timeout(Duration::from_secs(10), started)
+            .await
+            .expect("attach must resolve once unblocked")
+            .expect("start thread must report its result")
+            .expect("parent-only watch must start");
+        assert!(path_set_contains(&watcher.refreshed_dirs, tmp.path()));
+    }
+
+    /// A caller that goes away mid-attach (shutdown) must not wedge or panic
+    /// the start thread; a start that watches nothing resolves to `None`.
+    #[tokio::test]
+    async fn start_on_thread_reports_none_and_tolerates_dropped_receiver() {
+        let nothing = SkillsFileWatcher::start_on_thread(|| None);
+        assert!(
+            tokio::time::timeout(Duration::from_secs(10), nothing)
+                .await
+                .expect("start thread must resolve")
+                .expect("start thread must report its result")
+                .is_none()
+        );
+
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        drop(SkillsFileWatcher::start_on_thread(move || {
+            let _done = done_tx;
+            None
+        }));
+        // Disconnects when the thread has run the closure to completion.
+        assert!(
+            done_rx.recv_timeout(Duration::from_secs(10)).is_err(),
+            "start thread must finish after its receiver is dropped"
+        );
     }
 
     /// Parent-only plan (empty dirs_to_watch) must still start so mid-session

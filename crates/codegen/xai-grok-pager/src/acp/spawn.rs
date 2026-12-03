@@ -279,41 +279,18 @@ async fn spawn_agent_thread_direct(
                     AcpGatewayReceiver::new(channel.rx, agent_rc.clone()).with_tracing(true);
                 tokio::task::spawn_local(gw_rx.run());
 
-                let _skills_watcher = {
-                    let cwd = std::env::current_dir().unwrap_or_default();
-                    let workspace_user_dir =
-                        xai_grok_agent::prompt::workspace_user::optional_workspace_user_dir();
-                    xai_grok_shell::config::watcher::SkillsFileWatcher::start(
-                        Some(cwd.as_path()),
-                        workspace_user_dir.as_deref(),
-                        &skills_paths,
-                    )
-                    .map(|(mut watcher, mut skills_rx)| {
-                        let agent = agent_rc.clone();
-                        tokio::task::spawn_local(async move {
-                            while let Some(change) = skills_rx.recv().await {
-                                let created_discovery_dir = watcher.refresh_new_discovery_dirs();
-                                match change {
-                                    xai_grok_shell::config::watcher::DiscoveryChange::Skills => {
-                                        tracing::info!(
-                                            "skill directory changed on disk; reloading skills for all sessions"
-                                        );
-                                        agent.reload_skills_all_sessions();
-                                        if created_discovery_dir {
-                                            agent.advertise_commands_all_sessions();
-                                        }
-                                    }
-                                    xai_grok_shell::config::watcher::DiscoveryChange::Workflows => {
-                                        tracing::info!(
-                                            "workflow directory changed on disk; re-advertising commands for all sessions"
-                                        );
-                                        agent.advertise_commands_all_sessions();
-                                    }
-                                }
-                            }
-                        })
-                    })
-                };
+                // Off this thread: attaching watches blocks on the OS file-event
+                // service, and nothing here may delay the gateway's `initialize`.
+                let skills_watcher_start =
+                    xai_grok_shell::config::watcher::SkillsFileWatcher::start_in_background(
+                        Some(std::env::current_dir().unwrap_or_default()),
+                        xai_grok_agent::prompt::workspace_user::optional_workspace_user_dir(),
+                        skills_paths,
+                    );
+                let _skills_watcher = tokio::task::spawn_local(run_skills_watcher(
+                    agent_rc.clone(),
+                    skills_watcher_start,
+                ));
                 tokio::task::yield_now().await;
 
                 // Keep running until cancelled, then flush every live session
@@ -331,6 +308,47 @@ async fn spawn_agent_thread_direct(
             drop(keepalive);
             result
         })?)
+}
+
+/// Reload skills and re-advertise commands for every session as discovery
+/// dirs change on disk, once the backgrounded watcher has attached.
+async fn run_skills_watcher(
+    agent: Rc<MvpAgent>,
+    started: tokio::sync::oneshot::Receiver<
+        Option<xai_grok_shell::config::watcher::StartedSkillsWatcher>,
+    >,
+) {
+    use xai_grok_shell::config::watcher::DiscoveryChange;
+
+    let Ok(Some((mut watcher, mut skills_rx))) = started.await else {
+        return;
+    };
+    // A session created while the watches were still attaching scanned the disk
+    // with nothing watching it. Both calls are no-ops when no session exists
+    // yet, which is the usual case: a healthy attach takes milliseconds.
+    agent.reload_skills_all_sessions();
+    agent.advertise_commands_all_sessions();
+
+    while let Some(change) = skills_rx.recv().await {
+        let created_discovery_dir = watcher.refresh_new_discovery_dirs();
+        match change {
+            DiscoveryChange::Skills => {
+                tracing::info!(
+                    "skill directory changed on disk; reloading skills for all sessions"
+                );
+                agent.reload_skills_all_sessions();
+                if created_discovery_dir {
+                    agent.advertise_commands_all_sessions();
+                }
+            }
+            DiscoveryChange::Workflows => {
+                tracing::info!(
+                    "workflow directory changed on disk; re-advertising commands for all sessions"
+                );
+                agent.advertise_commands_all_sessions();
+            }
+        }
+    }
 }
 
 #[cfg(test)]
