@@ -70,6 +70,11 @@ const DISABLE_ORDER: &[(u32, &[u8])] = &[
     (FOCUS_1004, b"\x1b[?1004l"),
 ];
 
+/// Maximum kitty keyboard stack depth tracked and restored by `ModeTracker`.
+/// Prevents unbounded memory/output amplification or `u32` wraparound if a
+/// wrapped program emits excessive `CSI > ... u` pushes.
+pub(crate) const MAX_KITTY_DEPTH: u32 = 64;
+
 /// Bit for a tracked DECSET/DECRST parameter; `None` for untracked modes.
 fn mode_bit(mode: u32) -> Option<u32> {
     Some(match mode {
@@ -154,9 +159,15 @@ impl ModeTracker {
                 }
             }
             b'u' => match body.first() {
-                // Kitty keyboard push: `CSI > flags u`.
+                // Kitty keyboard push: `CSI > flags u`. Saturate at
+                // `MAX_KITTY_DEPTH` so runaway output cannot wrap `u32` or
+                // amplify teardown bytes unboundedly.
                 Some(b'>') => {
-                    self.kitty_depth.fetch_add(1, Ordering::SeqCst);
+                    let _ =
+                        self.kitty_depth
+                            .try_update(Ordering::SeqCst, Ordering::SeqCst, |depth| {
+                                Some(depth.saturating_add(1).min(MAX_KITTY_DEPTH))
+                            });
                 }
                 // Kitty keyboard pop: `CSI < n u`, n defaulting to 1. The
                 // depth floors at zero so a child popping an entry it never
@@ -167,11 +178,11 @@ impl ModeTracker {
                     // entry for `<0u`, and over-counting depth here risks the
                     // destructive extra pop at exit.
                     let n = parse_decimal(&body[1..]).filter(|&n| n > 0).unwrap_or(1);
-                    let _ = self.kitty_depth.fetch_update(
-                        Ordering::SeqCst,
-                        Ordering::SeqCst,
-                        |depth| Some(depth.saturating_sub(n)),
-                    );
+                    let _ =
+                        self.kitty_depth
+                            .try_update(Ordering::SeqCst, Ordering::SeqCst, |depth| {
+                                Some(depth.saturating_sub(n))
+                            });
                 }
                 // `CSI u` restores the cursor, `CSI ? u` queries, and
                 // `CSI = .. u` sets flags without pushing — none are stack
@@ -245,9 +256,9 @@ pub(crate) fn restore_bytes(snapshot: ModeSnapshot) -> Vec<u8> {
             out.extend_from_slice(seq);
         }
     }
-    // One pop per net push: unwinds the child's stack entries exactly and
-    // leaves any enclosing context's entries alone.
-    for _ in 0..snapshot.kitty_depth {
+    // One pop per net push (bounded by MAX_KITTY_DEPTH): unwinds the child's
+    // stack entries and leaves any enclosing context's entries alone.
+    for _ in 0..snapshot.kitty_depth.min(MAX_KITTY_DEPTH) {
         out.extend_from_slice(b"\x1b[<u");
     }
     if snapshot.modes & ALT_1047 != 0 {
@@ -258,6 +269,43 @@ pub(crate) fn restore_bytes(snapshot: ModeSnapshot) -> Vec<u8> {
     }
     if snapshot.modes & ALT_1049 != 0 {
         out.extend_from_slice(b"\x1b[?1049l");
+    }
+    out
+}
+
+/// Re-enable sequences corresponding to a snapshot disabled on `SIGTSTP`,
+/// emitted when `open-grok wrap` resumes on `SIGCONT`.
+///
+/// Order mirrors [`restore_bytes`] in reverse: enter alt-screen first so
+/// subsequent kitty pushes land on the alt-screen stack, then re-enable mouse,
+/// paste, focus, hide cursor, and re-push kitty depth.
+#[cfg(unix)]
+pub(crate) fn reenable_bytes(snapshot: ModeSnapshot) -> Vec<u8> {
+    let mut out = Vec::new();
+    if snapshot.modes & ALT_1049 != 0 {
+        out.extend_from_slice(b"\x1b[?1049h");
+    }
+    if snapshot.modes & ALT_47 != 0 {
+        out.extend_from_slice(b"\x1b[?47h");
+    }
+    if snapshot.modes & ALT_1047 != 0 {
+        out.extend_from_slice(b"\x1b[?1047h");
+    }
+    for &(bit, seq) in DISABLE_ORDER {
+        if snapshot.modes & bit != 0 {
+            // Each entry in DISABLE_ORDER ends in `l`; swap to `h` to re-enable.
+            let mut enable = seq.to_vec();
+            if let Some(last) = enable.last_mut() {
+                *last = b'h';
+            }
+            out.extend_from_slice(&enable);
+        }
+    }
+    for _ in 0..snapshot.kitty_depth.min(MAX_KITTY_DEPTH) {
+        out.extend_from_slice(b"\x1b[>1u");
+    }
+    if snapshot.modes & CURSOR_HIDDEN != 0 {
+        out.extend_from_slice(b"\x1b[?25l");
     }
     out
 }
@@ -385,6 +433,23 @@ mod tests {
     #[test]
     fn kitty_query_and_set_forms_do_not_push() {
         assert!(restore_for(&[b"\x1b[?u", b"\x1b[=5;1u", b"\x1b[u"]).is_empty());
+    }
+
+    #[test]
+    fn kitty_depth_saturates_at_max_and_bounds_restore_bytes() {
+        let tracker = ModeTracker::new();
+        for _ in 0..10_000 {
+            tracker.observe_csi(b"\x1b[>1u");
+        }
+        let snap = tracker.snapshot();
+        assert_eq!(snap.kitty_depth, MAX_KITTY_DEPTH);
+        let out = restore_bytes(snap);
+        assert_eq!(out.len(), 4 * MAX_KITTY_DEPTH as usize);
+
+        // Popping MAX_KITTY_DEPTH entries unwinds back to zero cleanly.
+        tracker.observe_csi(format!("\x1b[<{MAX_KITTY_DEPTH}u").as_bytes());
+        assert_eq!(tracker.snapshot().kitty_depth, 0);
+        assert!(restore_bytes(tracker.snapshot()).is_empty());
     }
 
     #[test]

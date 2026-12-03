@@ -91,6 +91,17 @@ pub(crate) fn mark_restored() {
 }
 
 fn spawn_async_signal_task() {
+    #[cfg(unix)]
+    tokio::spawn(async {
+        use tokio::signal::unix::{SignalKind, signal};
+        let Ok(mut sigtstp) = signal(SignalKind::from_raw(libc::SIGTSTP)) else {
+            return;
+        };
+        while sigtstp.recv().await.is_some() {
+            handle_sigtstp_cycle();
+        }
+    });
+
     tokio::spawn(async {
         #[cfg(unix)]
         {
@@ -198,6 +209,30 @@ define_recv_optional_windows_signal!(
     recv_optional_ctrl_shutdown,
     tokio::signal::windows::CtrlShutdown
 );
+
+/// Restore cooked TTY modes before suspending on `SIGTSTP`, stop via default
+/// `SIGTSTP`, and re-enter raw + TUI modes (plus a `SIGWINCH` repaint trigger)
+/// when `SIGCONT` resumes the process.
+#[cfg(unix)]
+fn handle_sigtstp_cycle() {
+    if !TERMINAL_OWNED.load(Ordering::Acquire) || crate::app::terminal_restore::is_suspended() {
+        crate::signal_streams::stop_self_with_sigtstp();
+        return;
+    }
+    let mode = crate::app::current_screen_mode();
+    let snap = crate::app::terminal_restore::suspend_terminal_modes(mode);
+    let _ = crossterm::terminal::disable_raw_mode();
+
+    crate::signal_streams::stop_self_with_sigtstp();
+
+    if TERMINAL_OWNED.load(Ordering::Acquire) {
+        let _ = crossterm::terminal::enable_raw_mode();
+        crate::app::terminal_restore::resume_terminal_modes(&snap);
+        // Trigger a full repaint and size re-query in case the terminal was
+        // resized while the TUI was stopped.
+        unsafe { libc::raise(libc::SIGWINCH) };
+    }
+}
 
 /// Request the event loop's graceful quit when it is registered and the TUI
 /// still owns the terminal; otherwise hard-exit (agent mode, or a signal after

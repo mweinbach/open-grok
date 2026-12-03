@@ -91,7 +91,7 @@ use xai_grok_shell::util::config;
 /// Tracks the extra Kitty keyboard layer pushed while the `/gboom` game is
 /// open (see [`push_gboom_keyboard_flags`]). Kept separate from the base layer
 /// (`terminal::kitty_keyboard`) so teardown pops both, in LIFO order.
-static GBOOM_KEYBOARD_PUSHED: AtomicBool = AtomicBool::new(false);
+pub(super) static GBOOM_KEYBOARD_PUSHED: AtomicBool = AtomicBool::new(false);
 /// While the `/gboom` game owns input, additionally request
 /// `REPORT_ALL_KEYS_AS_ESCAPE_CODES` so plain letter keys (WASD) emit
 /// release events — required to track several keys held at once. No-op
@@ -1432,7 +1432,12 @@ fn init_terminal(
     cursor_blink: Option<bool>,
 ) -> io::Result<TerminalInit> {
     xai_crash_handler::enable_terminal_escape_restore();
+    // Start with Inline until alt-screen is actually about to be entered, and
+    // install the panic hook immediately after entering raw mode so any early
+    // startup panic under `panic = "abort"` still tears down cleanly.
+    set_current_screen_mode(ScreenMode::Inline);
     terminal::enable_raw_mode()?;
+    set_panic_hook();
     #[cfg(windows)]
     configure_windows_console();
     let want_minimal = mode.is_minimal();
@@ -1452,6 +1457,9 @@ fn init_terminal(
                 )
             })?;
         }
+        // Update CURRENT_SCREEN_MODE strictly BEFORE entering alt-screen so
+        // any panic during or after `EnterAlternateScreen` leaves alt-screen.
+        set_current_screen_mode(mode);
         if mode.is_fullscreen() {
             xai_grok_shell::util::with_locked_stderr(|stderr| {
                 execute!(stderr, EnterAlternateScreen)
@@ -1491,7 +1499,6 @@ fn init_terminal(
             io::Result::Ok(())
         })?;
         MOUSE_CAPTURE_ENABLED.store(!want_minimal, Ordering::Release);
-        set_panic_hook();
         signal_handler::install(mode);
         let drain_timeout = if want_minimal && clear_main_screen {
             std::time::Duration::from_millis(10)
@@ -1531,7 +1538,7 @@ fn init_terminal(
                 "kitty keyboard protocol pushed"
             );
         }
-        crate::terminal::set_pushed_kitty_flags(flags);
+        terminal_restore::record_kitty_pushed(mode.is_fullscreen(), flags);
         if mode.is_fullscreen() {
             let backend = CrosstermBackend::new(
                 crate::render::draw::TermWriter::new(frame_tx, writer_sync)
@@ -1613,11 +1620,13 @@ fn init_terminal(
         }
     })()
     .inspect_err(|_| {
-        emit_terminal_teardown_sequences(mode, None);
+        emit_terminal_teardown_sequences(current_screen_mode(), None);
         let _ = terminal::disable_raw_mode();
+        set_current_screen_mode(ScreenMode::Inline);
         signal_handler::mark_restored();
         xai_crash_handler::disable_terminal_escape_restore();
     })?;
+    set_current_screen_mode(screen_mode);
     Ok(TerminalInit {
         terminal,
         screen_mode,

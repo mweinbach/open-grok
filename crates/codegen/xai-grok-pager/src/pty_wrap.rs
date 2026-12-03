@@ -110,17 +110,27 @@ pub(crate) fn run_wrapped_command(program: &str, args: &[String]) -> Result<i32>
     let child_reaped = Arc::new(std::sync::atomic::AtomicBool::new(false));
     #[cfg(unix)]
     {
-        use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
+        use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM, SIGTSTP};
         let child_pid = child.process_id();
-        let tracker = Arc::clone(&tracker);
-        let child_reaped = Arc::clone(&child_reaped);
+        let tracker_term = Arc::clone(&tracker);
+        let child_reaped_term = Arc::clone(&child_reaped);
         match signal_hook::iterator::Signals::new([SIGHUP, SIGINT, SIGTERM]) {
             Ok(signals) => {
                 std::thread::spawn(move || {
-                    terminate_signal_loop(signals, tracker, child_pid, child_reaped)
+                    terminate_signal_loop(signals, tracker_term, child_pid, child_reaped_term)
                 });
             }
             Err(e) => tracing::debug!("failed to install wrap termination handler: {e}"),
+        }
+        let tracker_tstp = Arc::clone(&tracker);
+        let child_reaped_tstp = Arc::clone(&child_reaped);
+        match signal_hook::iterator::Signals::new([SIGTSTP]) {
+            Ok(signals) => {
+                std::thread::spawn(move || {
+                    tstp_signal_loop(signals, tracker_tstp, child_pid, child_reaped_tstp)
+                });
+            }
+            Err(e) => tracing::debug!("failed to install wrap SIGTSTP handler: {e}"),
         }
     }
 
@@ -401,6 +411,59 @@ fn terminate_signal_loop(
         }
         restore_terminal(&tracker);
         std::process::exit(128 + signal);
+    }
+}
+
+/// Handle job-control suspend (`SIGTSTP`) and resume (`SIGCONT`) for
+/// `open-grok wrap`: restore the outer terminal to cooked mode (emitting
+/// resets for all currently latched DEC/kitty modes without consuming the
+/// one-shot exit restore gate), forward `SIGTSTP` to the wrapped child, stop
+/// cleanly via default `SIGTSTP`, and re-enter raw + latched modes on `SIGCONT`.
+#[cfg(unix)]
+fn tstp_signal_loop(
+    mut signals: signal_hook::iterator::Signals,
+    tracker: Arc<ModeTracker>,
+    child_pid: Option<u32>,
+    child_reaped: Arc<std::sync::atomic::AtomicBool>,
+) {
+    use std::io::IsTerminal;
+
+    for _ in signals.forever() {
+        if tracker.restore_done() {
+            crate::signal_streams::stop_self_with_sigtstp();
+            continue;
+        }
+        let snap = tracker.snapshot();
+        let reset_bytes = crate::wrap_restore::restore_bytes(snap);
+        if !reset_bytes.is_empty() && std::io::stdout().is_terminal() {
+            write_stdout_unlocked(&reset_bytes);
+        }
+        let _ = crossterm::terminal::disable_raw_mode();
+
+        if let Some(pid) = child_pid
+            && !child_reaped.load(std::sync::atomic::Ordering::SeqCst)
+        {
+            unsafe { libc::kill(pid as libc::pid_t, libc::SIGTSTP) };
+        }
+
+        // Stop ourselves with SIG_DFL; returns when SIGCONT resumes us.
+        crate::signal_streams::stop_self_with_sigtstp();
+
+        if !tracker.restore_done() {
+            let _ = crossterm::terminal::enable_raw_mode();
+            let reenable = crate::wrap_restore::reenable_bytes(snap);
+            if !reenable.is_empty() && std::io::stdout().is_terminal() {
+                write_stdout_unlocked(&reenable);
+            }
+            if let Some(pid) = child_pid
+                && !child_reaped.load(std::sync::atomic::Ordering::SeqCst)
+            {
+                unsafe {
+                    libc::kill(pid as libc::pid_t, libc::SIGCONT);
+                    libc::kill(pid as libc::pid_t, libc::SIGWINCH);
+                }
+            }
+        }
     }
 }
 

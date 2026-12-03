@@ -11,20 +11,243 @@
 
 use std::io::{self, Write};
 use std::panic;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crossterm::cursor::{self, SetCursorStyle};
 use crossterm::event;
 use crossterm::execute;
-use crossterm::terminal::{self, LeaveAlternateScreen};
+use crossterm::terminal::{self, EnterAlternateScreen, LeaveAlternateScreen};
 
 use crate::app::reader_thread::{READER_JOIN_GRACE, ReaderJoin, ReaderThread};
 use crate::app::teardown_fence::{TeardownFence, TeardownFenceReport};
 use crate::app::{
-    CURSOR_STYLE_FORCED, MOUSE_CAPTURE_ENABLED, ScreenMode, current_screen_mode,
-    pop_gboom_keyboard_flags, signal_handler,
+    CURSOR_STYLE_FORCED, GBOOM_KEYBOARD_PUSHED, MOUSE_CAPTURE_ENABLED, ScreenMode,
+    current_screen_mode, pop_gboom_keyboard_flags, signal_handler,
 };
 use crate::render::draw::{PagerTerminal, WriterThread};
+
+/// Per-screen Kitty keyboard stack occupancy. Terminals supporting the Kitty
+/// keyboard enhancement protocol maintain independent stacks for the main
+/// screen buffer and the alternate screen buffer, so switching screens in
+/// process must pop the old screen before switching and push onto the new
+/// screen after switching.
+static KITTY_MAIN_PUSHED: AtomicBool = AtomicBool::new(false);
+static KITTY_ALT_PUSHED: AtomicBool = AtomicBool::new(false);
+
+/// True while the TUI has temporarily yielded the terminal to `$EDITOR`/`$PAGER`
+/// or `SIGTSTP`, so a nested `SIGTSTP` does not double-suspend or corrupt the
+/// child's terminal state.
+static TERMINAL_SUSPENDED: AtomicBool = AtomicBool::new(false);
+
+pub(super) fn is_suspended() -> bool {
+    TERMINAL_SUSPENDED.load(Ordering::Acquire)
+}
+
+/// Record that Kitty keyboard enhancement flags were pushed on the active
+/// screen buffer during `init_terminal`.
+pub(super) fn record_kitty_pushed(is_fullscreen: bool, flags: event::KeyboardEnhancementFlags) {
+    crate::terminal::set_pushed_kitty_flags(flags);
+    let pushed = !flags.is_empty();
+    KITTY_MAIN_PUSHED.store(pushed && !is_fullscreen, Ordering::Release);
+    KITTY_ALT_PUSHED.store(pushed && is_fullscreen, Ordering::Release);
+}
+
+/// Pure wire writer for switching between main and alternate screens while
+/// keeping both per-screen Kitty keyboard stacks balanced.
+pub(super) fn write_screen_switch_kitty_and_alt<W: Write>(
+    writer: &mut W,
+    from_fullscreen: bool,
+    to_fullscreen: bool,
+    flags: event::KeyboardEnhancementFlags,
+    main_pushed: &AtomicBool,
+    alt_pushed: &AtomicBool,
+) -> io::Result<()> {
+    if from_fullscreen == to_fullscreen {
+        return Ok(());
+    }
+    if from_fullscreen {
+        // Alt -> Main: pop Alt Kitty stack BEFORE leaving alt-screen, then
+        // push onto Main Kitty stack AFTER arriving on main screen.
+        if alt_pushed.swap(false, Ordering::AcqRel) {
+            execute!(writer, event::PopKeyboardEnhancementFlags)?;
+        }
+        execute!(writer, LeaveAlternateScreen)?;
+        if !flags.is_empty() && !main_pushed.swap(true, Ordering::AcqRel) {
+            execute!(writer, event::PushKeyboardEnhancementFlags(flags))?;
+        }
+    } else {
+        // Main -> Alt: pop Main Kitty stack BEFORE entering alt-screen, then
+        // push onto Alt Kitty stack AFTER arriving on alt-screen.
+        if main_pushed.swap(false, Ordering::AcqRel) {
+            execute!(writer, event::PopKeyboardEnhancementFlags)?;
+        }
+        execute!(writer, EnterAlternateScreen)?;
+        if !flags.is_empty() && !alt_pushed.swap(true, Ordering::AcqRel) {
+            execute!(writer, event::PushKeyboardEnhancementFlags(flags))?;
+        }
+    }
+    Ok(())
+}
+
+/// Switch between main and alternate screens on the live TUI stderr while
+/// popping Kitty keyboard flags on the old screen and re-pushing them on the
+/// new screen.
+pub(super) fn switch_screen_with_kitty(from_fullscreen: bool, to_fullscreen: bool) {
+    if from_fullscreen == to_fullscreen {
+        return;
+    }
+    let flags = crate::terminal::pushed_kitty_flags();
+    // Backward compatibility: if flags were recorded via `set_pushed_kitty_flags`
+    // without `record_kitty_pushed`, seed the outgoing screen slot.
+    if !flags.is_empty()
+        && !KITTY_MAIN_PUSHED.load(Ordering::Acquire)
+        && !KITTY_ALT_PUSHED.load(Ordering::Acquire)
+    {
+        if from_fullscreen {
+            KITTY_ALT_PUSHED.store(true, Ordering::Release);
+        } else {
+            KITTY_MAIN_PUSHED.store(true, Ordering::Release);
+        }
+    }
+    xai_grok_shell::util::with_locked_stderr(|stderr| {
+        let _ = write_screen_switch_kitty_and_alt(
+            stderr,
+            from_fullscreen,
+            to_fullscreen,
+            flags,
+            &KITTY_MAIN_PUSHED,
+            &KITTY_ALT_PUSHED,
+        );
+    });
+}
+
+/// Snapshot of TUI terminal modes disabled during `$EDITOR`/`$PAGER` child
+/// execution or `SIGTSTP`, used to restore the exact same modes afterward.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TerminalSuspendSnapshot {
+    pub(crate) screen_mode: ScreenMode,
+    pub(crate) mouse_captured: bool,
+    pub(crate) kitty_flags: event::KeyboardEnhancementFlags,
+    pub(crate) kitty_was_pushed: bool,
+    pub(crate) gboom_pushed: bool,
+    pub(crate) cursor_style_forced: bool,
+}
+
+/// Write the escape sequences that cleanly disable all active TUI modes before
+/// leaving raw mode for a child process (`$EDITOR`/`$PAGER`) or `SIGTSTP`.
+pub(super) fn write_suspend_modes<W: Write>(
+    writer: &mut W,
+    snap: &TerminalSuspendSnapshot,
+) -> io::Result<()> {
+    execute!(writer, crossterm::terminal::EndSynchronizedUpdate)?;
+    writer.write_all(xai_crash_handler::terminal::MOUSE_PASTE_RESET)?;
+    #[cfg(windows)]
+    if snap.mouse_captured {
+        execute!(writer, event::DisableMouseCapture)?;
+    }
+    execute!(writer, event::DisableFocusChange)?;
+    if snap.gboom_pushed {
+        execute!(writer, event::PopKeyboardEnhancementFlags)?;
+    }
+    if snap.kitty_was_pushed {
+        execute!(writer, event::PopKeyboardEnhancementFlags)?;
+    }
+    if snap.cursor_style_forced {
+        execute!(writer, SetCursorStyle::DefaultUserShape)?;
+    }
+    execute!(writer, cursor::Show)?;
+    if snap.screen_mode.is_fullscreen() {
+        execute!(writer, LeaveAlternateScreen)?;
+    }
+    writer.flush()
+}
+
+/// Write the escape sequences that restore all TUI modes captured in `snap`
+/// after re-entering raw mode (post-`$EDITOR`/`$PAGER` or post-`SIGCONT`).
+pub(super) fn write_resume_modes<W: Write>(
+    writer: &mut W,
+    snap: &TerminalSuspendSnapshot,
+) -> io::Result<()> {
+    if snap.screen_mode.is_fullscreen() {
+        execute!(writer, EnterAlternateScreen)?;
+    }
+    if snap.mouse_captured {
+        execute!(writer, event::EnableMouseCapture)?;
+    } else if snap.screen_mode.is_minimal()
+        && crate::terminal::terminal_context().mouse_reporting_leaks_as_raw_text()
+    {
+        writer.write_all(xai_crash_handler::terminal::MOUSE_TRACKING_RESET)?;
+    }
+    execute!(
+        writer,
+        event::EnableFocusChange,
+        event::EnableBracketedPaste,
+        cursor::Hide,
+    )?;
+    if snap.kitty_was_pushed && !snap.kitty_flags.is_empty() {
+        execute!(
+            writer,
+            event::PushKeyboardEnhancementFlags(snap.kitty_flags)
+        )?;
+    }
+    if snap.gboom_pushed {
+        let gboom_flags = event::KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
+            | event::KeyboardEnhancementFlags::REPORT_EVENT_TYPES
+            | event::KeyboardEnhancementFlags::REPORT_ALL_KEYS_AS_ESCAPE_CODES;
+        execute!(writer, event::PushKeyboardEnhancementFlags(gboom_flags))?;
+    }
+    writer.flush()
+}
+
+/// Suspend all active TUI terminal modes on stderr and return a snapshot for
+/// [`resume_terminal_modes`]. Caller should call `disable_raw_mode()` right
+/// after this returns.
+pub(crate) fn suspend_terminal_modes(screen_mode: ScreenMode) -> TerminalSuspendSnapshot {
+    TERMINAL_SUSPENDED.store(true, Ordering::Release);
+    let kitty_flags = crate::terminal::pushed_kitty_flags();
+    let active_kitty_slot = if screen_mode.is_fullscreen() {
+        &KITTY_ALT_PUSHED
+    } else {
+        &KITTY_MAIN_PUSHED
+    };
+    let kitty_was_pushed =
+        active_kitty_slot.swap(false, Ordering::AcqRel) || !kitty_flags.is_empty();
+    let gboom_pushed = GBOOM_KEYBOARD_PUSHED.swap(false, Ordering::AcqRel);
+    let snap = TerminalSuspendSnapshot {
+        screen_mode,
+        mouse_captured: MOUSE_CAPTURE_ENABLED.load(Ordering::Acquire),
+        kitty_flags,
+        kitty_was_pushed,
+        gboom_pushed,
+        cursor_style_forced: CURSOR_STYLE_FORCED.load(Ordering::Acquire),
+    };
+    xai_grok_shell::util::with_locked_stderr(|stderr| {
+        let _ = write_suspend_modes(stderr, &snap);
+    });
+    snap
+}
+
+/// Restore all TUI terminal modes previously disabled by
+/// [`suspend_terminal_modes`]. Caller should call `enable_raw_mode()` right
+/// before this runs.
+pub(crate) fn resume_terminal_modes(snap: &TerminalSuspendSnapshot) {
+    xai_grok_shell::util::with_locked_stderr(|stderr| {
+        let _ = write_resume_modes(stderr, snap);
+    });
+    if snap.kitty_was_pushed && !snap.kitty_flags.is_empty() {
+        let active_kitty_slot = if snap.screen_mode.is_fullscreen() {
+            &KITTY_ALT_PUSHED
+        } else {
+            &KITTY_MAIN_PUSHED
+        };
+        active_kitty_slot.store(true, Ordering::Release);
+    }
+    if snap.gboom_pushed {
+        GBOOM_KEYBOARD_PUSHED.store(true, Ordering::Release);
+    }
+    crate::theme::apply_cursor_color();
+    TERMINAL_SUSPENDED.store(false, Ordering::Release);
+}
 
 /// Drop the terminal (closing the writer mpsc channel) and join the
 /// writer thread. After this returns, subsequent direct stderr writes
@@ -78,20 +301,41 @@ pub(super) fn emit_terminal_teardown_sequences(mode: ScreenMode, inline_cursor_r
         let _ = execute!(stderr, event::DisableFocusChange);
     });
     pop_gboom_keyboard_flags();
-    if crate::terminal::take_kitty_flags_pushed() {
-        xai_grok_shell::util::with_locked_stderr(|stderr| {
-            let _ = execute!(stderr, event::PopKeyboardEnhancementFlags);
-        });
+    let legacy_pushed = crate::terminal::take_kitty_flags_pushed();
+    let mut alt_pushed = KITTY_ALT_PUSHED.swap(false, Ordering::AcqRel);
+    let mut main_pushed = KITTY_MAIN_PUSHED.swap(false, Ordering::AcqRel);
+    if legacy_pushed && !alt_pushed && !main_pushed {
+        if mode.is_fullscreen() {
+            alt_pushed = true;
+        } else {
+            main_pushed = true;
+        }
     }
     let restore_style = CURSOR_STYLE_FORCED.load(Ordering::Acquire);
     if mode.is_fullscreen() {
+        if alt_pushed {
+            xai_grok_shell::util::with_locked_stderr(|stderr| {
+                let _ = execute!(stderr, event::PopKeyboardEnhancementFlags);
+            });
+        }
         xai_grok_shell::util::with_locked_stderr(|stderr| {
             if restore_style {
                 let _ = execute!(stderr, SetCursorStyle::DefaultUserShape);
             }
             let _ = execute!(stderr, cursor::Show, LeaveAlternateScreen);
+            if main_pushed {
+                // Defensive: if a panic/signal interrupted an in-process screen
+                // switch while Main still had a Kitty entry pushed, pop it now
+                // that we are back on the main screen.
+                let _ = execute!(stderr, event::PopKeyboardEnhancementFlags);
+            }
         });
     } else {
+        if main_pushed {
+            xai_grok_shell::util::with_locked_stderr(|stderr| {
+                let _ = execute!(stderr, event::PopKeyboardEnhancementFlags);
+            });
+        }
         let rows = crossterm::terminal::size().map(|(_, r)| r).unwrap_or(24);
         let last = rows.saturating_sub(1);
         let target = inline_cursor_row.unwrap_or(last).min(last);

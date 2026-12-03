@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use crossterm::event;
 use crossterm::execute;
-use crossterm::terminal::{Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen};
+use crossterm::terminal::{Clear, ClearType};
 
 use super::{PagerTerminal, ScreenMode};
 use crate::app::agent_view::AgentView;
@@ -109,9 +109,8 @@ fn perform_screen_transition(
             #[cfg(windows)]
             super::win_native_selection::enable_native_selection();
             if from.is_fullscreen() {
-                xai_grok_shell::util::with_locked_stderr(|stderr| {
-                    let _ = execute!(stderr, LeaveAlternateScreen);
-                });
+                super::pop_gboom_keyboard_flags();
+                super::terminal_restore::switch_screen_with_kitty(true, false);
             } else {
                 xai_grok_shell::util::with_locked_stderr(|stderr| {
                     let _ = execute!(
@@ -127,14 +126,14 @@ fn perform_screen_transition(
             match terminal.set_viewport(ratatui::Viewport::Inline(viewport_rows)) {
                 Ok(()) => ModeSwitchOutcome::Switched,
                 Err(error) => {
-                    xai_grok_shell::util::with_locked_stderr(|stderr| {
-                        if from.is_fullscreen() {
-                            let _ = execute!(stderr, EnterAlternateScreen);
-                        }
-                        if mouse_was_captured {
+                    if from.is_fullscreen() {
+                        super::terminal_restore::switch_screen_with_kitty(false, true);
+                    }
+                    if mouse_was_captured {
+                        xai_grok_shell::util::with_locked_stderr(|stderr| {
                             let _ = execute!(stderr, event::EnableMouseCapture);
-                        }
-                    });
+                        });
+                    }
                     super::MOUSE_CAPTURE_ENABLED.store(mouse_was_captured, Ordering::Release);
                     super::set_current_screen_mode(from);
                     let rollback_viewport = if from.is_fullscreen() {
@@ -155,8 +154,8 @@ fn perform_screen_transition(
             }
         }
         ScreenMode::Fullscreen => {
+            super::terminal_restore::switch_screen_with_kitty(from.is_fullscreen(), true);
             xai_grok_shell::util::with_locked_stderr(|stderr| {
-                let _ = execute!(stderr, EnterAlternateScreen);
                 let _ = execute!(stderr, event::EnableMouseCapture);
             });
             super::MOUSE_CAPTURE_ENABLED.store(true, Ordering::Release);
