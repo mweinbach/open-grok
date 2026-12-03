@@ -75,6 +75,12 @@ pub enum Step {
         name: String,
         #[serde(default)]
         arguments: serde_json::Value,
+        /// Thought signature attached to the call itself, as Gemini does for
+        /// `functionCall` parts when no separate signed `thought` step carries
+        /// it. Read from responses so it is never dropped; requests replay it
+        /// as a preceding `thought` step and leave this unset.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        signature: Option<String>,
     },
     FunctionResult {
         call_id: String,

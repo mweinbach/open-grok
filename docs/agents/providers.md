@@ -155,6 +155,13 @@ Custom endpoints and Chat Completions stay stateless (`store: false`). Without
 chaining, stateless replay only hit Gemini's implicit cache when the request
 reached the replica that served the previous turn.
 
+Interactions replay never sends an unsigned `function_call`: a signature on the
+`function_call` step itself is kept on `ToolCall::thought_signature` and
+replayed as a preceding `thought` step, and a call with no signature at all
+(lost in transit, or from another provider) gets Google's documented
+placeholder `skip_thought_signature_validator`
+(`GEMINI_SKIP_THOUGHT_SIGNATURE_VALIDATOR`) instead of a terminal 400.
+
 ### OpenRouter ([openrouter.ai](https://openrouter.ai/))
 
 OpenRouter is an isolated, API-key-only OpenAI-compatible Chat Completions

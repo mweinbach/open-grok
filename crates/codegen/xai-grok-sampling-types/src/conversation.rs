@@ -7119,6 +7119,11 @@ fn gemini_interactions_thinking_level(
     }
 }
 
+/// Google's documented placeholder thought signature for a function call
+/// whose real signature is unavailable. Gemini then skips signature
+/// validation for that call instead of rejecting the request.
+pub const GEMINI_SKIP_THOUGHT_SIGNATURE_VALIDATOR: &str = "skip_thought_signature_validator";
+
 /// Convert a [`ConversationRequest`] into a stateless Gemini Interactions API
 /// [`CreateInteractionRequest`].
 ///
@@ -7206,6 +7211,18 @@ pub fn build_gemini_interactions_request(
                             summary: None,
                         });
                         last_thought_signature = Some(sig.to_owned());
+                    } else if last_thought_signature.is_none() {
+                        // Gemini rejects the whole request (400 "Function call
+                        // is missing a thought_signature") when a replayed call
+                        // has no signed thought before it: a signature lost in
+                        // transit, or calls from another provider. Google's
+                        // documented placeholder keeps the turn valid.
+                        steps.push(Step::Thought {
+                            signature: Some(GEMINI_SKIP_THOUGHT_SIGNATURE_VALIDATOR.to_owned()),
+                            summary: None,
+                        });
+                        last_thought_signature =
+                            Some(GEMINI_SKIP_THOUGHT_SIGNATURE_VALIDATOR.to_owned());
                     }
                     let arguments = match serde_json::from_str::<serde_json::Value>(&tc.arguments) {
                         Ok(val @ serde_json::Value::Object(_)) => val,
@@ -7215,6 +7232,7 @@ pub fn build_gemini_interactions_request(
                         id: tc.id.to_string(),
                         name: tc.name.clone(),
                         arguments,
+                        signature: None,
                     });
                 }
                 last_thought_signature = None;
@@ -7437,6 +7455,7 @@ impl From<crate::gemini_interactions::Interaction> for ConversationItem {
                     id,
                     name,
                     arguments,
+                    signature: _,
                 } => {
                     let call_id = if id.is_empty() {
                         format!("call_{}_{}", tool_calls.len(), name)
@@ -7520,6 +7539,7 @@ impl From<crate::gemini_interactions::Interaction> for ConversationResponse {
                     id,
                     name,
                     arguments,
+                    signature: _,
                 } => {
                     let call_id = if id.is_empty() {
                         format!("call_{}_{}", tool_calls.len(), name)
@@ -7650,8 +7670,16 @@ mod gemini_interactions_tests {
                 ],
             }
         );
+        // The unsigned call gets Google's placeholder signature step first.
         assert_eq!(
-            steps[2],
+            steps[1],
+            Step::Thought {
+                signature: Some(GEMINI_SKIP_THOUGHT_SIGNATURE_VALIDATOR.to_owned()),
+                summary: None,
+            }
+        );
+        assert_eq!(
+            steps[3],
             Step::FunctionResult {
                 call_id: "call_read_1".to_owned(),
                 name: Some("read".to_owned()),
@@ -7663,7 +7691,7 @@ mod gemini_interactions_tests {
             }
         );
         assert_eq!(
-            steps[3],
+            steps[4],
             Step::FunctionResult {
                 call_id: "call_read_2".to_owned(),
                 name: Some("call_read_2".to_owned()),
@@ -7695,6 +7723,69 @@ mod gemini_interactions_tests {
         assert!(matches!(tools[0], InteractionTool::GoogleSearch { .. }));
         assert!(matches!(tools[1], InteractionTool::UrlContext {}));
         assert!(matches!(tools[2], InteractionTool::Function { .. }));
+    }
+
+    #[test]
+    fn interactions_replay_never_sends_an_unsigned_function_call() {
+        let call = |id: &str, signature: Option<&str>| ToolCall {
+            id: Arc::from(id),
+            name: "read".to_owned(),
+            arguments: Arc::from("{}"),
+            thought_signature: signature.map(str::to_owned),
+        };
+        let signed_reasoning = ConversationItem::Reasoning(rs::ReasoningItem {
+            id: String::new(),
+            summary: Vec::new(),
+            content: None,
+            encrypted_content: Some("sig_real".to_owned()),
+            status: None,
+        });
+        let unsigned_reasoning = ConversationItem::Reasoning(synthesized_reasoning_item(
+            "summary whose signature was lost",
+        ));
+        let req = ConversationRequest {
+            model: Some("gemini-4-neon".to_owned()),
+            items: vec![
+                ConversationItem::user("go"),
+                // Signed turn: the real signature, no placeholder.
+                signed_reasoning,
+                ConversationItem::assistant_tool_calls(vec![call("a1", None), call("a2", None)]),
+                ConversationItem::tool_result("a1", "ok"),
+                ConversationItem::tool_result("a2", "ok"),
+                // Signature lost in transit: one placeholder covers the batch.
+                unsigned_reasoning,
+                ConversationItem::assistant_tool_calls(vec![call("b1", None), call("b2", None)]),
+                ConversationItem::tool_result("b1", "ok"),
+                ConversationItem::tool_result("b2", "ok"),
+                // Signature carried on the call itself.
+                ConversationItem::assistant_tool_calls(vec![call("c1", Some("sig_on_call"))]),
+                ConversationItem::tool_result("c1", "ok"),
+            ],
+            ..Default::default()
+        };
+
+        let wire = build_gemini_interactions_request(&req);
+        let InteractionInput::Steps(steps) = &wire.input else {
+            panic!("expected StepList input");
+        };
+        let signature = |index: usize| match &steps[index] {
+            Step::Thought { signature, .. } => signature.as_deref(),
+            other => panic!("step {index} is not a thought: {other:?}"),
+        };
+        let call_id = |index: usize| match &steps[index] {
+            Step::FunctionCall { id, signature, .. } => {
+                assert!(signature.is_none(), "requests never set a call signature");
+                id.as_str()
+            }
+            other => panic!("step {index} is not a function call: {other:?}"),
+        };
+        assert_eq!(signature(1), Some("sig_real"));
+        assert_eq!((call_id(2), call_id(3)), ("a1", "a2"));
+        assert_eq!(signature(6), Some(GEMINI_SKIP_THOUGHT_SIGNATURE_VALIDATOR));
+        assert_eq!((call_id(7), call_id(8)), ("b1", "b2"));
+        assert_eq!(signature(11), Some("sig_on_call"));
+        assert_eq!(call_id(12), "c1");
+        assert_eq!(steps.len(), 14);
     }
 
     #[test]
@@ -7765,7 +7856,7 @@ mod gemini_interactions_tests {
             }
         );
         assert_eq!(
-            steps[2],
+            steps[3],
             Step::FunctionResult {
                 call_id: "call_media".to_owned(),
                 name: Some("read".to_owned()),
@@ -7826,6 +7917,7 @@ mod gemini_interactions_tests {
                     id: "call_1".to_owned(),
                     name: "read".to_owned(),
                     arguments: serde_json::json!({"path": "a.png"}),
+                    signature: None,
                 },
             ],
             usage: Some(InteractionUsage {

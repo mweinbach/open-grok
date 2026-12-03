@@ -77,6 +77,7 @@ fn render(reply: &Reply) -> axum::response::Response {
                     id: (*call).to_owned(),
                     name: "read_file".to_owned(),
                     arguments: serde_json::json!({ "path": "a.rs" }),
+                    signature: None,
                 },
                 event_id: None,
             },
@@ -267,7 +268,13 @@ async fn rejected_interaction_falls_back_to_one_full_replay() {
     assert_eq!(bodies[2]["store"], true);
     assert_eq!(
         steps(&bodies[2]),
-        ["user_input", "function_call", "function_result"]
+        ["user_input", "thought", "function_call", "function_result"]
+    );
+    // The mock call carried no signature, so the replay uses Google's
+    // placeholder rather than sending an unsigned call.
+    assert_eq!(
+        bodies[2]["input"][1]["signature"],
+        "skip_thought_signature_validator"
     );
 }
 
@@ -305,7 +312,13 @@ async fn unstamped_route_stays_stateless() {
     }
     assert_eq!(
         steps(&bodies[1]),
-        ["user_input", "function_call", "function_result"]
+        ["user_input", "thought", "function_call", "function_result"]
+    );
+    // The mock call carried no signature, so the replay uses Google's
+    // placeholder rather than sending an unsigned call.
+    assert_eq!(
+        bodies[1]["input"][1]["signature"],
+        "skip_thought_signature_validator"
     );
 }
 

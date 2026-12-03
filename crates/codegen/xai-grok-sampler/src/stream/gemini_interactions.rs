@@ -33,6 +33,8 @@ struct PendingFunctionCall {
     name: String,
     arguments_buf: String,
     emitted_any_args: bool,
+    /// Signature carried on the `function_call` step itself (provider-tagged).
+    thought_signature: Option<String>,
 }
 
 fn apply_usage(target: &mut InteractionUsage, incoming: &InteractionUsage) {
@@ -267,6 +269,7 @@ pub fn stream_gemini_interactions_for_provider<'a>(
                             id,
                             name,
                             arguments,
+                            signature,
                         } => {
                             let tool_idx = next_tool_index;
                             next_tool_index += 1;
@@ -299,6 +302,15 @@ pub fn stream_gemini_interactions_for_provider<'a>(
                                     name,
                                     arguments_buf,
                                     emitted_any_args,
+                                    thought_signature: signature
+                                        .filter(|sig| !sig.is_empty())
+                                        .and_then(|sig| {
+                                            signature_origin.map(|origin| {
+                                                xai_grok_sampling_types::encode_thought_signature(
+                                                    origin, &sig,
+                                                )
+                                            })
+                                        }),
                                 },
                             );
                         }
@@ -425,7 +437,7 @@ pub fn stream_gemini_interactions_for_provider<'a>(
                                 id: Arc::<str>::from(pending.id),
                                 name: pending.name,
                                 arguments: Arc::<str>::from(args),
-                                thought_signature: None,
+                                thought_signature: pending.thought_signature,
                             },
                         );
                     }
@@ -497,7 +509,7 @@ pub fn stream_gemini_interactions_for_provider<'a>(
                     id: Arc::<str>::from(pending.id),
                     name: pending.name,
                     arguments: Arc::<str>::from(args),
-                    thought_signature: None,
+                    thought_signature: pending.thought_signature,
                 },
             );
         }

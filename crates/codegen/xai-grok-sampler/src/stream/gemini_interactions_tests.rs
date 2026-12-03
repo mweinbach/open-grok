@@ -83,6 +83,7 @@ async fn streams_thought_signature_text_and_incremental_function_call() {
                 id: "call_7".to_owned(),
                 name: "read".to_owned(),
                 arguments: serde_json::json!({}),
+                signature: None,
             },
             event_id: None,
         }),
@@ -155,8 +156,10 @@ async fn streams_thought_signature_text_and_incremental_function_call() {
     assert_eq!(completed.items.len(), 2);
     match &completed.items[0] {
         ConversationItem::Reasoning(r) => {
-            let expected_sig =
-                xai_grok_sampling_types::encode_thought_signature(ModelProvider::Gemini, "sig_abc123");
+            let expected_sig = xai_grok_sampling_types::encode_thought_signature(
+                ModelProvider::Gemini,
+                "sig_abc123",
+            );
             assert_eq!(r.encrypted_content.as_deref(), Some(expected_sig.as_str()));
         }
         other => panic!("expected Reasoning, got {other:?}"),
@@ -193,4 +196,113 @@ async fn sse_error_event_emits_failed() {
         e,
         SamplingEvent::Failed { error, .. } if error.message.contains("bad step")
     )));
+}
+
+#[tokio::test]
+async fn function_call_step_signature_is_kept_on_the_tool_call() {
+    let raw_events = vec![
+        Ok(InteractionSseEvent::InteractionCreated {
+            interaction: PartialInteraction {
+                id: Some("v1_int_sig".to_owned()),
+                ..Default::default()
+            },
+            event_id: None,
+        }),
+        // The model reasoned (summary only) but signed the call itself.
+        Ok(InteractionSseEvent::StepStart {
+            index: 0,
+            step: Step::Thought {
+                signature: None,
+                summary: Some(vec![InteractionContent::text("plan")]),
+            },
+            event_id: None,
+        }),
+        Ok(InteractionSseEvent::StepStop {
+            index: 0,
+            usage: None,
+            step_usage: None,
+            event_id: None,
+        }),
+        Ok(InteractionSseEvent::StepStart {
+            index: 1,
+            step: Step::FunctionCall {
+                id: "call_1".to_owned(),
+                name: "read".to_owned(),
+                arguments: serde_json::json!({ "path": "a.rs" }),
+                signature: Some("sig_on_call".to_owned()),
+            },
+            event_id: None,
+        }),
+        Ok(InteractionSseEvent::StepStart {
+            index: 2,
+            step: Step::FunctionCall {
+                id: "call_2".to_owned(),
+                name: "read".to_owned(),
+                arguments: serde_json::json!({ "path": "b.rs" }),
+                signature: None,
+            },
+            event_id: None,
+        }),
+        Ok(InteractionSseEvent::InteractionCompleted {
+            interaction: PartialInteraction {
+                status: Some(InteractionStatus::RequiresAction),
+                ..Default::default()
+            },
+            event_id: None,
+        }),
+    ];
+
+    let raw = stream::iter(raw_events).boxed();
+    let events: Vec<SamplingEvent> = stream_gemini_interactions_for_provider(
+        raw,
+        None,
+        rid(),
+        Duration::from_secs(5),
+        Some(ModelProvider::Gemini),
+    )
+    .collect()
+    .await;
+    let completed = events
+        .iter()
+        .find_map(|e| match e {
+            SamplingEvent::Completed { response, .. } => Some(response),
+            _ => None,
+        })
+        .expect("expected Completed event");
+    let assistant = completed.assistant().expect("assistant item");
+    let expected =
+        xai_grok_sampling_types::encode_thought_signature(ModelProvider::Gemini, "sig_on_call");
+    assert_eq!(
+        assistant.tool_calls[0].thought_signature.as_deref(),
+        Some(expected.as_str())
+    );
+    assert_eq!(assistant.tool_calls[1].thought_signature, None);
+
+    // Without a known origin the signature is dropped, never replayed raw.
+    let raw = stream::iter(vec![Ok(InteractionSseEvent::StepStart {
+        index: 0,
+        step: Step::FunctionCall {
+            id: "call_1".to_owned(),
+            name: "read".to_owned(),
+            arguments: serde_json::json!({}),
+            signature: Some("sig_on_call".to_owned()),
+        },
+        event_id: None,
+    })])
+    .boxed();
+    let events: Vec<SamplingEvent> =
+        stream_gemini_interactions(raw, None, rid(), Duration::from_secs(5))
+            .collect()
+            .await;
+    let completed = events
+        .iter()
+        .find_map(|e| match e {
+            SamplingEvent::Completed { response, .. } => Some(response),
+            _ => None,
+        })
+        .expect("expected Completed event");
+    assert_eq!(
+        completed.assistant().expect("assistant").tool_calls[0].thought_signature,
+        None
+    );
 }

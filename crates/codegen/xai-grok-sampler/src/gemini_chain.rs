@@ -370,6 +370,7 @@ mod tests {
             id: id.to_owned(),
             name: "read_file".to_owned(),
             arguments: serde_json::json!({ "path": id }),
+            signature: None,
         }
     }
 
