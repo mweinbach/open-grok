@@ -5,6 +5,7 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use agent_client_protocol as acp;
 use chrono::{DateTime, Utc};
@@ -22,6 +23,8 @@ pub struct ActiveSession {
 const DATA_FILENAME: &str = "active_sessions.json";
 const LOCK_FILENAME: &str = "active_sessions.lock";
 const TMP_FILENAME: &str = "active_sessions.json.tmp";
+const LOCK_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(2);
+const LOCK_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
 // -- Public API (delegates to `_in` variants with default grok home) --------
 
@@ -99,13 +102,39 @@ fn with_locked_state_report<F, R>(root: &Path, mutate: F) -> io::Result<(R, Opti
 where
     F: FnOnce(&mut Vec<ActiveSession>) -> R,
 {
+    with_locked_state_report_timeout(root, LOCK_ACQUIRE_TIMEOUT, mutate)
+}
+
+fn with_locked_state_report_timeout<F, R>(
+    root: &Path,
+    timeout: Duration,
+    mutate: F,
+) -> io::Result<(R, Option<PathBuf>)>
+where
+    F: FnOnce(&mut Vec<ActiveSession>) -> R,
+{
     let lock_path = root.join(LOCK_FILENAME);
     let data_path = root.join(DATA_FILENAME);
     let tmp_path = root.join(TMP_FILENAME);
 
     fs::create_dir_all(root)?;
     let lock_file = open_lock_file(&lock_path)?;
-    lock_file.lock_exclusive()?;
+    let deadline = Instant::now() + timeout;
+    loop {
+        match lock_file.try_lock_exclusive() {
+            Ok(()) => break,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+            Err(e) => return Err(e),
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("active-session registry lock still held after {timeout:?}"),
+            ));
+        }
+        std::thread::sleep(LOCK_POLL_INTERVAL.min(remaining));
+    }
 
     let result = locked_mutate(&data_path, &tmp_path, mutate);
 
@@ -188,45 +217,30 @@ fn read_data_file(
     }
 }
 
-/// Recover complete JSON objects even when another row or the array tail is damaged.
-/// String escapes and nested objects must not be mistaken for row boundaries.
+/// Recover complete JSON objects even when an earlier row has an unclosed `{`
+/// or the array tail is damaged.
 fn salvage_sessions(bytes: &[u8]) -> Vec<ActiveSession> {
     let mut sessions = Vec::new();
-    let mut start = None;
-    let mut depth = 0usize;
-    let mut in_string = false;
-    let mut escaped = false;
-    for (i, &byte) in bytes.iter().enumerate() {
-        if in_string {
-            if escaped {
-                escaped = false;
-            } else if byte == b'\\' {
-                escaped = true;
-            } else if byte == b'"' {
-                in_string = false;
+    let mut pos = 0usize;
+    while let Some(rest) = bytes.get(pos..) {
+        let Some(rel) = rest.iter().position(|&b| b == b'{') else {
+            break;
+        };
+        let start = pos + rel;
+        let Some(candidate) = bytes.get(start..) else {
+            break;
+        };
+        let mut stream =
+            serde_json::Deserializer::from_slice(candidate).into_iter::<ActiveSession>();
+        match stream.next() {
+            Some(Ok(session)) => {
+                sessions.push(session);
+                let consumed = stream.byte_offset().max(1);
+                pos = start.saturating_add(consumed);
             }
-            continue;
-        }
-        match byte {
-            b'"' if start.is_some() => in_string = true,
-            b'{' => {
-                if depth == 0 {
-                    start = Some(i);
-                }
-                depth += 1;
+            Some(Err(_)) | None => {
+                pos = start.saturating_add(1);
             }
-            b'}' if depth > 0 => {
-                depth -= 1;
-                if depth == 0 {
-                    if let Some(begin) = start.take()
-                        && let Some(row) = bytes.get(begin..=i)
-                        && let Ok(session) = serde_json::from_slice::<ActiveSession>(row)
-                    {
-                        sessions.push(session);
-                    }
-                }
-            }
-            _ => {}
         }
     }
     sessions
@@ -431,5 +445,29 @@ mod tests {
         assert!(list_in(dir.path()).unwrap().is_empty());
         register_in(dir.path(), make_session("s1", std::process::id())).unwrap();
         assert_eq!(list_in(dir.path()).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn locked_update_times_out_instead_of_hanging() {
+        let dir = TempDir::new().unwrap();
+        register_in(dir.path(), make_session("s1", std::process::id())).unwrap();
+        let holder = open_lock_file(&dir.path().join(LOCK_FILENAME)).unwrap();
+        holder.lock_exclusive().unwrap();
+
+        let err =
+            with_locked_state_report_timeout(dir.path(), Duration::from_millis(50), Vec::clear)
+                .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        holder.unlock().unwrap();
+        assert_eq!(list_in(dir.path()).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn salvage_recovers_valid_suffix_after_unclosed_brace() {
+        let second = make_session("after-corrupt", std::process::id());
+        let second_json = serde_json::to_string(&second).unwrap();
+        let corrupt = format!("[{{\"session_id\":\"broken\", \"pid\":100\n,{second_json}]");
+        let salvaged = salvage_sessions(corrupt.as_bytes());
+        assert_eq!(salvaged, vec![second]);
     }
 }

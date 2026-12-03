@@ -12,6 +12,7 @@ use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -32,6 +33,13 @@ const GC_EVERY: u32 = 4;
 
 /// Dial + ack round-trip budget for a single peer message.
 const SEND_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Maximum concurrent inbound IPC connection tasks handled by one host.
+const MAX_CONCURRENT_CONNECTIONS: usize = 64;
+
+/// Maximum wall-clock time allowed for one inbound IPC connection to send its
+/// request frame and receive its ack before being dropped.
+const CONNECTION_IO_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Route an inbound peer message to a session hosted by this process.
 /// Returns the ack verdict; `UnknownSession` when no live session matches.
@@ -106,10 +114,13 @@ impl SessionBusHost {
 
         let shutdown = CancellationToken::new();
 
-        // Accept loop: one frame per connection, answer, close.
+        // Accept loop: bounded concurrency, per-connection I/O timeout, and
+        // prompt cancellation on host shutdown.
+        let conn_semaphore = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_CONNECTIONS));
         {
             let router = router.clone();
             let cancel = shutdown.clone();
+            let conn_semaphore = conn_semaphore.clone();
             tokio::task::spawn_local(async move {
                 loop {
                     let conn = tokio::select! {
@@ -123,9 +134,26 @@ impl SessionBusHost {
                             }
                         },
                     };
+                    let Ok(permit) = conn_semaphore.clone().try_acquire_owned() else {
+                        tracing::warn!(
+                            limit = MAX_CONCURRENT_CONNECTIONS,
+                            "session-bus concurrent connection cap reached; dropping connection"
+                        );
+                        drop(conn);
+                        continue;
+                    };
                     let router = router.clone();
+                    let conn_cancel = cancel.clone();
                     tokio::task::spawn_local(async move {
-                        if let Err(e) = handle_connection(conn, router).await {
+                        let _permit = permit;
+                        if let Err(e) = handle_connection_bounded(
+                            conn,
+                            router,
+                            conn_cancel,
+                            CONNECTION_IO_TIMEOUT,
+                        )
+                        .await
+                        {
                             tracing::debug!(error = %e, "session-bus connection ended without ack");
                         }
                     });
@@ -291,12 +319,36 @@ fn rewrite_presence(inner: &Rc<RefCell<HostInner>>) {
                     .join(format!("{}.json", guard.instance.instance_id)),
             }
         } else {
-            let mut sessions: Vec<PresenceSession> = guard.sessions.values().cloned().collect();
-            sessions.sort_by(|a, b| a.session_id.cmp(&b.session_id));
-            guard.instance.sessions = sessions;
-            PresenceAction::Write {
-                dir: guard.dir.clone(),
-                file: guard.instance.clone(),
+            #[cfg(unix)]
+            if !guard.socket_path.exists() {
+                tracing::warn!(
+                    socket_path = %guard.socket_path.display(),
+                    "session-bus socket missing on disk; removing presence instead of advertising dead socket"
+                );
+                guard.instance.sessions = Vec::new();
+                PresenceAction::Remove {
+                    file: guard
+                        .dir
+                        .join(format!("{}.json", guard.instance.instance_id)),
+                }
+            } else {
+                let mut sessions: Vec<PresenceSession> = guard.sessions.values().cloned().collect();
+                sessions.sort_by(|a, b| a.session_id.cmp(&b.session_id));
+                guard.instance.sessions = sessions;
+                PresenceAction::Write {
+                    dir: guard.dir.clone(),
+                    file: guard.instance.clone(),
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                let mut sessions: Vec<PresenceSession> = guard.sessions.values().cloned().collect();
+                sessions.sort_by(|a, b| a.session_id.cmp(&b.session_id));
+                guard.instance.sessions = sessions;
+                PresenceAction::Write {
+                    dir: guard.dir.clone(),
+                    file: guard.instance.clone(),
+                }
             }
         }
     };
@@ -337,6 +389,12 @@ async fn read_line_capped(conn: &mut crate::local_ipc::LocalIpcStream) -> io::Re
             return Ok(buf);
         }
         if let Some(pos) = chunk[..n].iter().position(|&b| b == b'\n') {
+            if buf.len().saturating_add(pos) > MAX_FRAME_LINE_BYTES {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "session-bus frame exceeds line cap",
+                ));
+            }
             buf.extend_from_slice(&chunk[..pos]);
             return Ok(buf);
         }
@@ -347,6 +405,25 @@ async fn read_line_capped(conn: &mut crate::local_ipc::LocalIpcStream) -> io::Re
                 "session-bus frame exceeds line cap",
             ));
         }
+    }
+}
+
+async fn handle_connection_bounded(
+    conn: crate::local_ipc::LocalIpcStream,
+    router: PeerRouter,
+    cancel: CancellationToken,
+    timeout: Duration,
+) -> io::Result<()> {
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => Ok(()),
+        res = tokio::time::timeout(timeout, handle_connection(conn, router)) => match res {
+            Ok(inner) => inner,
+            Err(_) => Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "session-bus connection I/O timed out",
+            )),
+        },
     }
 }
 
@@ -767,5 +844,86 @@ mod tests {
         // Probe: both actors exited -> both reaped from the table.
         refresh_from_probe(&inner, &[]);
         assert!(inner.borrow().sessions.is_empty());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn handle_connection_bounded_times_out_and_cancels_on_shutdown() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let sock = dir.path().join("test-bus.sock");
+        let listener = crate::local_ipc::bind(&sock, SESSION_BUS_PIPE_PREFIX).unwrap();
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async move {
+                // 1. Stalled peer times out cleanly.
+                let (client_res, server_res) = tokio::join!(
+                    crate::local_ipc::connect(&sock, SESSION_BUS_PIPE_PREFIX),
+                    listener.accept(),
+                );
+                let mut client = client_res.unwrap();
+                let (server_conn, _) = server_res.unwrap();
+                client.write_all(b"{").await.unwrap();
+                let router: PeerRouter = Rc::new(|_| AckStatus::Accepted);
+                let err = handle_connection_bounded(
+                    server_conn,
+                    router.clone(),
+                    CancellationToken::new(),
+                    Duration::from_millis(50),
+                )
+                .await
+                .unwrap_err();
+                assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+                drop(client);
+
+                // 2. Stalled peer exits promptly on shutdown cancellation.
+                let (client_res, server_res) = tokio::join!(
+                    crate::local_ipc::connect(&sock, SESSION_BUS_PIPE_PREFIX),
+                    listener.accept(),
+                );
+                let mut client2 = client_res.unwrap();
+                let (server_conn2, _) = server_res.unwrap();
+                client2.write_all(b"{").await.unwrap();
+                let cancel = CancellationToken::new();
+                let cancel_trigger = cancel.clone();
+                let task = tokio::task::spawn_local(handle_connection_bounded(
+                    server_conn2,
+                    router,
+                    cancel,
+                    Duration::from_secs(30),
+                ));
+                tokio::task::yield_now().await;
+                cancel_trigger.cancel();
+                let res = tokio::time::timeout(Duration::from_secs(1), task)
+                    .await
+                    .expect("shutdown cancel must terminate stalled connection promptly")
+                    .unwrap();
+                assert!(res.is_ok());
+                drop(client2);
+            })
+            .await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn rewrite_presence_removes_json_when_socket_missing() {
+        let home = tempfile::TempDir::new().unwrap();
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async move {
+                let router: PeerRouter = Rc::new(|_| AckStatus::Accepted);
+                let host = start_session_bus(home.path(), router).unwrap();
+                host.register_session(test_session("s-1", "idle"));
+                assert_eq!(host.client().list_live_sessions().len(), 1);
+
+                // Simulate external socket deletion.
+                let sock = host.inner.borrow().socket_path.clone();
+                std::fs::remove_file(&sock).unwrap();
+                rewrite_presence(&host.inner);
+                assert!(
+                    host.client().list_live_sessions().is_empty(),
+                    "host must not advertise a presence file whose socket no longer exists"
+                );
+                host.shutdown();
+            })
+            .await;
     }
 }

@@ -88,22 +88,33 @@ pub fn new_instance_id() -> String {
     format!("p{}-{}", std::process::id(), rand)
 }
 
+/// Parse the owning PID from a session-bus instance file stem (`p<pid>-<rand8>`).
+fn parse_instance_stem_pid(stem: &str) -> Option<u32> {
+    let rest = stem.strip_prefix('p')?;
+    let (pid_str, rand) = rest.split_once('-')?;
+    if pid_str.is_empty()
+        || !pid_str.bytes().all(|b| b.is_ascii_digit())
+        || rand.len() != 8
+        || !rand.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return None;
+    }
+    pid_str.parse::<u32>().ok()
+}
+
 /// Whether a directory entry name is a presence file we own (only such
 /// files are ever written or garbage-collected here).
 fn is_presence_file_name(name: &str) -> bool {
-    let Some(stem) = name.strip_suffix(".json") else {
-        return false;
-    };
-    let Some(rest) = stem.strip_prefix('p') else {
-        return false;
-    };
-    let Some((pid, rand)) = rest.split_once('-') else {
-        return false;
-    };
-    !pid.is_empty()
-        && pid.bytes().all(|b| b.is_ascii_digit())
-        && rand.len() == 8
-        && rand.bytes().all(|b| b.is_ascii_hexdigit())
+    name.strip_suffix(".json")
+        .and_then(parse_instance_stem_pid)
+        .is_some()
+}
+
+/// Whether a directory entry name is a session-bus socket file we own.
+fn is_socket_file_name(name: &str) -> bool {
+    name.strip_suffix(".sock")
+        .and_then(parse_instance_stem_pid)
+        .is_some()
 }
 
 /// Write a presence file atomically (tmp + rename).
@@ -133,9 +144,14 @@ pub fn read_presence(path: &Path) -> Option<PresenceFile> {
 }
 
 /// Remove presence entries whose PID is dead or whose heartbeat is older
-/// than [`STALE_TTL_MS`]. Corrupt files whose mtime is also past the TTL
-/// are removed; corrupt-but-recent files are left alone (a concurrent
-/// writer may be mid-rename). Returns the removed instance ids.
+/// than [`STALE_TTL_MS`], and reap orphan `.sock` files belonging to dead PIDs.
+///
+/// A live process's `.sock` is **never** unlinked (e.g. after machine sleep or
+/// `SIGSTOP` pause past `STALE_TTL_MS`): only its stale `.json` presence file is
+/// removed, so its next heartbeat republishes a still-working socket.
+/// Corrupt `.json` files whose mtime is past the TTL are removed (along with
+/// their `.sock` only when the stem's PID is dead). Returns the removed
+/// instance ids.
 pub fn gc_stale(dir: &Path, now: u64) -> Vec<String> {
     let Ok(entries) = fs::read_dir(dir) else {
         return Vec::new();
@@ -145,6 +161,16 @@ pub fn gc_stale(dir: &Path, now: u64) -> Vec<String> {
         let Ok(name) = entry.file_name().into_string() else {
             continue;
         };
+        if let Some(stem) = name.strip_suffix(".sock") {
+            let Some(pid) = parse_instance_stem_pid(stem) else {
+                continue;
+            };
+            let pid_dead = pid != std::process::id() && !pid_is_alive(pid);
+            if pid_dead {
+                let _ = fs::remove_file(entry.path());
+            }
+            continue;
+        }
         if !is_presence_file_name(&name) {
             continue;
         }
@@ -161,14 +187,26 @@ pub fn gc_stale(dir: &Path, now: u64) -> Vec<String> {
             Some(file) => {
                 let pid_dead = file.pid != std::process::id() && !pid_is_alive(file.pid);
                 let beat_stale = now.saturating_sub(file.heartbeat_at_ms) > STALE_TTL_MS;
-                if pid_dead || beat_stale || too_old {
+                if pid_dead {
                     let _ = fs::remove_file(&path);
                     let _ = fs::remove_file(dir.join(format!("{}.sock", file.instance_id)));
+                    removed.push(file.instance_id);
+                } else if beat_stale || too_old {
+                    // Process is still alive (e.g. paused or slept): drop only
+                    // the stale presence file and preserve its live `.sock`.
+                    let _ = fs::remove_file(&path);
                     removed.push(file.instance_id);
                 }
             }
             None if too_old => {
                 let _ = fs::remove_file(&path);
+                if let Some(stem) = name.strip_suffix(".json")
+                    && let Some(pid) = parse_instance_stem_pid(stem)
+                    && pid != std::process::id()
+                    && !pid_is_alive(pid)
+                {
+                    let _ = fs::remove_file(dir.join(format!("{stem}.sock")));
+                }
             }
             None => {}
         }
@@ -443,5 +481,69 @@ mod tests {
         let removed = gc_stale(dir.path(), now_ms());
         assert!(removed.is_empty()); // corrupt files aren't reported, only removed
         assert!(!dir.path().join("p1-00000001.json").exists());
+    }
+
+    #[test]
+    fn gc_preserves_live_process_socket_when_heartbeat_is_stale() {
+        let dir = temp_dir();
+        let now = 100_000;
+        let id = format!("p{}-000000aa", std::process::id());
+        let sock = dir.path().join(format!("{id}.sock"));
+        fs::write(&sock, b"").unwrap();
+        write_presence_atomic(
+            dir.path(),
+            &presence(
+                &id,
+                std::process::id(),
+                now - STALE_TTL_MS - 5_000,
+                vec![session("paused", 1)],
+            ),
+        )
+        .unwrap();
+
+        let removed = gc_stale(dir.path(), now);
+        assert_eq!(removed, vec![id.clone()]);
+        assert!(!dir.path().join(format!("{id}.json")).exists());
+        assert!(
+            sock.exists(),
+            "gc_stale must never unlink the socket of a live process after a sleep/pause"
+        );
+    }
+
+    #[test]
+    fn gc_reaps_orphan_sockets_of_dead_pids_and_keeps_live_zero_session_sockets() {
+        let dir = temp_dir();
+        let dead_sock = dir.path().join("p2000000000-deadbeef.sock");
+        let live_sock = dir
+            .path()
+            .join(format!("p{}-000000bb.sock", std::process::id()));
+        let dead_corrupt_json = dir.path().join("p2000000000-cafebabe.json");
+        let dead_corrupt_sock = dir.path().join("p2000000000-cafebabe.sock");
+
+        fs::write(&dead_sock, b"").unwrap();
+        fs::write(&live_sock, b"").unwrap();
+        fs::write(&dead_corrupt_json, b"corrupt{{{").unwrap();
+        fs::write(&dead_corrupt_sock, b"").unwrap();
+
+        let old =
+            std::time::SystemTime::now() - std::time::Duration::from_millis(STALE_TTL_MS + 5_000);
+        let ot = filetime::FileTime::from_system_time(old);
+        filetime::set_file_times(&dead_corrupt_json, ot, ot).unwrap();
+
+        gc_stale(dir.path(), now_ms());
+
+        assert!(
+            !dead_sock.exists(),
+            "orphan .sock for dead PID must be reaped"
+        );
+        assert!(
+            live_sock.exists(),
+            "zero-session .sock for live PID must be preserved"
+        );
+        assert!(!dead_corrupt_json.exists());
+        assert!(
+            !dead_corrupt_sock.exists(),
+            ".sock paired with stale corrupt .json for dead PID must be reaped"
+        );
     }
 }
