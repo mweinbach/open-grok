@@ -537,6 +537,10 @@ fn resolve_model_catalog_with_live_provider_entries(
         }
     }
 
+    // Live provider partitions replaced entries after the base resolution
+    // stamped them; re-stamp so the live config governs every entry.
+    config::stamp_gemini_stateful_interactions(cfg, &mut catalog);
+
     catalog
 }
 

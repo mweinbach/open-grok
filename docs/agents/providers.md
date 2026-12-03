@@ -138,6 +138,23 @@ Defaults: 3.7-flash Medium, 3.6-flash Medium, 3.5-flash-lite Minimal,
 Responses dialect, hosted tools, or native search, and must not receive xAI
 credentials or xAI-only exports.
 
+Official Gemini Interactions models (provider Gemini, `ApiBackend::GeminiInteractions`,
+HTTPS `generativelanguage.googleapis.com`) are **stateful by default**: the
+shell stamps `ModelInfo::gemini_stateful_interactions` from
+`[gemini] stateful_interactions` (default `true`) at the end of every catalog
+resolution and re-checks the sampled endpoint before emitting the
+`gemini_stateful` wire capability. The sampler then sends `store: true` and
+chains with `previous_interaction_id` through a process-wide, content-addressed
+registry (`xai-grok-sampler/src/gemini_chain.rs`): a request chains only when
+its step list starts with a stored interaction's exact input followed by that
+interaction's output (function-call ids, or text for text-only turns), scoped
+by endpoint + API key + model. Anything else (rewind, compaction, edits, model
+or key switch) sends the full history and starts a new chain; a 400/403/404/
+409/410/422 on a chained request forgets the record and replays once in full.
+Custom endpoints and Chat Completions stay stateless (`store: false`). Without
+chaining, stateless replay only hit Gemini's implicit cache when the request
+reached the replica that served the previous turn.
+
 ### OpenRouter ([openrouter.ai](https://openrouter.ai/))
 
 OpenRouter is an isolated, API-key-only OpenAI-compatible Chat Completions

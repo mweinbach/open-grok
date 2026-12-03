@@ -191,6 +191,21 @@ native hosted web search, Responses API, or OAuth. Its key and model catalog
 remain isolated from other providers and Gemini sessions cannot export data to
 xAI-only services.
 
+Built-in Gemini models on Google's Interactions API store each interaction on
+Google's side (`store: true`) and send only the new turn after the previous
+interaction (`previous_interaction_id`). This keeps the conversation in
+Gemini's implicit cache instead of resending the full history on every request.
+When the history no longer matches a stored interaction (rewind, compaction,
+model switch, or an expired interaction), Open Grok resends the full history.
+To keep Google from storing conversations, opt out in `config.toml`:
+
+```toml
+[gemini]
+stateful_interactions = false
+```
+
+Custom endpoints and Chat Completions routes are always stateless.
+
 ### OpenRouter
 
 OpenRouter uses an isolated API key with the OpenAI-compatible Chat

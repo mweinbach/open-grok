@@ -1452,6 +1452,10 @@ pub struct Config {
     /// collaboration (presence + peer messaging). See [`SessionBusConfig`].
     #[serde(default)]
     pub session_bus: SessionBusConfig,
+    /// `[gemini]` section: official Google Gemini API behaviour. See
+    /// [`GeminiConfig`].
+    #[serde(default)]
+    pub gemini: GeminiConfig,
     /// `[doom_loop_recovery]` section: the shared settings struct — ONE type
     /// serves this TOML table and the remote remote settings `doom_loop_recovery`
     /// object. See [`crate::util::config::DoomLoopRecoverySettings`].
@@ -1916,6 +1920,7 @@ impl Default for Config {
             goal: GoalConfig::default(),
             workflows: WorkflowsConfig::default(),
             session_bus: SessionBusConfig::default(),
+            gemini: GeminiConfig::default(),
             doom_loop_recovery: crate::util::config::DoomLoopRecoverySettings::default(),
             long_reasoning_reminder: crate::util::config::LongReasoningReminderSettings::default(),
             worktree: WorktreeConfigSection::default(),
@@ -4289,6 +4294,7 @@ pub fn resolve_model_list_with_provider_catalogs(
     for entry in resolved.values_mut() {
         entry.info.derive_reasoning_effort_fields();
     }
+    stamp_gemini_stateful_interactions(cfg, &mut resolved);
     resolved
 }
 /// Layer 6 of [`resolve_model_list`]: fold the global `[models].extra_headers`
@@ -5333,6 +5339,13 @@ pub struct ModelInfo {
     /// injecting nudges. See [`LazinessDetectorPerModelConfig`].
     #[serde(default)]
     pub laziness_detector: LazinessDetectorPerModelConfig,
+    /// Official Gemini Interactions route may store interactions and chain
+    /// turns (`[gemini] stateful_interactions`). Stamped from the live config
+    /// on every catalog resolution and never persisted, so an opt-out always
+    /// wins over a cached or resumed model descriptor. See
+    /// [`stamp_gemini_stateful_interactions`].
+    #[serde(skip)]
+    pub gemini_stateful_interactions: bool,
 }
 impl ModelInfo {
     pub fn codex_metadata(&self) -> xai_grok_sampling_types::CodexModelMetadata {
@@ -5406,6 +5419,7 @@ impl ModelInfo {
             show_model_fingerprint: false,
             stream_tool_calls: None,
             laziness_detector: LazinessDetectorPerModelConfig::default(),
+            gemini_stateful_interactions: false,
         }
     }
     /// Extract shared model metadata from a flat config entry.
@@ -5461,6 +5475,7 @@ impl ModelInfo {
             show_model_fingerprint: entry.show_model_fingerprint,
             stream_tool_calls: entry.stream_tool_calls,
             laziness_detector: entry.laziness_detector.clone(),
+            gemini_stateful_interactions: false,
         }
     }
     /// Derive the legacy effort gate/default from `reasoning_efforts` so the
@@ -5809,6 +5824,31 @@ impl Config {
     pub fn session_bus_enabled(&self) -> bool {
         self.session_bus.enabled.unwrap_or(true)
     }
+
+    /// Whether official Gemini Interactions models store each interaction
+    /// server-side and chain turns with `previous_interaction_id` (default
+    /// `true`). `false` restores the zero-retention stateless replay.
+    pub fn gemini_stateful_interactions_enabled(&self) -> bool {
+        self.gemini.stateful_interactions.unwrap_or(true)
+    }
+}
+/// `[gemini]` section: behaviour of the official Google Gemini API route.
+///
+/// ```toml
+/// [gemini]
+/// # Keep Google from storing conversations; every turn resends the full
+/// # history (lower implicit-cache hit rates).
+/// stateful_interactions = false
+/// ```
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GeminiConfig {
+    /// Store interactions (`store: true`) and send only new steps after the
+    /// previous interaction. Unset means enabled. Applies only to built-in
+    /// Gemini models on `generativelanguage.googleapis.com`; custom endpoints
+    /// always stay stateless.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stateful_interactions: Option<bool>,
 }
 /// `[auto_mode]` section: server-side configuration for Auto permission mode.
 /// ONE struct serves both the local `[auto_mode]` TOML table and the remote
@@ -6632,6 +6672,7 @@ fn resolve_aux_model_sampling_config_at_home(
                 show_model_fingerprint: false,
                 stream_tool_calls: None,
                 laziness_detector: LazinessDetectorPerModelConfig::default(),
+                gemini_stateful_interactions: false,
             },
             api_key: Some(bearer),
             env_key: None,
@@ -6827,7 +6868,10 @@ pub fn resolve_stream_tool_calls_inject(
     )
 }
 
-fn model_wire_capabilities(info: &ModelInfo) -> xai_grok_sampling_types::ModelWireCapabilities {
+fn model_wire_capabilities(
+    info: &ModelInfo,
+    sampling_base_url: &str,
+) -> xai_grok_sampling_types::ModelWireCapabilities {
     use xai_grok_sampling_types::{ModelWireCapabilities, ReasoningEffort};
 
     let has_effort = |target: ReasoningEffort| {
@@ -6850,9 +6894,36 @@ fn model_wire_capabilities(info: &ModelInfo) -> xai_grok_sampling_types::ModelWi
             omits_sampling_params: info.supports_reasoning_effort,
             rejects_minimal_effort: has_effort_menu && !has_effort(ReasoningEffort::Minimal),
             supports_xhigh_effort: has_effort(ReasoningEffort::Xhigh),
+            // Re-checked against the endpoint actually sampled: a stamped
+            // descriptor rerouted to a proxy or another backend stays stateless.
+            gemini_stateful_interactions: info.gemini_stateful_interactions
+                && info.api_backend == ApiBackend::GeminiInteractions
+                && crate::gemini_models::is_trusted_api_base_url(sampling_base_url),
             ..Default::default()
         },
         _ => ModelWireCapabilities::default(),
+    }
+}
+
+/// Whether `info` is a built-in Gemini model on Google's Interactions API.
+fn is_official_gemini_interactions(info: &ModelInfo) -> bool {
+    info.provider == ModelProvider::Gemini
+        && info.api_backend == ApiBackend::GeminiInteractions
+        && crate::gemini_models::is_trusted_api_base_url(&info.base_url)
+}
+
+/// Stamp [`ModelInfo::gemini_stateful_interactions`] on every resolved entry
+/// from the live `[gemini] stateful_interactions` setting. Runs at the end of
+/// each catalog resolution so an opt-out applies to every entry, and anything
+/// that is not the official Gemini Interactions route is cleared.
+pub(crate) fn stamp_gemini_stateful_interactions(
+    cfg: &Config,
+    catalog: &mut IndexMap<String, ModelEntry>,
+) {
+    let enabled = cfg.gemini_stateful_interactions_enabled();
+    for entry in catalog.values_mut() {
+        entry.info.gemini_stateful_interactions =
+            enabled && is_official_gemini_interactions(&entry.info);
     }
 }
 
@@ -6870,7 +6941,7 @@ pub fn sampling_config_for_model(
     let temperature = info.temperature;
     let top_p = info.top_p;
     let mut extra_headers = info.extra_headers.clone();
-    model_wire_capabilities(info).stamp_headers(&mut extra_headers);
+    model_wire_capabilities(info, &credentials.base_url).stamp_headers(&mut extra_headers);
     inject_url_derived_headers(
         &mut extra_headers,
         alpha_test_key.as_deref(),
@@ -7118,6 +7189,7 @@ fn resolve_hidden_default_web_search_sampling_config(
             show_model_fingerprint: false,
             stream_tool_calls: None,
             laziness_detector: LazinessDetectorPerModelConfig::default(),
+            gemini_stateful_interactions: false,
         },
         api_key: None,
         env_key: None,
@@ -8851,6 +8923,7 @@ reasoning_effort = "low"
                 show_model_fingerprint: false,
                 stream_tool_calls: None,
                 laziness_detector: LazinessDetectorPerModelConfig::default(),
+                gemini_stateful_interactions: false,
             },
             api_key: api_key.map(|s| s.to_string()),
             env_key: env_key.map(EnvKeys::single),
@@ -10328,6 +10401,96 @@ reasoning_effort = "low"
                 );
             }
         }
+    }
+
+    fn gemini_interactions_entry(base_url: &str) -> ModelEntry {
+        let mut entry = test_model_entry("gemini-4-neon", base_url, Some("k"), None, None);
+        entry.info.provider = ModelProvider::Gemini;
+        entry.info.api_backend = ApiBackend::GeminiInteractions;
+        entry.info.auth_scheme = AuthScheme::XGoogApiKey;
+        entry
+    }
+
+    fn stamped_gemini_stateful(entry: &ModelEntry) -> bool {
+        use xai_grok_sampling_types::{INTERNAL_WIRE_CAPABILITIES_HEADER, ModelWireCapabilities};
+        let sampler = sampling_config_for_model(
+            entry,
+            resolve_credentials(entry, None),
+            None,
+            None,
+            None,
+            None,
+        );
+        sampler
+            .extra_headers
+            .get(INTERNAL_WIRE_CAPABILITIES_HEADER)
+            .map(|raw| ModelWireCapabilities::decode_header_value(raw))
+            .is_some_and(|caps| caps.gemini_stateful_interactions)
+    }
+
+    #[test]
+    fn gemini_stateful_interactions_default_on_for_official_route_only() {
+        let official = crate::gemini_models::GEMINI_INTERACTIONS_API_BASE_URL;
+        let mut catalog = IndexMap::new();
+        catalog.insert("official".to_owned(), gemini_interactions_entry(official));
+        catalog.insert(
+            "proxy".to_owned(),
+            gemini_interactions_entry("https://gemini-proxy.example.com/v1"),
+        );
+        let mut chat = gemini_interactions_entry(crate::gemini_models::GEMINI_API_BASE_URL);
+        chat.info.api_backend = ApiBackend::ChatCompletions;
+        catalog.insert("chat".to_owned(), chat);
+        let mut custom = gemini_interactions_entry(official);
+        custom.info.provider = ModelProvider::Custom;
+        catalog.insert("custom".to_owned(), custom);
+
+        stamp_gemini_stateful_interactions(&Config::default(), &mut catalog);
+        assert!(catalog["official"].info.gemini_stateful_interactions);
+        for key in ["proxy", "chat", "custom"] {
+            assert!(
+                !catalog[key].info.gemini_stateful_interactions,
+                "{key} must stay stateless"
+            );
+        }
+        assert!(stamped_gemini_stateful(&catalog["official"]));
+        assert!(!stamped_gemini_stateful(&catalog["proxy"]));
+    }
+
+    #[test]
+    fn gemini_stateful_interactions_config_opt_out_clears_every_entry() {
+        let raw: toml::Value = toml::from_str("[gemini]\nstateful_interactions = false\n").unwrap();
+        let cfg = Config::new_from_toml_cfg(&raw).expect("config parses");
+        assert!(!cfg.gemini_stateful_interactions_enabled());
+        assert!(Config::default().gemini_stateful_interactions_enabled());
+
+        let mut catalog = IndexMap::new();
+        let mut entry =
+            gemini_interactions_entry(crate::gemini_models::GEMINI_INTERACTIONS_API_BASE_URL);
+        // A stale stamp from an earlier resolution must not survive the opt-out.
+        entry.info.gemini_stateful_interactions = true;
+        catalog.insert("official".to_owned(), entry);
+        stamp_gemini_stateful_interactions(&cfg, &mut catalog);
+        assert!(!catalog["official"].info.gemini_stateful_interactions);
+        assert!(!stamped_gemini_stateful(&catalog["official"]));
+    }
+
+    #[test]
+    fn gemini_stateful_interactions_rechecks_the_sampled_endpoint() {
+        use xai_grok_sampling_types::{INTERNAL_WIRE_CAPABILITIES_HEADER, ModelWireCapabilities};
+        let mut entry =
+            gemini_interactions_entry(crate::gemini_models::GEMINI_INTERACTIONS_API_BASE_URL);
+        entry.info.gemini_stateful_interactions = true;
+        assert!(stamped_gemini_stateful(&entry));
+        // Credentials resolved to another host keep the stateless replay.
+        let mut credentials = resolve_credentials(&entry, None);
+        credentials.base_url = "https://gemini-proxy.example.com/v1".to_owned();
+        let sampler = sampling_config_for_model(&entry, credentials, None, None, None, None);
+        let caps = sampler
+            .extra_headers
+            .get(INTERNAL_WIRE_CAPABILITIES_HEADER)
+            .map(|raw| ModelWireCapabilities::decode_header_value(raw))
+            .unwrap_or_default();
+        assert!(!caps.gemini_stateful_interactions);
     }
 
     #[test]
@@ -15654,6 +15817,7 @@ default = "grok-4.5"
                 show_model_fingerprint: false,
                 stream_tool_calls: None,
                 laziness_detector: LazinessDetectorPerModelConfig::default(),
+                gemini_stateful_interactions: false,
                 auto_compact_threshold_percent: None,
                 system_prompt_label: None,
             },
