@@ -401,6 +401,7 @@ pub(crate) enum RuntimeEvent {
 pub(crate) struct RuntimeTerminateHandle {
     terminated: Arc<AtomicBool>,
     timer_cancel: CancellationToken,
+    #[cfg_attr(not(test), allow(dead_code))]
     active_timer_tasks: Arc<AtomicUsize>,
     worker_signal: Arc<WorkerSignal>,
     command_tx: std_mpsc::Sender<RuntimeCommand>,
