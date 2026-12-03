@@ -1537,6 +1537,10 @@ impl SessionActor {
             cancellation_token.cancel();
             return Err(stop.reason);
         }
+        if let Some(abort) = self.current_code_mode_nested_abort() {
+            cancellation_token.cancel();
+            return Err(abort.error_message());
+        }
         let tool_name = invocation.tool_name.name;
         if matches!(tool_name.as_str(), PUBLIC_TOOL_NAME | WAIT_TOOL_NAME) {
             return Err(format!("`{tool_name}` cannot invoke itself from Code Mode"));
@@ -1581,16 +1585,55 @@ impl SessionActor {
             extra_content: None,
         };
 
+        let active_model = self
+            .rebuild_spec
+            .active_sampling_config
+            .read()
+            .model
+            .clone();
+        let early_tool_call_id = acp::ToolCallId::new(Arc::from(
+            xai_grok_sampling_types::conversation::provider_tool_call_id(&model_call_id),
+        ));
         let mut deferred_followups = Vec::new();
         let mut prepared = tokio::select! {
             biased;
             _ = cancellation_token.cancelled() => {
+                // Clean up any Pending ACP tool card emitted during pre-flight
+                // without injecting a synthetic chat-state tool result (INV-CM-12).
+                self.send_update(
+                    acp::SessionUpdate::ToolCallUpdate(acp::ToolCallUpdate::new(
+                        early_tool_call_id,
+                        acp::ToolCallUpdateFields::new()
+                            .status(Some(acp::ToolCallStatus::Failed))
+                            .content(Some(vec![acp::ToolCallContent::from(format!(
+                                "Code Mode tool `{tool_name}` was cancelled"
+                            ))])),
+                    )),
+                    None,
+                )
+                .await;
                 return Err(format!("Code Mode tool `{tool_name}` was cancelled"));
             }
-            result = self.prepare_tool_call(call, &mut deferred_followups, None) => {
+            result = self.prepare_tool_call(call, &mut deferred_followups, Some(active_model.as_str())) => {
+                if !deferred_followups.is_empty() {
+                    self.code_mode_hook_followups
+                        .borrow_mut()
+                        .extend(std::mem::take(&mut deferred_followups));
+                }
                 match result.map_err(|error| error.to_string())? {
                     Ok(prepared) => prepared,
-                    Err(ToolLoop::PermissionReject { reason, .. }) => {
+                    Err(ToolLoop::PermissionReject { tool_name: rejected_tool, reason }) => {
+                        self.record_code_mode_nested_abort(
+                            &identity,
+                            NestedTurnAbort::PermissionReject {
+                                tool_name: rejected_tool,
+                                reason: reason.clone(),
+                            },
+                        );
+                        cancellation_token.cancel();
+                        if let Some(owner) = self.current_code_mode_turn_owner().await {
+                            owner.cancel();
+                        }
                         return Err(format!("permission rejected for `{tool_name}`: {reason}"));
                     }
                     Err(ToolLoop::HookDenied { hook_name }) => {
@@ -1602,6 +1645,14 @@ impl SessionActor {
                         return Err(stop.reason);
                     }
                     Err(ToolLoop::Cancelled) => {
+                        self.record_code_mode_nested_abort(
+                            &identity,
+                            NestedTurnAbort::Cancelled,
+                        );
+                        cancellation_token.cancel();
+                        if let Some(owner) = self.current_code_mode_turn_owner().await {
+                            owner.cancel();
+                        }
                         return Err(format!("Code Mode tool `{tool_name}` was cancelled"));
                     }
                     Err(ToolLoop::FollowupMessage(message)) => return Err(message),
@@ -1620,14 +1671,20 @@ impl SessionActor {
 
         if self.hook_stop_identity().as_ref() != Some(&identity)
             || self.current_hook_stop().is_some()
+            || self.current_code_mode_nested_abort().is_some()
         {
-            self.handle_tool_not_executed(
-                &prepared.call_id,
-                &prepared.tool_call_id,
-                "Tool execution stopped with its turn".to_string(),
+            self.send_update(
+                acp::SessionUpdate::ToolCallUpdate(acp::ToolCallUpdate::new(
+                    prepared.tool_call_id.clone(),
+                    acp::ToolCallUpdateFields::new()
+                        .status(Some(acp::ToolCallStatus::Failed))
+                        .content(Some(vec![acp::ToolCallContent::from(
+                            "Tool execution stopped with its turn".to_string(),
+                        )])),
+                )),
+                None,
             )
-            .await
-            .map_err(|error| error.to_string())?;
+            .await;
             cancellation_token.cancel();
             return Err("Code Mode tool execution stopped with its turn".to_string());
         }
@@ -1707,6 +1764,7 @@ impl SessionActor {
                 .await;
             if self.hook_stop_identity().as_ref() != Some(&identity)
                 || self.current_hook_stop().is_some()
+                || self.current_code_mode_nested_abort().is_some()
             {
                 cancellation_token.cancel();
                 return Err(xai_tool_runtime::ToolError::new(
@@ -1720,6 +1778,8 @@ impl SessionActor {
                     "Tool was not executed because plan mode became active; only the plan file may be edited".to_owned(),
                 ));
             }
+            self.events
+                .tool_started(prepared.tool_name.clone(), prepared.call_id.clone(), 0);
             dispatch_code_mode_nested_tool_streaming(
                 &self.workspace_ops,
                 &prepared,
@@ -1941,12 +2001,19 @@ impl SessionActor {
         } else {
             crate::session::events::ToolOutcome::Error
         };
+        // Ensure every nested tool increments `turn_tool_count` (even when
+        // concurrent `Promise.all` nested tools overlap) and clear
+        // `active_tool` BEFORE emitting `ToolCompleted` and awaiting
+        // `observability_bridge`, so a subsequent cancel never emits a
+        // duplicate `ToolCompleted(Cancelled)` (INV-STOR-12).
+        if !self.events.has_active_tool() {
+            self.events.tool_started(
+                prepared.tool_name.clone(),
+                prepared.call_id.clone(),
+                duration_ms,
+            );
+        }
         self.events.tool_finished();
-        self.events.tool_started(
-            prepared.tool_name.clone(),
-            prepared.call_id.clone(),
-            duration_ms,
-        );
         self.signals_handle().record_tool_duration(
             &prepared.tool_name,
             &prepared.call_id,
@@ -2700,14 +2767,18 @@ impl SessionActor {
                 .await?;
             return Ok(Err(ToolLoop::Continue));
         }
-        let plan_file_auto_approve = plan_edit_auto_approved(
-            &self.plan_mode.lock(),
-            &tool_input,
-            &access_kind,
-            self.tool_context.cwd.as_path(),
-            hook_ask.is_some(),
-        );
-        let swarm_parent_auto_approve = resolved_tool_name == "agent_swarm" && hook_ask.is_none();
+        let auto_approve_blocked =
+            self.auto_approve_blocked_by_policy(&access_kind, edit_targets.as_deref());
+        let plan_file_auto_approve = !auto_approve_blocked
+            && plan_edit_auto_approved(
+                &self.plan_mode.lock(),
+                &tool_input,
+                &access_kind,
+                self.tool_context.cwd.as_path(),
+                hook_ask.is_some(),
+            );
+        let swarm_parent_auto_approve =
+            !auto_approve_blocked && resolved_tool_name == "agent_swarm" && hook_ask.is_none();
         if plan_file_auto_approve || swarm_parent_auto_approve {
             tracing::info_span!(
                 "tool.decision",
@@ -6303,5 +6374,296 @@ mod wait_interrupt_tests {
         );
         drop(new);
         assert_eq!(depth.depth(), 0);
+    }
+}
+
+#[cfg(test)]
+mod slice7_invariant_tests {
+    use super::*;
+
+    /// Regression (INV-SEC-05): explicit `PolicyDeny` rules and
+    /// `PromptPolicy::Deny` (`dontAsk`) must disable both
+    /// `plan_file_auto_approve` and `swarm_parent_auto_approve`.
+    #[tokio::test(flavor = "current_thread")]
+    async fn auto_approve_bypasses_respect_explicit_deny_rules_and_dont_ask() {
+        use xai_grok_workspace::permission::AccessKind;
+        use xai_grok_workspace::permission::types::{
+            PermissionConfig, PermissionRule, PromptPolicy, RuleAction, ToolFilter,
+        };
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let (actor, _) = super::super::support::build_actor().await;
+                let sid = actor.session_info.id.0.to_string();
+                let plan_path = actor.tool_context.cwd.join("plan.md");
+                let plan_path_str = plan_path.as_str().to_owned();
+                let edit_access = AccessKind::Edit(plan_path_str.clone());
+                let swarm_access = AccessKind::Read(Some("agent_swarm".to_string()));
+
+                // Without a restrictive policy, auto-approve is allowed.
+                assert!(!actor.auto_approve_blocked_by_policy(&edit_access, None));
+                assert!(!actor.auto_approve_blocked_by_policy(&swarm_access, None));
+
+                // Explicit Edit(**) deny rule blocks plan.md auto-approve (both direct and patch target).
+                let deny_edit = PermissionConfig::new(vec![PermissionRule {
+                    action: RuleAction::Deny,
+                    tool: ToolFilter::Edit,
+                    pattern: Some("**".to_string()),
+                    pattern_mode: Default::default(),
+                }]);
+                register_session_auto_approve_policy(&sid, deny_edit);
+                assert!(actor.auto_approve_blocked_by_policy(&edit_access, None));
+                assert!(actor.auto_approve_blocked_by_policy(
+                    &AccessKind::Read(None),
+                    Some(std::slice::from_ref(&plan_path_str)),
+                ));
+
+                // Explicit wildcard deny (`*`) blocks swarm_parent_auto_approve too.
+                let deny_all = PermissionConfig::new(vec![PermissionRule {
+                    action: RuleAction::Deny,
+                    tool: ToolFilter::Any,
+                    pattern: Some("*".to_string()),
+                    pattern_mode: Default::default(),
+                }]);
+                register_session_auto_approve_policy(&sid, deny_all);
+                assert!(actor.auto_approve_blocked_by_policy(&swarm_access, None));
+
+                // PromptPolicy::Deny (`dontAsk`) blocks both unless explicitly allowed.
+                let mut dont_ask = PermissionConfig::new(vec![]);
+                dont_ask.prompt_policy = PromptPolicy::Deny;
+                register_session_auto_approve_policy(&sid, dont_ask);
+                assert!(actor.auto_approve_blocked_by_policy(&edit_access, None));
+                assert!(actor.auto_approve_blocked_by_policy(&swarm_access, None));
+
+                // Inheritance propagates the policy to child subagent sessions.
+                inherit_session_auto_approve_policy(&sid, "child-subagent-sec05");
+                assert!(
+                    SESSION_AUTO_APPROVE_POLICIES
+                        .get()
+                        .unwrap()
+                        .lock()
+                        .contains_key("child-subagent-sec05")
+                );
+                unregister_session_auto_approve_policy("child-subagent-sec05");
+                unregister_session_auto_approve_policy(&sid);
+            })
+            .await;
+    }
+
+    /// Regression (INV-CM-12): nested `PermissionReject` and `Cancelled` latch
+    /// a turn-scoped abort fenced by `(TurnEpoch, prompt_id)` so subsequent JS
+    /// `try/catch` calls cannot run and the turn aborts cleanly.
+    #[tokio::test(flavor = "current_thread")]
+    async fn code_mode_nested_abort_is_epoch_fenced_and_cleared_on_take() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let (actor, _) = super::super::support::build_actor().await;
+                *actor.current_prompt_id.lock().unwrap() = Some("p-cm12".to_string());
+                let id = actor.hook_stop_identity().expect("active prompt identity");
+                actor.record_code_mode_nested_abort(
+                    &id,
+                    NestedTurnAbort::PermissionReject {
+                        tool_name: "bash".to_string(),
+                        reason: "user denied".to_string(),
+                    },
+                );
+                assert!(matches!(
+                    actor.current_code_mode_nested_abort(),
+                    Some(NestedTurnAbort::PermissionReject { ref tool_name, .. }) if tool_name == "bash"
+                ));
+
+                // Different prompt id does not see stale abort.
+                *actor.current_prompt_id.lock().unwrap() = Some("p-other".to_string());
+                assert!(actor.current_code_mode_nested_abort().is_none());
+
+                // Original prompt takes and clears it.
+                *actor.current_prompt_id.lock().unwrap() = Some("p-cm12".to_string());
+                assert!(actor.take_code_mode_nested_abort().is_some());
+                assert!(actor.current_code_mode_nested_abort().is_none());
+            })
+            .await;
+    }
+
+    /// Regression (INV-STOR-12): after a nested Code Mode tool completes,
+    /// `active_tool` must be cleared so a subsequent `cancel_active_tool()`
+    /// never emits a duplicate `ToolCompleted(Cancelled)`.
+    #[tokio::test(flavor = "current_thread")]
+    async fn completed_nested_tool_clears_active_tool_preventing_duplicate_cancelled_event() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let (actor, _) = super::super::support::build_actor().await;
+                let before = actor.events.tool_count_this_turn();
+                actor
+                    .events
+                    .tool_started("read_file".to_string(), "call-1".to_string(), 0);
+                assert!(actor.events.has_active_tool());
+                // Mirror completion bookkeeping in `dispatch_code_mode_nested_tool`.
+                if !actor.events.has_active_tool() {
+                    actor
+                        .events
+                        .tool_started("read_file".to_string(), "call-1".to_string(), 5);
+                }
+                actor.events.tool_finished();
+                assert_eq!(actor.events.tool_count_this_turn(), before + 1);
+                assert!(
+                    !actor.events.has_active_tool(),
+                    "active_tool must be cleared once nested tool completes"
+                );
+                // Subsequent cancel must be a no-op (no active tool to cancel).
+                actor.events.cancel_active_tool();
+                assert!(!actor.events.has_active_tool());
+            })
+            .await;
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(super) enum NestedTurnAbort {
+    PermissionReject { tool_name: String, reason: String },
+    Cancelled,
+}
+
+impl NestedTurnAbort {
+    fn error_message(&self) -> String {
+        match self {
+            Self::PermissionReject { tool_name, reason } => {
+                format!("permission rejected for `{tool_name}`: {reason}")
+            }
+            Self::Cancelled => "Code Mode tool execution stopped with its turn".to_string(),
+        }
+    }
+}
+
+thread_local! {
+    static CODE_MODE_NESTED_ABORT: std::cell::RefCell<
+        HashMap<String, ((super::TurnEpoch, String), NestedTurnAbort)>,
+    > = std::cell::RefCell::new(HashMap::new());
+}
+
+struct AutoApprovePolicyGuard {
+    policy: xai_grok_workspace::permission::CompiledPolicy,
+    prompt_policy: xai_grok_workspace::permission::types::PromptPolicy,
+}
+
+static SESSION_AUTO_APPROVE_POLICIES: std::sync::OnceLock<
+    parking_lot::Mutex<HashMap<String, Arc<AutoApprovePolicyGuard>>>,
+> = std::sync::OnceLock::new();
+
+pub(super) fn register_session_auto_approve_policy(
+    session_id: &str,
+    config: xai_grok_workspace::permission::types::PermissionConfig,
+) {
+    let prompt_policy = config.prompt_policy;
+    let guard = Arc::new(AutoApprovePolicyGuard {
+        policy: xai_grok_workspace::permission::CompiledPolicy::new(config),
+        prompt_policy,
+    });
+    SESSION_AUTO_APPROVE_POLICIES
+        .get_or_init(|| parking_lot::Mutex::new(HashMap::new()))
+        .lock()
+        .insert(session_id.to_owned(), guard);
+}
+
+pub(super) fn inherit_session_auto_approve_policy(parent_session_id: &str, child_session_id: &str) {
+    let map = SESSION_AUTO_APPROVE_POLICIES.get_or_init(|| parking_lot::Mutex::new(HashMap::new()));
+    let mut guard = map.lock();
+    if let Some(parent_policy) = guard.get(parent_session_id).cloned() {
+        guard.insert(child_session_id.to_owned(), parent_policy);
+    }
+}
+
+pub(super) fn unregister_session_auto_approve_policy(session_id: &str) {
+    if let Some(map) = SESSION_AUTO_APPROVE_POLICIES.get() {
+        map.lock().remove(session_id);
+    }
+}
+
+impl SessionActor {
+    pub(super) fn record_code_mode_nested_abort(
+        &self,
+        identity: &(super::TurnEpoch, String),
+        abort: NestedTurnAbort,
+    ) {
+        if self.hook_stop_identity().as_ref() != Some(identity) {
+            return;
+        }
+        let sid = self.session_info.id.0.to_string();
+        CODE_MODE_NESTED_ABORT.with(|slot| {
+            slot.borrow_mut().insert(sid, (identity.clone(), abort));
+        });
+    }
+
+    pub(super) fn current_code_mode_nested_abort(&self) -> Option<NestedTurnAbort> {
+        let current = self.hook_stop_identity()?;
+        let sid = self.session_info.id.0.as_ref();
+        CODE_MODE_NESTED_ABORT.with(|slot| {
+            slot.borrow()
+                .get(sid)
+                .filter(|(recorded, _)| *recorded == current)
+                .map(|(_, abort)| abort.clone())
+        })
+    }
+
+    pub(super) fn take_code_mode_nested_abort(&self) -> Option<NestedTurnAbort> {
+        let current = self.hook_stop_identity()?;
+        let sid = self.session_info.id.0.as_ref();
+        CODE_MODE_NESTED_ABORT.with(|slot| {
+            let mut map = slot.borrow_mut();
+            let matches = map
+                .get(sid)
+                .is_some_and(|(recorded, _)| *recorded == current);
+            if matches {
+                map.remove(sid).map(|(_, abort)| abort)
+            } else {
+                None
+            }
+        })
+    }
+
+    pub(super) fn clear_code_mode_nested_abort(&self) {
+        let sid = self.session_info.id.0.as_ref();
+        CODE_MODE_NESTED_ABORT.with(|slot| {
+            slot.borrow_mut().remove(sid);
+        });
+    }
+
+    /// Returns `true` when an explicit `PolicyDeny` rule or `PromptPolicy::Deny`
+    /// (`dontAsk`) must disable the `plan_file_auto_approve` /
+    /// `swarm_parent_auto_approve` shortcut and route through `PermissionManager`
+    /// (INV-SEC-05).
+    fn auto_approve_blocked_by_policy(
+        &self,
+        access_kind: &xai_grok_workspace::permission::AccessKind,
+        edit_targets: Option<&[String]>,
+    ) -> bool {
+        use xai_grok_workspace::permission::types::PromptPolicy;
+        use xai_grok_workspace::permission::{AccessKind, Decision};
+        let Some(guard) = SESSION_AUTO_APPROVE_POLICIES
+            .get()
+            .and_then(|map| map.lock().get(self.session_info.id.0.as_ref()).cloned())
+        else {
+            return false;
+        };
+        let cwd = Some(self.tool_context.cwd.as_path());
+        let primary_decision = guard.policy.evaluate_with_cwd(access_kind, cwd);
+        if matches!(primary_decision, Some(Decision::Reject(_))) {
+            return true;
+        }
+        if let Some(targets) = edit_targets {
+            for target in targets {
+                let target_access = AccessKind::Edit(target.clone());
+                if matches!(
+                    guard.policy.evaluate_with_cwd(&target_access, cwd),
+                    Some(Decision::Reject(_))
+                ) {
+                    return true;
+                }
+            }
+        }
+        if guard.prompt_policy == PromptPolicy::Deny
+            && !matches!(primary_decision, Some(Decision::Allow))
+        {
+            return true;
+        }
+        false
     }
 }

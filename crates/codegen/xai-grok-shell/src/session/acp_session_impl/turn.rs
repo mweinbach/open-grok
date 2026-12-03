@@ -2889,6 +2889,7 @@ impl SessionActor {
         self.events.tool_finished();
         self.events
             .tool_started(call.name.clone(), ui_call_id.clone(), duration_ms);
+        self.events.tool_finished();
         self.signals_handle()
             .record_tool_duration(&call.name, &ui_call_id, duration_ms);
         self.emit_event(crate::session::events::Event::ToolCompleted {
@@ -4310,28 +4311,12 @@ impl SessionActor {
                     direct_tool_calls.push(patch_call);
                     continue;
                 }
-                let code_mode_exec_call = match code_mode_transport {
-                    Some(xai_grok_sampling_types::CodeModeTransport::NativeCustomGrammar) => {
-                        call.is_custom()
-                            && call.name == xai_grok_code_mode_protocol::PUBLIC_TOOL_NAME
-                    }
-                    Some(xai_grok_sampling_types::CodeModeTransport::FunctionEnvelope) => {
-                        !call.is_custom()
-                            && call.name == xai_grok_code_mode_protocol::PUBLIC_TOOL_NAME
-                    }
-                    Some(xai_grok_sampling_types::CodeModeTransport::Unsupported) => false,
-                    None => false,
-                };
-                let code_mode_control_call = code_mode_enabled
-                    && (code_mode_exec_call
-                        || (!call.is_custom()
-                            && call.name == xai_grok_code_mode_protocol::WAIT_TOOL_NAME));
-                let direct_only_call = code_mode_only
-                    && crate::session::code_mode::is_code_mode_direct_only_tool(&call.name);
-                if code_mode_control_call
-                    || (code_mode_only && !direct_only_call)
-                    || call.is_custom()
-                {
+                if should_route_to_code_mode_control(
+                    code_mode_enabled,
+                    code_mode_only,
+                    &call.name,
+                    call.is_custom(),
+                ) {
                     self.execute_code_mode_control_call(
                         &call,
                         &nested_tool_definitions,
@@ -4345,6 +4330,32 @@ impl SessionActor {
                     if let Some(stop) = self.current_hook_stop() {
                         self.flush_code_mode_hook_followups();
                         return Ok(hook_stop_outcome(stop));
+                    }
+                    if let Some(abort) = self.take_code_mode_nested_abort() {
+                        self.flush_code_mode_hook_followups();
+                        return Ok(match abort {
+                            super::tool_calls::NestedTurnAbort::PermissionReject {
+                                tool_name,
+                                reason,
+                            } => TurnOutcome::Cancelled {
+                                category: Some(
+                                    crate::session::events::CancellationCategory::PermissionRejected,
+                                ),
+                                context: Some(crate::session::commands::CancellationContext {
+                                    tool_name: Some(tool_name),
+                                    reason: Some(reason),
+                                    ..Default::default()
+                                }),
+                            },
+                            super::tool_calls::NestedTurnAbort::Cancelled => {
+                                TurnOutcome::Cancelled {
+                                    category: Some(
+                                        crate::session::events::CancellationCategory::MidTurnAbort,
+                                    ),
+                                    context: None,
+                                }
+                            }
+                        });
                     }
                     continue;
                 }
@@ -6035,6 +6046,53 @@ fn explicit_origin_controls_echo_without_prompt_id_inference() {
 
 fn allows_direct_bash_execution(policy: crate::session::InputPolicy) -> bool {
     policy.authority == InputAuthority::HumanIntent
+}
+
+/// Whether a model tool call must be routed into `execute_code_mode_control_call`
+/// instead of falling through to `direct_tool_calls`.
+///
+/// Whenever Code Mode is enabled (Mixed `CodeMode` OR `CodeModeOnly`), ANY call
+/// targeting `exec` or `wait` — regardless of whether the model emitted a
+/// function-shaped or custom-shaped call — routes to the Code Mode control path
+/// so mismatched transport shapes fail closed (INV-CM-03).
+fn should_route_to_code_mode_control(
+    code_mode_enabled: bool,
+    code_mode_only: bool,
+    tool_name: &str,
+    is_custom: bool,
+) -> bool {
+    let is_control_name = matches!(
+        tool_name,
+        xai_grok_code_mode_protocol::PUBLIC_TOOL_NAME | xai_grok_code_mode_protocol::WAIT_TOOL_NAME
+    );
+    let direct_only_call =
+        code_mode_only && crate::session::code_mode::is_code_mode_direct_only_tool(tool_name);
+    (code_mode_enabled && is_control_name) || (code_mode_only && !direct_only_call) || is_custom
+}
+
+#[test]
+fn mixed_code_mode_routes_mismatched_exec_and_wait_shapes_to_control_fail_closed() {
+    // Regression (INV-CM-03): function-shaped `exec` in Mixed CodeMode on Codex
+    // (`NativeCustomGrammar`) MUST NOT fall through to `direct_tool_calls`.
+    assert!(should_route_to_code_mode_control(
+        true, false, "exec", false
+    ));
+    assert!(should_route_to_code_mode_control(true, false, "exec", true));
+    assert!(should_route_to_code_mode_control(
+        true, false, "wait", false
+    ));
+    assert!(should_route_to_code_mode_control(true, false, "wait", true));
+    // Ordinary tools still stay direct in Mixed CodeMode.
+    assert!(!should_route_to_code_mode_control(
+        true,
+        false,
+        "read_file",
+        false
+    ));
+    // In Direct mode (Code Mode disabled), function-shaped tools are direct.
+    assert!(!should_route_to_code_mode_control(
+        false, false, "exec", false
+    ));
 }
 
 #[test]

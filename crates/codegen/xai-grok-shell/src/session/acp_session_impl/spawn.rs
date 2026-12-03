@@ -495,6 +495,12 @@ pub(crate) async fn spawn_session_actor(
         if let Some(handle) =
             inherited_permission_handle
         {
+            if let Some(parent_id) = startup_hints.parent_session_id.as_deref() {
+                super::tool_calls::inherit_session_auto_approve_policy(
+                    parent_id,
+                    session_info.id.0.as_ref(),
+                );
+            }
             let (_dummy_tx, dummy_rx) = mpsc::unbounded_channel::<PermissionEvent>();
             let deny_read_globs = handle.deny_read_globs();
             (handle, dummy_rx, deny_read_globs)
@@ -574,6 +580,12 @@ pub(crate) async fn spawn_session_actor(
             } else {
                 None
             };
+            if let Some(cfg) = permission_config.as_ref() {
+                super::tool_calls::register_session_auto_approve_policy(
+                    session_info.id.0.as_ref(),
+                    cfg.clone(),
+                );
+            }
             let (permissions, permission_events_rx) =
                 xai_grok_workspace::permission::spawn_permission_manager_with_hub(
                     session_info.id.clone(),

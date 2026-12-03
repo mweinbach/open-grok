@@ -242,6 +242,16 @@ where
         "dispatch_code_mode_nested_tool_streaming"
     );
     let mut extensions = xai_tool_runtime::TypedExtensions::new();
+    let origin = crate::session::telemetry::model_origin(
+        &prepared.invocation_id,
+        session_id,
+        None,
+        prepared.model_id.as_deref(),
+        &prepared.tool_id,
+        prepared.tool_version.as_deref(),
+    );
+    extensions.insert(origin);
+    extensions.insert(xai_grok_tools::types::source_summary::SourceSummarySlot::new());
     if let Some(binding) = &prepared.mcp_binding {
         extensions.insert(binding.clone());
     }
@@ -260,7 +270,7 @@ where
     let execute = toolset.tool_kind_map().get(&prepared.tool_name)
         == Some(&xai_grok_tools::types::tool::ToolKind::Execute);
     let name = prepared.tool_name.clone();
-    let args = prepared.parsed_args.clone();
+    let args = prepared.execution_arguments().clone();
     let call_id = prepared.tool_call_id.0.to_string();
     let command = sandbox_command(&toolset, &args);
     let cancellation = cancellation_token.clone();

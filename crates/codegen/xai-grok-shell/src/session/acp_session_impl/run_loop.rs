@@ -2592,6 +2592,9 @@ pub(super) async fn run_session_with_completion(
                             turn_end_queue.drain().await;
                             stop_mcp_dispatcher(&session, &mut mcp_dispatcher_task).await;
                             finish_session_exit_feedback(&session).await;
+                            super::tool_calls::unregister_session_auto_approve_policy(
+                                session.session_info.id.0.as_ref(),
+                            );
                             return;
                         }
                     }

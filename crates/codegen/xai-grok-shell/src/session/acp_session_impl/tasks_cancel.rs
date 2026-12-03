@@ -119,6 +119,7 @@ impl SessionActor {
     fn abort_turn_task(&self, task: &AgentTask, epoch: super::turn_report_slot::TurnEpoch) {
         task.abort();
         self.code_mode_hook_followups.borrow_mut().clear();
+        self.clear_code_mode_nested_abort();
         self.turn_report.release_aborted(epoch);
     }
 

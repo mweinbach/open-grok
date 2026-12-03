@@ -337,15 +337,41 @@ impl CodeModeRuntime {
         let max_output_tokens = parsed.max_output_tokens;
         let started_at = Instant::now();
         let session = self.session().await?;
-        let started_cell = session
-            .execute(ExecuteRequest {
-                tool_call_id: call_id.to_string(),
-                enabled_tools,
-                source: parsed.code,
-                yield_time_ms: parsed.yield_time_ms,
-                max_output_tokens,
-            })
-            .await?;
+        let execute_session = session.clone();
+        let execute_request = ExecuteRequest {
+            tool_call_id: call_id.to_string(),
+            enabled_tools,
+            source: parsed.code,
+            yield_time_ms: parsed.yield_time_ms,
+            max_output_tokens,
+        };
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let result = execute_session.execute(execute_request).await;
+            match result {
+                Ok(started_cell) => {
+                    let cell_id = started_cell.cell_id.clone();
+                    if started_tx.send(Ok(started_cell)).is_err() {
+                        // Caller was dropped/cancelled while admission was in flight;
+                        // deterministically terminate the newly admitted cell so it
+                        // cannot be orphaned in the V8 session (INV-CM-14).
+                        if let Err(error) = execute_session.terminate(cell_id.clone()).await {
+                            tracing::warn!(
+                                %error,
+                                cell_id = %cell_id,
+                                "failed to terminate orphaned Code Mode cell after cancelled exec admission"
+                            );
+                        }
+                    }
+                }
+                Err(error) => {
+                    let _ = started_tx.send(Err(error));
+                }
+            }
+        });
+        let started_cell = started_rx
+            .await
+            .map_err(|_| "Code Mode execution admission task stopped unexpectedly".to_string())??;
         let cell_id = started_cell.cell_id.clone();
         let owner = CODE_MODE_TURN_OWNER
             .try_with(Clone::clone)
@@ -1335,8 +1361,41 @@ pub(crate) fn collect_code_mode_tool_definitions(
                 && xai_grok_code_mode_protocol::is_code_mode_nested_tool(&definition.name)
         })
         .collect::<Vec<_>>();
+    // Sort deterministically: exact normalized-identifier matches win ties
+    // before raw-name lexical order so disambiguation suffixes are stable and
+    // never depend on input order (INV-CM-04).
+    definitions.sort_by(|left, right| {
+        left.name
+            .cmp(&right.name)
+            .then_with(|| {
+                (left.tool_name.name != left.name).cmp(&(right.tool_name.name != right.name))
+            })
+            .then_with(|| left.tool_name.name.cmp(&right.tool_name.name))
+    });
+    // Deduplicate only identical raw tool names; disambiguate distinct tools
+    // whose raw names collide after JS identifier normalization.
+    definitions.dedup_by(|left, right| left.tool_name.name == right.tool_name.name);
+    let reserved_bases: std::collections::HashSet<String> = definitions
+        .iter()
+        .map(|definition| definition.name.clone())
+        .collect();
+    let mut used_names = std::collections::HashSet::with_capacity(definitions.len());
+    for definition in &mut definitions {
+        if used_names.insert(definition.name.clone()) {
+            continue;
+        }
+        let base = definition.name.clone();
+        let mut suffix: usize = 2;
+        let disambiguated = loop {
+            let candidate = format!("{base}_{suffix}");
+            if !reserved_bases.contains(&candidate) && used_names.insert(candidate.clone()) {
+                break candidate;
+            }
+            suffix += 1;
+        };
+        definition.name = disambiguated;
+    }
     definitions.sort_by(|left, right| left.name.cmp(&right.name));
-    definitions.dedup_by(|left, right| left.name == right.name);
     definitions
 }
 
@@ -1457,12 +1516,58 @@ pub(crate) fn create_wait_tool() -> ToolSpec {
 #[derive(Debug, Deserialize, Eq, PartialEq)]
 struct WaitArguments {
     cell_id: String,
-    #[serde(default = "default_wait_yield_time_ms")]
+    #[serde(
+        default = "default_wait_yield_time_ms",
+        deserialize_with = "deserialize_json_integer_u64"
+    )]
     yield_time_ms: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_optional_json_integer_usize")]
     max_tokens: Option<usize>,
     #[serde(default)]
     terminate: bool,
+}
+
+fn json_number_to_u64(value: serde_json::Number) -> Result<u64, String> {
+    if let Some(u) = value.as_u64() {
+        return Ok(u);
+    }
+    if let Some(i) = value.as_i64() {
+        return u64::try_from(i).map_err(|_| format!("expected non-negative integer, got {i}"));
+    }
+    if let Some(f) = value.as_f64()
+        && f.is_finite()
+        && f >= 0.0
+        && f.fract() == 0.0
+        && f <= (u64::MAX as f64)
+    {
+        let u = f as u64;
+        if (u as f64) == f {
+            return Ok(u);
+        }
+    }
+    Err(format!("expected non-negative integer number, got {value}"))
+}
+
+fn deserialize_json_integer_u64<'de, D>(deserializer: D) -> Result<u64, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let num = serde_json::Number::deserialize(deserializer)?;
+    json_number_to_u64(num).map_err(serde::de::Error::custom)
+}
+
+fn deserialize_optional_json_integer_usize<'de, D>(
+    deserializer: D,
+) -> Result<Option<usize>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let opt = Option::<serde_json::Number>::deserialize(deserializer)?;
+    opt.map(|num| {
+        let u = json_number_to_u64(num).map_err(serde::de::Error::custom)?;
+        usize::try_from(u).map_err(|_| serde::de::Error::custom("integer out of usize range"))
+    })
+    .transpose()
 }
 
 fn default_wait_yield_time_ms() -> u64 {
@@ -2143,24 +2248,31 @@ mod tests {
     }
 
     #[test]
-    fn normalized_code_mode_name_collisions_keep_the_first_registered_tool() {
+    fn normalized_code_mode_name_collisions_disambiguate_deterministically() {
         let first = GrokToolDefinition::function(
             "foo-bar",
-            Some("FIRST_COLLISION_WINNER"),
+            Some("FIRST_COLLISION_TOOL"),
             json!({"type": "object"}),
         );
         let second = GrokToolDefinition::function(
             "foo_bar",
-            Some("SECOND_COLLISION_SHADOW"),
+            Some("SECOND_COLLISION_TOOL"),
             json!({"type": "object"}),
         );
 
         for code_mode_only in [false, true] {
             let collected = collect_code_mode_tool_definitions(&[first.clone(), second.clone()]);
-            assert_eq!(collected.len(), 1);
-            assert_eq!(collected[0].name, "foo_bar");
-            assert_eq!(collected[0].tool_name, ToolName::plain("foo-bar"));
-            assert_eq!(collected[0].description, "FIRST_COLLISION_WINNER");
+            assert_eq!(collected.len(), 2, "neither colliding tool may be dropped");
+            let exact = collected
+                .iter()
+                .find(|d| d.tool_name == ToolName::plain("foo_bar"))
+                .expect("exact foo_bar preserved");
+            let hyphen = collected
+                .iter()
+                .find(|d| d.tool_name == ToolName::plain("foo-bar"))
+                .expect("hyphen foo-bar preserved");
+            assert_eq!(exact.name, "foo_bar");
+            assert_eq!(hyphen.name, "foo_bar_2");
 
             let ClientTool::Custom {
                 description: Some(description),
@@ -2171,54 +2283,55 @@ mod tests {
             };
             if code_mode_only {
                 assert_eq!(description.matches("### `foo_bar`").count(), 1);
-                assert!(description.contains("FIRST_COLLISION_WINNER"));
-                assert!(!description.contains("SECOND_COLLISION_SHADOW"));
+                assert_eq!(description.matches("### `foo_bar_2`").count(), 1);
+                assert!(description.contains("FIRST_COLLISION_TOOL"));
+                assert!(description.contains("SECOND_COLLISION_TOOL"));
             } else {
                 assert_eq!(description.matches("### `foo_bar`").count(), 0);
             }
         }
 
+        // Order-independent deterministic disambiguation.
+        let forward = collect_code_mode_tool_definitions(&[first.clone(), second.clone()]);
         let reversed = collect_code_mode_tool_definitions(&[second, first]);
-        assert_eq!(reversed.len(), 1);
-        assert_eq!(reversed[0].tool_name, ToolName::plain("foo_bar"));
-        assert_eq!(reversed[0].description, "SECOND_COLLISION_SHADOW");
+        assert_eq!(forward, reversed);
     }
 
     #[test]
-    fn normalized_collision_winner_controls_deferred_exposure() {
-        let described_winner = collect_code_mode_tool_definitions(&[
+    fn normalized_collision_preserves_both_described_and_deferred_tools() {
+        let forward = collect_code_mode_tool_definitions(&[
             GrokToolDefinition::function(
                 "x-search",
-                Some("described winner"),
+                Some("described tool"),
                 json!({"type": "object"}),
             ),
             GrokToolDefinition::function(
                 "x_search",
-                Some("deferred shadow"),
+                Some("deferred tool"),
                 json!({"type": "object"}),
             ),
         ]);
-        let (described, deferred) = split_deferred_code_mode_tools(described_winner);
+        let (described, deferred) = split_deferred_code_mode_tools(forward.clone());
         assert_eq!(described.len(), 1);
-        assert!(deferred.is_empty());
+        assert_eq!(deferred.len(), 1);
         assert_eq!(described[0].tool_name, ToolName::plain("x-search"));
+        assert_eq!(described[0].name, "x_search_2");
+        assert_eq!(deferred[0].tool_name, ToolName::plain("x_search"));
+        assert_eq!(deferred[0].name, "x_search");
 
-        let deferred_winner = collect_code_mode_tool_definitions(&[
+        let reversed = collect_code_mode_tool_definitions(&[
             GrokToolDefinition::function(
                 "x_search",
-                Some("deferred winner"),
+                Some("deferred tool"),
                 json!({"type": "object"}),
             ),
             GrokToolDefinition::function(
                 "x-search",
-                Some("described shadow"),
+                Some("described tool"),
                 json!({"type": "object"}),
             ),
         ]);
-        let (described, deferred) = split_deferred_code_mode_tools(deferred_winner);
-        assert!(described.is_empty());
-        assert_eq!(deferred.len(), 1);
-        assert_eq!(deferred[0].tool_name, ToolName::plain("x_search"));
+        assert_eq!(forward, reversed);
     }
 
     #[test]
@@ -2855,5 +2968,120 @@ mod tests {
     fn unbound_runtime_reports_no_blocking_interaction() {
         let runtime = CodeModeRuntime::new();
         assert!(!runtime.blocking_interaction_pending());
+    }
+
+    /// Regression (INV-CM-04): colliding normalized JS identifiers must be
+    /// deterministically disambiguated instead of silently dropping tools.
+    #[test]
+    fn collect_code_mode_tool_definitions_disambiguates_normalized_collisions() {
+        let make_tool = |name: &str| {
+            GrokToolDefinition::function(
+                name,
+                Some(format!("desc for {name}")),
+                serde_json::json!({"type": "object"}),
+            )
+        };
+        let defs = collect_code_mode_tool_definitions(&[
+            make_tool("mcp__srv__list-items"),
+            make_tool("mcp__srv__list_items"),
+            make_tool("mcp__srv__list.items"),
+            make_tool("mcp__srv__list_items_2"),
+            // True duplicate raw tool name is still deduplicated.
+            make_tool("mcp__srv__list_items"),
+        ]);
+        assert_eq!(defs.len(), 4, "all 4 distinct tools must be preserved");
+        let raw_names: std::collections::BTreeSet<&str> =
+            defs.iter().map(|d| d.tool_name.name.as_str()).collect();
+        assert_eq!(
+            raw_names,
+            std::collections::BTreeSet::from([
+                "mcp__srv__list-items",
+                "mcp__srv__list.items",
+                "mcp__srv__list_items",
+                "mcp__srv__list_items_2",
+            ])
+        );
+        let js_names: std::collections::HashSet<&str> =
+            defs.iter().map(|d| d.name.as_str()).collect();
+        assert_eq!(
+            js_names.len(),
+            4,
+            "every preserved tool must have a unique JS identifier"
+        );
+        // Exact matches keep their unsuffixed names without being stolen by suffixes.
+        assert_eq!(
+            defs.iter()
+                .find(|d| d.tool_name.name == "mcp__srv__list_items")
+                .unwrap()
+                .name,
+            "mcp__srv__list_items"
+        );
+        assert_eq!(
+            defs.iter()
+                .find(|d| d.tool_name.name == "mcp__srv__list_items_2")
+                .unwrap()
+                .name,
+            "mcp__srv__list_items_2"
+        );
+    }
+
+    /// Regression (INV-CM-14): `WaitArguments` must accept schema-valid
+    /// integer-valued JSON floats (`5000.0`) while rejecting fractional/negative values.
+    #[test]
+    fn parse_wait_arguments_accepts_integer_valued_floats_and_rejects_fractional() {
+        let parsed = parse_wait_arguments(
+            r#"{"cell_id":"c1","yield_time_ms":5000.0,"max_tokens":2048.0,"terminate":false}"#,
+        )
+        .expect("integer-valued JSON floats must be accepted");
+        assert_eq!(parsed.cell_id, "c1");
+        assert_eq!(parsed.yield_time_ms, 5000);
+        assert_eq!(parsed.max_tokens, Some(2048));
+        assert!(!parsed.terminate);
+
+        assert!(
+            parse_wait_arguments(r#"{"cell_id":"c1","yield_time_ms":5000.5}"#).is_err(),
+            "fractional yield_time_ms must be rejected"
+        );
+        assert!(
+            parse_wait_arguments(r#"{"cell_id":"c1","max_tokens":-1.0}"#).is_err(),
+            "negative max_tokens must be rejected"
+        );
+    }
+
+    /// Regression (INV-CM-14): cancelling `CodeModeRuntime::exec` during
+    /// admission must terminate any admitted cell instead of orphaning it.
+    #[tokio::test(flavor = "current_thread")]
+    async fn cancelling_exec_during_admission_terminates_orphaned_cell() {
+        let runtime = CodeModeRuntime::new();
+        // Pre-initialize the session so `exec` goes straight to admission.
+        let _ = runtime.session().await.expect("session init");
+        // Start a long-running cell and immediately drop its future on the
+        // first poll so admission cancellation races with `session.execute`.
+        let exec_rt = Arc::clone(&runtime);
+        let fut = async move {
+            exec_rt
+                .exec("call-cancel-admit", "await new Promise(() => {});", &[])
+                .await
+        };
+        let mut pinned = Box::pin(fut);
+        // Poll once to spawn the admission task, then drop immediately.
+        let _ = futures::future::poll_fn(|cx| {
+            let _ = pinned.as_mut().poll(cx);
+            std::task::Poll::Ready(())
+        })
+        .await;
+        drop(pinned);
+        // Give the background admission task time to notice the dropped
+        // receiver and call `session.terminate(...)`.
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        // A subsequent quick cell must execute cleanly without hitting any
+        // wedged or leaked state, and `known_cells.live` must be empty.
+        assert!(runtime.known_cells.lock().live.is_empty());
+        let follow = runtime
+            .exec("call-after-cancel", "text('ok');", &[])
+            .await
+            .expect("follow-up exec must succeed");
+        assert!(follow.success);
+        drop(runtime);
     }
 }
