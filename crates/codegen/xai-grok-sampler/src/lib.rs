@@ -24,6 +24,7 @@ pub mod config;
 pub mod doom_loop;
 mod doom_loop_recovery;
 pub mod events;
+mod gemini_chain;
 pub mod handle;
 pub mod metrics;
 pub mod provider;

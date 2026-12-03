@@ -1323,6 +1323,15 @@ pub struct SamplingClient {
     codex_turn_state: Option<Arc<OnceLock<String>>>,
     /// Endpoint URL builder, resolved once from `base_url` + `query_params`.
     endpoint: EndpointTemplate,
+    /// Stateful Interactions chaining; `None` keeps the stateless full replay.
+    gemini_chain: Option<GeminiChainHandle>,
+}
+
+/// Process-wide interaction registry plus this client's key/endpoint scope.
+#[derive(Clone)]
+struct GeminiChainHandle {
+    registry: Arc<crate::gemini_chain::GeminiChainRegistry>,
+    credential_scope: u64,
 }
 
 impl std::fmt::Debug for SamplingClient {
@@ -1337,6 +1346,7 @@ impl std::fmt::Debug for SamplingClient {
             )
             .field("has_bearer_resolver", &self.bearer_resolver.is_some())
             .field("has_codex_turn_state", &self.codex_turn_state.is_some())
+            .field("gemini_stateful_interactions", &self.gemini_chain.is_some())
             .finish()
     }
 }
@@ -1719,6 +1729,19 @@ impl SamplingClient {
 
         let endpoint = EndpointTemplate::new(&config.base_url, &config.query_params);
 
+        // Only the official Gemini route opts in (the shell stamps the flag),
+        // and only with a construction-time key the scope can bind to.
+        let gemini_chain = (config.api_backend == ApiBackend::GeminiInteractions
+            && config.provider == xai_grok_sampling_types::ModelProvider::Gemini
+            && wire_capabilities.gemini_stateful_interactions)
+            .then_some(config.api_key.as_deref())
+            .flatten()
+            .filter(|key| !key.is_empty())
+            .map(|key| GeminiChainHandle {
+                registry: crate::gemini_chain::global_registry(),
+                credential_scope: crate::gemini_chain::credential_scope(&config.base_url, key),
+            });
+
         Ok(Self {
             http,
             default_headers: headers,
@@ -1730,6 +1753,7 @@ impl SamplingClient {
             header_injector: config.header_injector,
             codex_turn_state,
             endpoint,
+            gemini_chain,
         })
     }
 
@@ -3882,68 +3906,98 @@ impl SamplingClient {
         }
         wire_req.stream = Some(true);
 
-        let SentRequest {
-            builder,
-            sent_bearer,
-        } = self.post(&url);
-
-        let http_request = builder
-            .header(ACCEPT, HeaderValue::from_static("text/event-stream"))
-            .json(&wire_req);
-
-        let built_request = http_request.build().map_err(|e| {
-            tracing::error!("Failed to build HTTP request: {}", e);
-            SamplingError::Http(e)
-        })?;
-
-        tracing::debug!(
-            url = %built_request.url(),
-            method = %built_request.method(),
-            "Sending Gemini Interactions stream request"
-        );
-        Self::log_request_headers(&built_request, "gemini_interactions");
-
-        let response = self.http.execute(built_request).await.map_err(|e| {
-            tracing::debug!("HTTP request failed: {}", e);
-            record_stream_request_failure(&e);
-            e
-        })?;
-
-        let status = response.status();
-        if !status.is_success() {
-            if status == reqwest::StatusCode::UNAUTHORIZED {
-                self.record_401_attribution(
-                    crate::attribution::SamplingConsumer::GeminiInteractionsStream,
-                    sent_bearer.as_deref(),
-                );
-                let body = response.bytes().await.unwrap_or_default();
-                let server_message = user_facing_api_error_message(status, body.as_ref());
-                return Err(auth_rejected(
-                    format!("Unauthorized (401) from {url}: {server_message}"),
-                    sent_bearer.as_deref(),
-                ));
+        // Stateful routes store each interaction and continue the newest one
+        // this history extends, sending only the new steps. Everything else
+        // keeps the stateless `store: false` full replay.
+        let chain = self.gemini_chain.as_ref().map(|handle| {
+            (
+                Arc::clone(&handle.registry),
+                crate::gemini_chain::chain_scope(handle.credential_scope, &wire_req.model),
+            )
+        });
+        let mut chain_input: Option<Vec<u64>> = None;
+        let mut chained: Option<(
+            String,
+            xai_grok_sampling_types::gemini_interactions::InteractionInput,
+        )> = None;
+        if let Some((registry, scope)) = &chain {
+            wire_req.store = Some(true);
+            if let xai_grok_sampling_types::gemini_interactions::InteractionInput::Steps(steps) =
+                &wire_req.input
+            {
+                let fingerprints = crate::gemini_chain::step_fingerprints(steps);
+                match registry.plan(*scope, steps, &fingerprints) {
+                    crate::gemini_chain::ChainPlan::Continue {
+                        previous_interaction_id,
+                        delta_start,
+                    } => {
+                        let total_steps = steps.len();
+                        let delta = steps[delta_start..].to_vec();
+                        tracing::info!(
+                            target: crate::sampling_log::TARGET,
+                            event = "gemini_interaction_chain",
+                            decision = "continue",
+                            previous_interaction_id = %previous_interaction_id,
+                            total_steps,
+                            sent_steps = total_steps - delta_start,
+                            "continuing stored Gemini interaction"
+                        );
+                        let full_input = std::mem::replace(
+                            &mut wire_req.input,
+                            xai_grok_sampling_types::gemini_interactions::InteractionInput::Steps(
+                                delta,
+                            ),
+                        );
+                        wire_req.previous_interaction_id = Some(previous_interaction_id.clone());
+                        chained = Some((previous_interaction_id, full_input));
+                    }
+                    crate::gemini_chain::ChainPlan::Fresh => {
+                        tracing::info!(
+                            target: crate::sampling_log::TARGET,
+                            event = "gemini_interaction_chain",
+                            decision = "fresh",
+                            total_steps = steps.len(),
+                            "starting a stored Gemini interaction with full history"
+                        );
+                    }
+                }
+                chain_input = Some(fingerprints);
             }
-            let model_metadata = extract_model_metadata(response.headers());
-            let retry_after_secs = extract_retry_after(response.headers());
-            let should_retry = extract_should_retry(response.headers());
-            let bytes = response.bytes().await?;
-            let message = user_facing_api_error_message(status, bytes.as_ref());
-            tracing::error!(
-                status = %status,
-                error_message = %message,
-                body_preview = %Self::body_preview(bytes.as_ref()),
-                model_id = %model,
-                "Gemini Interactions API error"
-            );
-            return Err(SamplingError::Api {
-                status,
-                message,
-                model_metadata,
-                retry_after_secs,
-                should_retry,
-                error_code: parse_error_code(bytes.as_ref()),
-            });
         }
+
+        let response = match self.send_gemini_interactions(&url, &wire_req, &model).await {
+            Ok(response) => response,
+            Err(err) => {
+                let fallback = match (&err, chained.take(), &chain) {
+                    (SamplingError::Api { status, .. }, Some(chained), Some((registry, scope)))
+                        if crate::gemini_chain::is_stale_chain_status(*status) =>
+                    {
+                        Some((*status, chained, registry, *scope))
+                    }
+                    _ => None,
+                };
+                let Some((status, (previous_interaction_id, full_input), registry, scope)) =
+                    fallback
+                else {
+                    return Err(err);
+                };
+                // The stored interaction expired or is unknown to this
+                // key/project: forget it and replay the full history once.
+                tracing::warn!(
+                    target: crate::sampling_log::TARGET,
+                    event = "gemini_interaction_chain",
+                    decision = "fallback_full_replay",
+                    status = %status,
+                    previous_interaction_id = %previous_interaction_id,
+                    "stored Gemini interaction rejected; resending full history"
+                );
+                registry.forget(scope, &previous_interaction_id);
+                wire_req.input = full_input;
+                wire_req.previous_interaction_id = None;
+                self.send_gemini_interactions(&url, &wire_req, &model)
+                    .await?
+            }
+        };
 
         let model_metadata = extract_model_metadata(response.headers());
 
@@ -4013,7 +4067,86 @@ impl SamplingClient {
             })
             .boxed();
 
+        let events = match (chain, chain_input) {
+            (Some((registry, scope)), Some(input)) => {
+                crate::gemini_chain::record_on_success(events, registry, scope, input)
+            }
+            _ => events,
+        };
+
         Ok((events, model_metadata))
+    }
+
+    /// POST one Interactions request; non-success statuses become errors.
+    async fn send_gemini_interactions(
+        &self,
+        url: &str,
+        wire_req: &xai_grok_sampling_types::gemini_interactions::CreateInteractionRequest,
+        model: &str,
+    ) -> Result<reqwest::Response> {
+        let SentRequest {
+            builder,
+            sent_bearer,
+        } = self.post(url);
+
+        let http_request = builder
+            .header(ACCEPT, HeaderValue::from_static("text/event-stream"))
+            .json(wire_req);
+
+        let built_request = http_request.build().map_err(|e| {
+            tracing::error!("Failed to build HTTP request: {}", e);
+            SamplingError::Http(e)
+        })?;
+
+        tracing::debug!(
+            url = %built_request.url(),
+            method = %built_request.method(),
+            "Sending Gemini Interactions stream request"
+        );
+        Self::log_request_headers(&built_request, "gemini_interactions");
+
+        let response = self.http.execute(built_request).await.map_err(|e| {
+            tracing::debug!("HTTP request failed: {}", e);
+            record_stream_request_failure(&e);
+            e
+        })?;
+
+        let status = response.status();
+        if status.is_success() {
+            return Ok(response);
+        }
+        if status == reqwest::StatusCode::UNAUTHORIZED {
+            self.record_401_attribution(
+                crate::attribution::SamplingConsumer::GeminiInteractionsStream,
+                sent_bearer.as_deref(),
+            );
+            let body = response.bytes().await.unwrap_or_default();
+            let server_message = user_facing_api_error_message(status, body.as_ref());
+            return Err(auth_rejected(
+                format!("Unauthorized (401) from {url}: {server_message}"),
+                sent_bearer.as_deref(),
+            ));
+        }
+        let model_metadata = extract_model_metadata(response.headers());
+        let retry_after_secs = extract_retry_after(response.headers());
+        let should_retry = extract_should_retry(response.headers());
+        let bytes = response.bytes().await?;
+        let message = user_facing_api_error_message(status, bytes.as_ref());
+        tracing::error!(
+            status = %status,
+            error_message = %message,
+            body_preview = %Self::body_preview(bytes.as_ref()),
+            model_id = %model,
+            "Gemini Interactions API error"
+        );
+        Err(SamplingError::Api {
+            status,
+            message,
+            model_metadata,
+            retry_after_secs,
+            should_retry,
+            error_code: parse_error_code(bytes.as_ref()),
+        })
     }
 
     // =========================================================================

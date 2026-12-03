@@ -91,6 +91,13 @@ pub struct ModelWireCapabilities {
     /// Gemini: model rejects explicit `temperature` and `top_p` sampling parameters.
     #[serde(default)]
     pub omits_sampling_params: bool,
+    /// Official Gemini Interactions route: send `store: true` and chain turns
+    /// with `previous_interaction_id` so the server holds history (and its
+    /// implicit cache) instead of receiving a full stateless replay. The shell
+    /// sets this only for the trusted Google endpoint and honours
+    /// `[gemini] stateful_interactions = false`.
+    #[serde(default)]
+    pub gemini_stateful_interactions: bool,
 }
 
 impl ModelWireCapabilities {
@@ -100,6 +107,7 @@ impl ModelWireCapabilities {
             && !self.rejects_minimal_effort
             && !self.supports_xhigh_effort
             && !self.omits_sampling_params
+            && !self.gemini_stateful_interactions
     }
 
     pub fn encode_header_value(&self) -> String {
@@ -119,6 +127,9 @@ impl ModelWireCapabilities {
         if self.omits_sampling_params {
             flags.push("omit_sampling");
         }
+        if self.gemini_stateful_interactions {
+            flags.push("gemini_stateful");
+        }
         flags.join(",")
     }
 
@@ -131,6 +142,7 @@ impl ModelWireCapabilities {
                 "reject_minimal" => caps.rejects_minimal_effort = true,
                 "keep_xhigh" => caps.supports_xhigh_effort = true,
                 "omit_sampling" => caps.omits_sampling_params = true,
+                "gemini_stateful" => caps.gemini_stateful_interactions = true,
                 _ => {}
             }
         }
@@ -2642,6 +2654,28 @@ impl From<crate::messages::MessagesRequest> for MessagesRequestWrapper {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn gemini_stateful_interactions_round_trips_through_internal_header() {
+        let caps = ModelWireCapabilities {
+            gemini_stateful_interactions: true,
+            ..Default::default()
+        };
+        assert!(!caps.is_default());
+        let mut headers = indexmap::IndexMap::new();
+        caps.stamp_headers(&mut headers);
+        let encoded = headers
+            .get(INTERNAL_WIRE_CAPABILITIES_HEADER)
+            .expect("non-default caps are stamped");
+        assert_eq!(ModelWireCapabilities::decode_header_value(encoded), caps);
+
+        // Stateless stays the default: an unstamped route never opts in.
+        assert!(!ModelWireCapabilities::default().gemini_stateful_interactions);
+        assert!(
+            !ModelWireCapabilities::decode_header_value("omit_sampling,keep_xhigh")
+                .gemini_stateful_interactions
+        );
+    }
 
     #[test]
     fn built_in_provider_profiles_are_complete_and_serde_capable() {
