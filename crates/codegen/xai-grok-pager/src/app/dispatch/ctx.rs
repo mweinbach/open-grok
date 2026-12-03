@@ -12,13 +12,30 @@ use agent_client_protocol as acp;
 /// to delete") stay separate.
 pub(super) const NO_SESSION_NOTICE: &str = "No active session";
 
-/// The active agent's root session id, if any. Used to scope server-queue
-/// edit Effects to the foregrounded session.
-pub(super) fn active_agent_session_id(app: &AppView) -> Option<acp::SessionId> {
-    let ActiveView::Agent(id) = app.active_view else {
-        return None;
-    };
-    app.agents.get(&id)?.session.session_id.clone()
+/// The currently viewed agent's actual session id (resolving to the child
+/// subagent's session id when a subagent view is focused, matching
+/// [`with_active_agent`] / [`get_active_agent`]).
+pub(super) fn active_viewed_session_id(app: &AppView) -> Option<acp::SessionId> {
+    get_active_agent(app)?.session.session_id.clone()
+}
+
+/// Whether the currently viewed agent is a read-only subagent view.
+pub(super) fn active_view_is_subagent(app: &AppView) -> bool {
+    get_active_agent(app).is_some_and(|agent| agent.is_subagent_view)
+}
+
+/// Whether `server_id` names a protected (`VisibleProtected` / `parent_agent_message`)
+/// server-queued row on the currently viewed agent.
+pub(super) fn is_protected_server_queue_row(app: &AppView, server_id: &str) -> bool {
+    if crate::views::queue_pane::is_protected_server_row(server_id, "") {
+        return true;
+    }
+    get_active_agent(app).is_some_and(|agent| {
+        agent
+            .shared_queue
+            .iter()
+            .any(|e| e.id == server_id && crate::views::queue_pane::is_protected_server_wire(e))
+    })
 }
 
 pub(super) fn sync_active_permission_mode_mirror(app: &mut AppView) {

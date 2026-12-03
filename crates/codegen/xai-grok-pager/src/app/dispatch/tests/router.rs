@@ -3374,3 +3374,217 @@ fn stale_switch_model_complete_does_not_drain_queue_or_overwrite_newer_model() {
         "late M1 completion must never overwrite settled M2"
     );
 }
+
+#[test]
+fn protected_parent_agent_message_rows_are_immutable_in_queue_pane_and_dispatch() {
+    use crate::actions::ActionRegistry;
+    use crate::app::prompt_queue::QueueEntryWire;
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    let mut app = test_app_with_agent();
+    let id = AgentId(0);
+    let protected_wire = QueueEntryWire {
+        id: "parent-message-1".into(),
+        text: "<agent_message>continue work</agent_message>".into(),
+        position: 0,
+        kind: "parent_agent_message".into(),
+        version: 1,
+        owner: None,
+        last_editor: None,
+        combined_texts: None,
+    };
+    let ordinary_wire = QueueEntryWire {
+        id: "user-prompt-2".into(),
+        text: "ordinary user followup".into(),
+        position: 1,
+        kind: "prompt".into(),
+        version: 1,
+        owner: None,
+        last_editor: None,
+        combined_texts: None,
+    };
+
+    {
+        let agent = app.agents.get_mut(&id).unwrap();
+        agent.session.state = crate::app::agent::AgentState::TurnRunning;
+        agent.shared_queue = vec![protected_wire.clone(), ordinary_wire.clone()];
+        agent.sync_queue_pane();
+        let ids = agent.queue.entry_ids();
+        assert_eq!(ids.len(), 2);
+        let first_ref = agent.queue.row_ref(ids[0]).expect("first row");
+        assert!(
+            first_ref.protected,
+            "parent_agent_message row must be protected"
+        );
+        assert!(
+            !agent.held_queue_top_sendable(),
+            "protected top row must not be advertised as send-now"
+        );
+        agent.queue.list_state.select_by_id(ids[0]);
+
+        let registry = ActionRegistry::new(Vec::new());
+        for key in [
+            KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE),
+            KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE),
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            KeyEvent::new(KeyCode::Char('J'), KeyModifiers::SHIFT),
+            KeyEvent::new(KeyCode::Char('K'), KeyModifiers::SHIFT),
+        ] {
+            assert!(
+                agent.queue.handle_key(&key, &registry).is_none(),
+                "QueuePane must disallow mutation key {key:?} on protected row"
+            );
+        }
+        // Direct force_interject_queue_row on protected row must also refuse.
+        let outcome = agent.force_interject_queue_row(ids[0]);
+        assert!(
+            !matches!(outcome, crate::app::app_view::InputOutcome::Action(_)),
+            "force_interject_queue_row must refuse protected row"
+        );
+        // Direct enter_queue_edit must not load XML into composer.
+        agent.enter_queue_edit(ids[0], true, Some(first_ref));
+        assert!(
+            matches!(
+                agent.prompt_mode,
+                crate::app::agent_view::PromptMode::Normal
+            ),
+            "enter_queue_edit must not enter EditingQueued for protected row"
+        );
+        assert!(agent.prompt.text().is_empty());
+    }
+
+    // Dispatch-layer defense in depth: QueueRemoveShared, QueueEditShared,
+    // QueueInterjectShared on protected row must emit ZERO effects, paint ZERO
+    // fake user bubbles, and leave send_now_painted_blocks empty so the row is
+    // never hidden from QueuePane.
+    let initial_scrollback_len = app.agents[&id].scrollback.len();
+    assert!(
+        dispatch(
+            Action::QueueRemoveShared {
+                id: "parent-message-1".into(),
+                expected_version: 1,
+            },
+            &mut app,
+        )
+        .is_empty()
+    );
+    assert!(
+        dispatch(
+            Action::QueueEditShared {
+                id: "parent-message-1".into(),
+                new_text: "hijacked".into(),
+            },
+            &mut app,
+        )
+        .is_empty()
+    );
+    assert!(
+        dispatch(
+            Action::QueueInterjectShared {
+                id: "parent-message-1".into(),
+                expected_version: 1,
+                new_text: None,
+            },
+            &mut app,
+        )
+        .is_empty()
+    );
+    let agent = &app.agents[&id];
+    assert_eq!(
+        agent.scrollback.len(),
+        initial_scrollback_len,
+        "rejected protected send-now must never paint a fake user bubble"
+    );
+    assert!(
+        agent.send_now_painted_blocks.is_empty(),
+        "rejected protected send-now must never record send_now_painted_blocks"
+    );
+    assert!(agent.expect_send_now_cancel.is_none());
+    assert!(
+        crate::views::queue_pane::visible_held_server_row(
+            "parent-message-1",
+            agent.session.current_prompt_id.as_deref(),
+            agent.expect_send_now_cancel.as_deref(),
+            &agent.send_now_painted_blocks,
+        ),
+        "protected row must remain visible in QueuePane"
+    );
+}
+
+#[test]
+fn subagent_view_disallows_cross_session_queue_mutations_and_fake_bubbles() {
+    use crate::app::prompt_queue::QueueEntryWire;
+
+    let mut app = test_app_with_agent();
+    let parent_id = AgentId(0);
+    let child_key = "child-subagent-sid".to_string();
+    let child_row = QueueEntryWire {
+        id: "child-row-1".into(),
+        text: "child queued item".into(),
+        position: 0,
+        kind: "prompt".into(),
+        version: 1,
+        owner: None,
+        last_editor: None,
+        combined_texts: None,
+    };
+
+    {
+        let child_session = make_test_agent_session(&app, parent_id, &child_key);
+        let mut child_view = AgentView::new(child_session, ScrollbackState::new());
+        child_view.is_subagent_view = true;
+        child_view.session.state = crate::app::agent::AgentState::TurnRunning;
+        child_view.shared_queue = vec![child_row];
+        child_view.sync_queue_pane();
+        assert!(child_view.is_subagent_view);
+
+        let parent = app.agents.get_mut(&parent_id).unwrap();
+        parent
+            .subagent_views
+            .insert(child_key.clone(), Box::new(child_view));
+        parent.active_subagent = Some(child_key.clone());
+    }
+
+    // Subagent view must never route QueueRemoveShared / QueueReorderShared /
+    // QueueEditShared / QueueInterjectShared to the parent session or paint a
+    // fake bubble onto the child.
+    let child_scrollback_before = app.agents[&parent_id].subagent_views[&child_key]
+        .scrollback
+        .len();
+    assert!(
+        dispatch(
+            Action::QueueRemoveShared {
+                id: "child-row-1".into(),
+                expected_version: 1,
+            },
+            &mut app,
+        )
+        .is_empty()
+    );
+    assert!(
+        dispatch(
+            Action::QueueEditShared {
+                id: "child-row-1".into(),
+                new_text: "edited".into(),
+            },
+            &mut app,
+        )
+        .is_empty()
+    );
+    assert!(
+        dispatch(
+            Action::QueueInterjectShared {
+                id: "child-row-1".into(),
+                expected_version: 1,
+                new_text: None,
+            },
+            &mut app,
+        )
+        .is_empty()
+    );
+    let child = &app.agents[&parent_id].subagent_views[&child_key];
+    assert_eq!(child.shared_queue.len(), 1);
+    assert_eq!(child.scrollback.len(), child_scrollback_before);
+    assert!(child.send_now_painted_blocks.is_empty());
+    assert!(child.expect_send_now_cancel.is_none());
+}

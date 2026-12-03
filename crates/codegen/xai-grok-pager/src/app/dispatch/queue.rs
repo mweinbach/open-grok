@@ -3,7 +3,7 @@
 //! ([`maybe_drain_queue`]), the turn-start shim, and the queue-interject
 //! action arm. Split out of `dispatch.rs` verbatim (pure code motion).
 
-use super::ctx::{NO_SESSION_NOTICE, active_agent_session_id, with_active_agent};
+use super::ctx::{NO_SESSION_NOTICE, with_active_agent};
 use crate::acp::meta::user_prompt_meta;
 use crate::app::actions::Effect;
 use crate::app::agent::{AgentCommand, AgentId};
@@ -1301,6 +1301,18 @@ pub(super) fn dispatch_queue_interject_shared(
     expected_version: u64,
     new_text: Option<String>,
 ) -> Vec<Effect> {
+    if super::ctx::active_view_is_subagent(app) {
+        with_active_agent(app, |agent| {
+            agent.show_toast("Subagent queue is read-only");
+        });
+        return vec![];
+    }
+    if super::ctx::is_protected_server_queue_row(app, &id) {
+        with_active_agent(app, |agent| {
+            agent.show_toast("Protected agent follow-up cannot be promoted");
+        });
+        return vec![];
+    }
     if let ActiveView::Agent(agent_id) = app.active_view
         && let Some(agent) = app.agents.get_mut(&agent_id)
         && (agent.session.provider_rebind_pending
@@ -1321,7 +1333,7 @@ pub(super) fn dispatch_queue_interject_shared(
         agent.show_toast(notice);
         return vec![];
     }
-    match active_agent_session_id(app) {
+    match super::ctx::active_viewed_session_id(app) {
         Some(session_id) => {
             with_active_agent(app, |agent| {
                 // Edited override is user-typed text — keep it Ctrl+R recallable.
@@ -1380,6 +1392,13 @@ pub(super) fn dispatch_run_edited_queued_command(
         app.show_toast("Open the session to run this command");
         return vec![];
     };
+    if super::ctx::active_view_is_subagent(app)
+        || server
+            .as_ref()
+            .is_some_and(|s| super::ctx::is_protected_server_queue_row(app, &s.id))
+    {
+        return vec![];
+    }
     // The screen-mode refusal is resolved the executor's way (`get_for_dispatch` → `mode_support`)
     // so it cannot disagree with `dispatch_send_prompt_inner`; that path's restricted-command
     // upsell can't fire here because the classifier already required the same lookup.

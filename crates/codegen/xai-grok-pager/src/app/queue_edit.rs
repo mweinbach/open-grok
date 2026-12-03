@@ -235,8 +235,21 @@ impl AgentView {
 
     /// Enter editing mode for the queue row selected via
     /// `QueueEvent::EditSelected` (called from `handle_queue_key`).
-    pub(super) fn enter_queue_edit(&mut self, id: u64, is_server: bool, row: Option<QueueRowRef>) {
+    pub(in crate::app) fn enter_queue_edit(
+        &mut self,
+        id: u64,
+        is_server: bool,
+        row: Option<QueueRowRef>,
+    ) {
         use crate::app::agent::QueueEntryKind;
+        if self.is_subagent_view {
+            self.show_toast("Subagent queue is read-only");
+            return;
+        }
+        if row.as_ref().is_some_and(|r| r.protected) {
+            self.show_toast("Protected agent follow-up cannot be edited");
+            return;
+        }
         // Still an optimistic echo: its `session/prompt` RPC is in flight, so
         // the shell has no row to hold yet — the `hold_edit` would no-op and
         // the later-confirmed row could be absorbed while the composer edits
@@ -266,6 +279,7 @@ impl AgentView {
                     self.shared_queue
                         .iter()
                         .find(|e| e.id == server_id)
+                        .filter(|w| !crate::views::queue_pane::is_protected_server_wire(w))
                         .map(|w| {
                             (
                                 w.text.clone(),

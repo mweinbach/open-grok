@@ -76,7 +76,7 @@ impl AgentView {
     /// chord share this path; queue-pane selection / mouse "Send now" keep
     /// intentional selection. Returns `None` when there is nothing to send.
     pub(super) fn try_send_now_queued_from_prompt(&mut self) -> Option<InputOutcome> {
-        if !self.session.state.is_turn_running() {
+        if self.is_subagent_view || !self.session.state.is_turn_running() {
             return None;
         }
         self.sync_queue_pane();
@@ -235,10 +235,13 @@ impl AgentView {
     /// (`force_interject_queue_row` refuses bash / client-expanded rows with
     /// a toast, so advertising Enter for them would over-promise).
     pub(crate) fn held_queue_top_sendable(&self) -> bool {
+        if self.is_subagent_view {
+            return false;
+        }
         let running = self.session.current_prompt_id.as_deref();
         let send_now = self.expect_send_now_cancel.as_deref();
         // Merge order: server rows render (and send) first.
-        if self.shared_queue.iter().any(|e| {
+        if let Some(first_visible_server) = self.shared_queue.iter().find(|e| {
             crate::views::queue_pane::visible_held_server_row(
                 &e.id,
                 running,
@@ -246,7 +249,7 @@ impl AgentView {
                 &self.send_now_painted_blocks,
             )
         }) {
-            return true;
+            return !crate::views::queue_pane::is_protected_server_wire(first_visible_server);
         }
         self.session.pending_prompts.front().is_some_and(|p| {
             p.kind == crate::app::agent::QueueEntryKind::Prompt && p.wire_matches_display()
@@ -323,17 +326,28 @@ impl AgentView {
         }
         let server_id = row.server_id?;
         let wire = self.shared_queue.iter().find(|e| e.id == server_id)?;
+        if crate::views::queue_pane::is_protected_server_wire(wire) {
+            return Some(false);
+        }
         Some(kind_from_wire(&wire.kind) == QueueEntryKind::Prompt)
     }
 
     /// Send one merged-queue row now (cancel-and-send), by selection id. The
     /// shell cancels the running turn and runs this row as the next turn.
     pub(in crate::app) fn force_interject_queue_row(&mut self, id: u64) -> InputOutcome {
+        if self.is_subagent_view {
+            self.show_toast("Subagent queue is read-only");
+            return InputOutcome::Changed;
+        }
         if !self.session.state.is_turn_running() {
             self.show_toast("No turn running — prompt will send when ready");
             return InputOutcome::Changed;
         }
         let row = self.queue.row_ref(id);
+        if row.as_ref().is_some_and(|r| r.protected) {
+            self.show_toast("Protected agent follow-up cannot be promoted");
+            return InputOutcome::Changed;
+        }
         let is_server = matches!(
             row.as_ref().map(|r| r.origin),
             Some(crate::views::queue_pane::QueueRowOrigin::Server)
@@ -529,11 +543,19 @@ impl AgentView {
 
         // Queue-specific actions (delete, edit, reorder). `x`/Delete = row delete.
         if let Some(event) = self.queue.handle_key(key, registry) {
+            if self.is_subagent_view {
+                self.show_toast("Subagent queue is read-only");
+                return InputOutcome::Changed;
+            }
             // Resolve the selected row's origin so edits route correctly:
             // Server-origin rows go to the agent as `x.ai/queue/*`
             // commands (the rebroadcast is the source of truth); Local rows
             // keep today's in-place mutation.
             let row = self.queue.row_ref(Self::queue_event_id(&event));
+            if row.as_ref().is_some_and(|r| r.protected) {
+                self.show_toast("Protected agent follow-up cannot be modified");
+                return InputOutcome::Changed;
+            }
             let is_server = matches!(row.as_ref().map(|r| r.origin), Some(QueueRowOrigin::Server));
 
             match event {
@@ -638,28 +660,37 @@ impl AgentView {
     }
 
     /// Reorder payload for `x.ai/queue/reorder`. Omit only running; include
-    /// send-now in the list but do not swap past it (shell ranks missing ids last).
+    /// send-now and protected rows in the list but do not swap past them
+    /// (shell ranks missing ids last and rejects protected row mutation).
     fn server_queue_reordered(&self, selection_id: u64, up: bool) -> Option<Vec<String>> {
-        let server_id = self.queue.row_ref(selection_id)?.server_id?;
+        if self.is_subagent_view {
+            return None;
+        }
+        let row = self.queue.row_ref(selection_id)?;
+        if row.protected {
+            return None;
+        }
+        let server_id = row.server_id?;
         let running = self.session.current_prompt_id.as_deref();
         let send_now = self.expect_send_now_cancel.as_deref();
-        let all_ids: Vec<String> = self
-            .shared_queue
-            .iter()
-            .filter(|e| Some(e.id.as_str()) != running)
-            .map(|e| e.id.clone())
-            .collect();
-        let mut swappable: Vec<String> = all_ids
-            .iter()
-            .filter(|id| {
-                crate::views::queue_pane::visible_held_server_row(
-                    id,
+        let is_swappable = |entry: &crate::app::prompt_queue::QueueEntryWire| {
+            !crate::views::queue_pane::is_protected_server_wire(entry)
+                && crate::views::queue_pane::visible_held_server_row(
+                    &entry.id,
                     running,
                     send_now,
                     &self.send_now_painted_blocks,
                 )
-            })
-            .cloned()
+        };
+        let all_entries: Vec<&crate::app::prompt_queue::QueueEntryWire> = self
+            .shared_queue
+            .iter()
+            .filter(|e| Some(e.id.as_str()) != running)
+            .collect();
+        let mut swappable: Vec<String> = all_entries
+            .iter()
+            .filter(|e| is_swappable(e))
+            .map(|e| e.id.clone())
             .collect();
         let pos = swappable.iter().position(|x| x == &server_id)?;
         let swap_with = if up {
@@ -673,20 +704,15 @@ impl AgentView {
         };
         swappable.swap(pos, swap_with);
         let mut swap_iter = swappable.into_iter();
-        let ordered: Vec<String> = all_ids
+        let ordered: Vec<String> = all_entries
             .into_iter()
-            .map(|id| {
-                if crate::views::queue_pane::visible_held_server_row(
-                    &id,
-                    running,
-                    send_now,
-                    &self.send_now_painted_blocks,
-                ) {
+            .map(|e| {
+                if is_swappable(e) {
                     swap_iter
                         .next()
                         .expect("swappable count matches visible slots")
                 } else {
-                    id
+                    e.id.clone()
                 }
             })
             .collect();

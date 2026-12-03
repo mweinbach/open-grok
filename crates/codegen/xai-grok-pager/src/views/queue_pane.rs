@@ -15,6 +15,23 @@ use crate::theme::{Theme, ThemeKind};
 
 use super::list_pane::ListItem;
 
+/// Whether a server-queued wire row is a protected parent/agent follow-up
+/// (`QueuePolicy::VisibleProtected` in the shell — `kind == "parent_agent_message"`
+/// or `id.starts_with("parent-message-")`).
+///
+/// Protected rows are read-only in the TUI: they must never be deleted, edited,
+/// reordered, or promoted via Send-Now, nor painted as ordinary user prompt bubbles.
+#[inline]
+pub fn is_protected_server_wire(wire: &QueueEntryWire) -> bool {
+    is_protected_server_row(&wire.id, &wire.kind)
+}
+
+/// Same predicate as [`is_protected_server_wire`] from raw wire fields.
+#[inline]
+pub fn is_protected_server_row(id: &str, kind: &str) -> bool {
+    kind == "parent_agent_message" || id.starts_with("parent-message-")
+}
+
 /// Server row is visible in the held pane / "N queued" count: not running,
 /// not the armed send-now echo, and not painted-pending (the painted block
 /// represents the message even after the arm drops; showing the row beside
@@ -56,6 +73,9 @@ pub struct QueueRowRef {
     pub server_id: Option<String>,
     /// The server queue-entry version (for versioned removes); 0 for local.
     pub version: u64,
+    /// Whether this row is shell-protected (`VisibleProtected`, e.g.
+    /// `parent_agent_message`) and therefore read-only in the TUI.
+    pub protected: bool,
 }
 
 /// A `QueuedPrompt` wrapped for display in a `ListPane`.
@@ -81,6 +101,8 @@ pub struct QueuedPromptEntry {
     server_id: Option<String>,
     /// Server queue-entry version (for versioned removes); 0 for local.
     version: u64,
+    /// Whether this row is a protected parent/agent follow-up (read-only).
+    protected: bool,
     /// Cached styled content (rebuilt with width in `rebuild_styled_for_width`).
     styled: Line<'static>,
 }
@@ -135,6 +157,7 @@ impl QueuedPromptEntry {
             origin: QueueRowOrigin::Local,
             server_id: None,
             version: 0,
+            protected: false,
             styled,
         }
     }
@@ -152,6 +175,7 @@ impl QueuedPromptEntry {
             .to_string();
         let line_count = wire.text.lines().count();
         let kind = kind_from_wire(&wire.kind);
+        let protected = is_protected_server_wire(wire);
         let styled = Self::build_styled(&first_line, line_count, kind, None);
         Self {
             id: synth_server_id(&wire.id),
@@ -163,6 +187,7 @@ impl QueuedPromptEntry {
             origin: QueueRowOrigin::Server,
             server_id: Some(wire.id.clone()),
             version: wire.version,
+            protected,
             styled,
         }
     }
@@ -597,6 +622,7 @@ impl QueuePane {
                 origin: e.origin,
                 server_id: e.server_id.clone(),
                 version: e.version,
+                protected: e.protected,
             })
     }
 
@@ -637,6 +663,9 @@ impl QueuePane {
         registry: &crate::actions::ActionRegistry,
     ) -> Option<QueueEvent> {
         let id = self.selected_id()?;
+        if self.row_ref(id).is_some_and(|r| r.protected) {
+            return None;
+        }
         if registry.matches_id(crate::actions::ActionId::InterjectPrompt, key) {
             return Some(QueueEvent::ForceInterject { id });
         }

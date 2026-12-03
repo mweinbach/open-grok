@@ -12,7 +12,8 @@ use super::auth::{
 };
 use super::billing::dispatch_open_supergrok_url;
 use super::ctx::{
-    active_agent_session_id, get_active_agent_mut, navigate_clearing_selection, open_url_or_show,
+    active_view_is_subagent, active_viewed_session_id, get_active_agent_mut,
+    is_protected_server_queue_row, navigate_clearing_selection, open_url_or_show,
     sync_sleep_inhibitor, with_active_agent, with_scrollback,
 };
 use super::custom_provider::{
@@ -501,45 +502,75 @@ fn dispatch_inner(action: Action, app: &mut AppView) -> Vec<Effect> {
         Action::QueueRemoveShared {
             id,
             expected_version,
-        } => match active_agent_session_id(app) {
-            Some(session_id) => {
-                vec![Effect::QueueRemove {
+        } => {
+            if active_view_is_subagent(app) || is_protected_server_queue_row(app, &id) {
+                return vec![];
+            }
+            match active_viewed_session_id(app) {
+                Some(session_id) => {
+                    vec![Effect::QueueRemove {
+                        session_id,
+                        id,
+                        expected_version,
+                    }]
+                }
+                None => vec![],
+            }
+        }
+        Action::QueueReorderShared { ordered_ids } => {
+            if active_view_is_subagent(app) {
+                return vec![];
+            }
+            match active_viewed_session_id(app) {
+                Some(session_id) => {
+                    vec![Effect::QueueReorder {
+                        session_id,
+                        ordered_ids,
+                    }]
+                }
+                None => vec![],
+            }
+        }
+        Action::QueueClearShared => {
+            if active_view_is_subagent(app) {
+                return vec![];
+            }
+            match active_viewed_session_id(app) {
+                Some(session_id) => vec![Effect::QueueClear { session_id }],
+                None => vec![],
+            }
+        }
+        Action::QueueEditShared { id, new_text } => {
+            if active_view_is_subagent(app) || is_protected_server_queue_row(app, &id) {
+                return vec![];
+            }
+            match active_viewed_session_id(app) {
+                Some(session_id) => vec![Effect::QueueEdit {
                     session_id,
                     id,
-                    expected_version,
-                }]
+                    new_text,
+                }],
+                None => vec![],
             }
-            None => vec![],
-        },
-        Action::QueueReorderShared { ordered_ids } => match active_agent_session_id(app) {
-            Some(session_id) => {
-                vec![Effect::QueueReorder {
-                    session_id,
-                    ordered_ids,
-                }]
+        }
+        Action::QueueHoldEditShared { id } => {
+            if active_view_is_subagent(app) || is_protected_server_queue_row(app, &id) {
+                return vec![];
             }
-            None => vec![],
-        },
-        Action::QueueClearShared => match active_agent_session_id(app) {
-            Some(session_id) => vec![Effect::QueueClear { session_id }],
-            None => vec![],
-        },
-        Action::QueueEditShared { id, new_text } => match active_agent_session_id(app) {
-            Some(session_id) => vec![Effect::QueueEdit {
-                session_id,
-                id,
-                new_text,
-            }],
-            None => vec![],
-        },
-        Action::QueueHoldEditShared { id } => match active_agent_session_id(app) {
-            Some(session_id) => vec![Effect::QueueHoldEdit { session_id, id }],
-            None => vec![],
-        },
-        Action::QueueReleaseEditShared { id } => match active_agent_session_id(app) {
-            Some(session_id) => vec![Effect::QueueReleaseEdit { session_id, id }],
-            None => vec![],
-        },
+            match active_viewed_session_id(app) {
+                Some(session_id) => vec![Effect::QueueHoldEdit { session_id, id }],
+                None => vec![],
+            }
+        }
+        Action::QueueReleaseEditShared { id } => {
+            if active_view_is_subagent(app) || is_protected_server_queue_row(app, &id) {
+                return vec![];
+            }
+            match active_viewed_session_id(app) {
+                Some(session_id) => vec![Effect::QueueReleaseEdit { session_id, id }],
+                None => vec![],
+            }
+        }
         Action::QueueInterjectShared {
             id,
             expected_version,
