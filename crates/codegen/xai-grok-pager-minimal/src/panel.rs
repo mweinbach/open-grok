@@ -765,15 +765,22 @@ mod tests {
 
     #[test]
     fn resume_panel_pins_hidden_external_hint_above_scrolling_list() {
-        // More native rows than the panel fits: the hint must stay pinned
-        // above the list instead of scrolling away with it.
+        // More native headless rows than the panel fits: the hint must stay
+        // pinned above the list instead of scrolling away with it.
         let mut entries: Vec<_> = (0..20)
-            .map(|i| session_entry(&format!("native-{i}")))
+            .map(|i| {
+                let mut e = session_entry(&format!("native-{i}"));
+                e.session_kind = Some("headless".into());
+                e
+            })
             .collect();
         let mut foreign = session_entry("claude-session");
         foreign.source = "claude".into();
         entries.push(foreign);
         let mut a = with_resume(entries);
+        if let Some(ActiveModal::SessionPicker { source_filter, .. }) = &mut a.active_modal {
+            *source_filter = xai_grok_pager::views::session_picker::SourceFilter::Headless;
+        }
         let theme = Theme::current();
         let area = Rect::new(0, 0, 80, 10);
         let mut buf = Buffer::empty(area);
@@ -790,7 +797,7 @@ mod tests {
         );
         assert!(
             !text.contains("claude-session"),
-            "foreign row stays hidden under the default filter:\n{text}"
+            "foreign row stays hidden under the Headless filter:\n{text}"
         );
     }
 
