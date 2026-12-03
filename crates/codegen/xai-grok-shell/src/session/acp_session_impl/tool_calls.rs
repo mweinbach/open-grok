@@ -3905,11 +3905,31 @@ impl SessionActor {
     /// sweep cannot be flushed to `chat_history.jsonl` after the actor
     /// returns. Real user inputs are preserved.
     pub(super) async fn drop_pending_synthetic_items(&self) {
+        self.drop_pending_synthetic_items_for_shutdown(crate::session::ShutdownKind::Graceful)
+            .await;
+    }
+
+    /// Drop pending synthetic prompts on session shutdown while preserving:
+    /// - the currently running front prompt (never silently unowned while executing),
+    /// - real user prompts, and
+    /// - under `ShutdownKind::Graceful`, any prompt whose `ShutdownPolicy` is `Drain`
+    ///   (e.g. `ParentAgentMessage`, `AgentMessage`, `PeerSessionMessage`).
+    ///
+    /// Every dropped prompt receives a `RemovedFromQueue` reply so callers do not
+    /// observe a dropped oneshot, and releases its completion reservation.
+    pub(super) async fn drop_pending_synthetic_items_for_shutdown(
+        &self,
+        kind: crate::session::ShutdownKind,
+    ) {
         let mut state = self.state.lock().await;
+        let running_front_id = state.running_prompt_id().map(str::to_owned);
         let mut kept = VecDeque::with_capacity(state.pending_inputs.len());
         let mut dropped = Vec::new();
         for input in std::mem::take(&mut state.pending_inputs) {
-            if input.origin.is_synthetic() {
+            let is_running_front = running_front_id.as_deref() == Some(input.prompt_id.as_str());
+            let preserve_for_graceful = kind == crate::session::ShutdownKind::Graceful
+                && input.origin.policy().shutdown == crate::session::ShutdownPolicy::Drain;
+            if input.origin.is_synthetic() && !is_running_front && !preserve_for_graceful {
                 dropped.push(input);
             } else {
                 kept.push_back(input);
@@ -3918,13 +3938,13 @@ impl SessionActor {
         state.pending_inputs = kept;
         state.pending_notifications.clear();
         drop(state);
-        if let Some(reservations) = &self.tool_context.task_completion_reservations {
-            for task_id in dropped
-                .iter()
-                .filter_map(|input| input.origin.completion_id())
+        for input in dropped {
+            if let Some(task_id) = input.origin.completion_id()
+                && let Some(reservations) = &self.tool_context.task_completion_reservations
             {
                 reservations.release(task_id);
             }
+            Self::respond_removed_prompt(input.respond_to);
         }
     }
     /// Record git/PR ops from a successful tool result into session signals

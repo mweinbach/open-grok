@@ -2576,7 +2576,7 @@ pub(super) async fn run_session_with_completion(
                             // `<system-reminder>` with no assistant reply. Placed
                             // BEFORE hook dispatch so the cleanup runs even if hooks
                             // abort.
-                            session.drop_pending_synthetic_items().await;
+                            session.drop_pending_synthetic_items_for_shutdown(kind).await;
 
                             // ── session_end (shutdown path) ────────────
                             // Hooks fire BEFORE memory auto-save per plan contract.

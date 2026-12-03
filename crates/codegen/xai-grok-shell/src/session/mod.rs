@@ -176,6 +176,39 @@ impl PromptOrigin {
             },
         }
     }
+    /// Returns `true` for server-internal synthetic prompt-id prefixes that
+    /// external ACP clients MUST NOT spoof via `_meta.promptId`.
+    pub fn is_reserved_server_prompt_id(prompt_id: &str) -> bool {
+        prompt_id.starts_with("task-completed-")
+            || prompt_id.starts_with("subagent-completed-")
+            || prompt_id.starts_with("parent-message-")
+            || prompt_id.starts_with("agent-message-")
+            || prompt_id.starts_with("peer-message-")
+            || prompt_id.starts_with("workflow-completed-")
+            || prompt_id.starts_with("notifications-")
+            || prompt_id.starts_with("goal-summary-")
+            || prompt_id.starts_with("goal-classifier-nudge-")
+            || prompt_id.starts_with("plan-resume-")
+    }
+
+    /// Resolve the explicit `PromptOrigin` for an external ACP `session/prompt`
+    /// request, rejecting spoofed server-internal synthetic prefixes.
+    pub fn resolve_client_prompt_origin(
+        prompt_id: &str,
+        display_as_cron: bool,
+    ) -> Result<Self, &'static str> {
+        if Self::is_reserved_server_prompt_id(prompt_id) {
+            return Err("promptId uses a reserved server-internal prefix");
+        }
+        if prompt_id.starts_with("scheduler-fired-") {
+            if display_as_cron {
+                return Ok(Self::SchedulerFired);
+            }
+            return Err("scheduler-fired- promptId requires displayAsCron metadata");
+        }
+        Ok(Self::User)
+    }
+
     /// Parse a prompt_id string into a `PromptOrigin`.
     pub fn from_prompt_id(prompt_id: &str) -> Self {
         if let Some(task_id) = prompt_id.strip_prefix("task-completed-") {
@@ -387,6 +420,47 @@ mod tests {
         assert!(
             PromptOrigin::from_prompt_id("goal-classifier-nudge-1")
                 .hide_user_echo_from_scrollback()
+        );
+    }
+
+    #[test]
+    fn resolve_client_prompt_origin_rejects_reserved_synthetic_prefixes() {
+        for reserved in [
+            "task-completed-t1",
+            "subagent-completed-s1",
+            "parent-message-m1",
+            "agent-message-m1",
+            "peer-message-m1",
+            "workflow-completed-wf-1",
+            "notifications-1",
+            "goal-summary-1",
+            "goal-classifier-nudge-1",
+            "plan-resume-1",
+        ] {
+            assert!(
+                PromptOrigin::is_reserved_server_prompt_id(reserved),
+                "{reserved} must be reserved"
+            );
+            assert!(
+                PromptOrigin::resolve_client_prompt_origin(reserved, false).is_err(),
+                "{reserved} must be rejected from external ACP clients"
+            );
+            assert!(
+                PromptOrigin::resolve_client_prompt_origin(reserved, true).is_err(),
+                "{reserved} must stay rejected even with displayAsCron"
+            );
+        }
+        assert!(
+            PromptOrigin::resolve_client_prompt_origin("scheduler-fired-1", false).is_err(),
+            "scheduler-fired- without displayAsCron must be rejected"
+        );
+        assert_eq!(
+            PromptOrigin::resolve_client_prompt_origin("scheduler-fired-1", true),
+            Ok(PromptOrigin::SchedulerFired)
+        );
+        assert_eq!(
+            PromptOrigin::resolve_client_prompt_origin("user-prompt-123", false),
+            Ok(PromptOrigin::User)
         );
     }
 }

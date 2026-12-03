@@ -194,6 +194,24 @@ impl SessionActor {
 
         let mut state = self.state.lock().await;
 
+        // Reject duplicate active prompt IDs before mutating or sweeping the
+        // queue so an external or buggy caller cannot collide with the running
+        // turn or a queued row (INV-SHELL-08).
+        if state.running_prompt_id() == Some(prompt_id.as_str())
+            || state
+                .pending_inputs
+                .iter()
+                .any(|existing| existing.prompt_id == prompt_id)
+        {
+            tracing::warn!(
+                prompt_id = %prompt_id,
+                "rejecting duplicate active prompt_id"
+            );
+            let _ = respond_to.send(Err(acp::Error::invalid_params()
+                .data(format!("duplicate active promptId: {prompt_id}"))));
+            return false;
+        }
+
         // User prompts have priority over queued synthetic auto-wake prompts;
         // the guarded sweep exempts the running turn's own slot (see
         // `State::sweep_pending_inputs`). Gate deliberately keyed on
@@ -619,16 +637,28 @@ impl SessionActor {
     }
 
     /// Insertion point for a send-now prompt: behind the running front (which
-    /// `handle_completion` pops) and behind earlier send-now prompts (FIFO).
+    /// `handle_completion` pops), behind earlier send-now prompts (FIFO), and
+    /// never ahead of any queued `VisibleProtected` row (e.g. `ParentAgentMessage`)
+    /// so user send-now/promotions cannot leapfrog protected parent follow-ups.
     fn send_now_insert_index(state: &State, running_front_id: Option<&str>) -> usize {
         let mut insert_at = usize::from(matches!(
             (state.pending_inputs.front(), running_front_id),
             (Some(front_item), Some(running)) if front_item.prompt_id == running
         ));
+        if let Some(last_protected_idx) = state
+            .pending_inputs
+            .iter()
+            .enumerate()
+            .filter(|(_, queued)| queued.is_queue_protected())
+            .map(|(idx, _)| idx)
+            .next_back()
+        {
+            insert_at = insert_at.max(last_protected_idx + 1);
+        }
         while state
             .pending_inputs
             .get(insert_at)
-            .is_some_and(|queued| queued.send_now)
+            .is_some_and(|queued| queued.send_now || queued.is_queue_protected())
         {
             insert_at += 1;
         }
@@ -1304,5 +1334,196 @@ impl SessionActor {
             meta.version = meta.version.saturating_add(1);
             meta.last_editor = editor.map(str::to_string);
         }
+    }
+}
+
+#[cfg(test)]
+mod prompt_queue_invariant_tests {
+    use super::*;
+
+    /// Regression (INV-SHELL-08): duplicate active prompt IDs must be rejected
+    /// before mutating the queue.
+    #[tokio::test(flavor = "current_thread")]
+    async fn duplicate_active_prompt_id_is_rejected() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let (actor, _) = super::super::support::build_actor().await;
+                let (tx1, _rx1) = oneshot::channel();
+                let (tx2, rx2) = oneshot::channel();
+                let mut item1 = super::super::support::user_item("dup-1", "owner");
+                item1.respond_to = tx1;
+                {
+                    let mut state = actor.state.lock().await;
+                    state.pending_inputs.push_back(item1);
+                    state.running_task = Some(super::super::support::running_task_stub("dup-1"));
+                }
+                let mut req = QueueInputRequest::new(
+                    vec![acp::ContentBlock::from("duplicate")],
+                    "dup-1".to_string(),
+                    PromptMode::default(),
+                    tx2,
+                );
+                req.client_identifier = Some("owner".to_string());
+                let cancel = actor.queue_input_with_origin(req, PromptOrigin::User).await;
+                assert!(!cancel);
+                let err = rx2.await.expect("caller receives response").unwrap_err();
+                assert_eq!(err.code, acp::ErrorCode::InvalidParams);
+                assert_eq!(actor.state.lock().await.pending_inputs.len(), 1);
+            })
+            .await;
+    }
+
+    /// Regression (INV-SHELL-11): user `send_now` and queued-row send-now
+    /// promotion must never leapfrog a queued `VisibleProtected`
+    /// `ParentAgentMessage`.
+    #[tokio::test(flavor = "current_thread")]
+    async fn send_now_and_promotion_never_leapfrog_protected_parent_message() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let (actor, _) = super::super::support::build_actor().await;
+                {
+                    let mut state = actor.state.lock().await;
+                    state
+                        .pending_inputs
+                        .push_back(super::super::support::user_item("running", "owner"));
+                    state.running_task = Some(super::super::support::running_task_stub("running"));
+                    let mut parent = super::super::support::user_item("parent-message-1", "parent");
+                    parent.origin = PromptOrigin::ParentAgentMessage {
+                        message_id: "1".to_string(),
+                        sender_session_id: "parent".to_string(),
+                    };
+                    state.pending_inputs.push_back(parent);
+                    state
+                        .pending_inputs
+                        .push_back(super::super::support::user_item("user-queued", "owner"));
+                }
+
+                // 1) Direct send_now=true must land AFTER parent-message-1.
+                let (tx, _rx) = oneshot::channel();
+                let mut req = QueueInputRequest::new(
+                    vec![acp::ContentBlock::from("urgent")],
+                    "user-send-now".to_string(),
+                    PromptMode::default(),
+                    tx,
+                );
+                req.client_identifier = Some("owner".to_string());
+                req.send_now = true;
+                let _ = actor.queue_input_with_origin(req, PromptOrigin::User).await;
+                let ids: Vec<String> = actor
+                    .state
+                    .lock()
+                    .await
+                    .pending_inputs
+                    .iter()
+                    .map(|i| i.prompt_id.clone())
+                    .collect();
+                assert_eq!(
+                    ids,
+                    vec![
+                        "running",
+                        "parent-message-1",
+                        "user-send-now",
+                        "user-queued"
+                    ]
+                );
+
+                // 2) Promoting `user-queued` via send-now must also stay behind `parent-message-1`.
+                let _ = actor
+                    .handle_interject_queued_prompt("user-queued", 0, Some("owner"), None)
+                    .await;
+                let ids_after_promote: Vec<String> = actor
+                    .state
+                    .lock()
+                    .await
+                    .pending_inputs
+                    .iter()
+                    .map(|i| i.prompt_id.clone())
+                    .collect();
+                assert_eq!(
+                    ids_after_promote,
+                    vec![
+                        "running",
+                        "parent-message-1",
+                        "user-send-now",
+                        "user-queued"
+                    ]
+                );
+            })
+            .await;
+    }
+
+    /// Regression (INV-SHELL-09): `ShutdownKind::Graceful` must preserve
+    /// `ShutdownPolicy::Drain` prompts and the running synthetic front, while
+    /// replying `RemovedFromQueue` to dropped ephemeral synthetics.
+    #[tokio::test(flavor = "current_thread")]
+    async fn graceful_shutdown_preserves_drain_and_running_front_and_replies_to_dropped() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let (actor, _) = super::super::support::build_actor().await;
+                let (tx_drop, rx_drop) = oneshot::channel();
+                {
+                    let mut state = actor.state.lock().await;
+                    let mut running_synth =
+                        super::super::support::user_item("notifications-running", "sys");
+                    running_synth.origin = PromptOrigin::NotificationDrain;
+                    state.pending_inputs.push_back(running_synth);
+                    state.running_task = Some(super::super::support::running_task_stub(
+                        "notifications-running",
+                    ));
+
+                    let mut parent =
+                        super::super::support::user_item("parent-message-drain", "parent");
+                    parent.origin = PromptOrigin::ParentAgentMessage {
+                        message_id: "drain".to_string(),
+                        sender_session_id: "parent".to_string(),
+                    };
+                    state.pending_inputs.push_back(parent);
+
+                    let mut peer = super::super::support::user_item("peer-message-drain", "peer");
+                    peer.origin = PromptOrigin::PeerSessionMessage {
+                        message_id: "peer".to_string(),
+                    };
+                    state.pending_inputs.push_back(peer);
+
+                    let mut ephemeral =
+                        super::super::support::user_item("goal-summary-drop", "sys");
+                    ephemeral.origin = PromptOrigin::GoalSummary;
+                    ephemeral.respond_to = tx_drop;
+                    state.pending_inputs.push_back(ephemeral);
+                }
+
+                actor
+                    .drop_pending_synthetic_items_for_shutdown(
+                        crate::session::ShutdownKind::Graceful,
+                    )
+                    .await;
+
+                let remaining: Vec<String> = actor
+                    .state
+                    .lock()
+                    .await
+                    .pending_inputs
+                    .iter()
+                    .map(|i| i.prompt_id.clone())
+                    .collect();
+                assert_eq!(
+                    remaining,
+                    vec![
+                        "notifications-running",
+                        "parent-message-drain",
+                        "peer-message-drain",
+                    ],
+                    "Graceful shutdown must keep running front and ShutdownPolicy::Drain items"
+                );
+                let dropped_reply = rx_drop
+                    .await
+                    .expect("dropped synthetic prompt must receive RemovedFromQueue")
+                    .expect("RemovedFromQueue is Ok");
+                assert!(matches!(
+                    dropped_reply.completion_kind,
+                    PromptCompletionKind::RemovedFromQueue
+                ));
+            })
+            .await;
     }
 }

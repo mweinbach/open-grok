@@ -1396,6 +1396,25 @@ impl acp::Agent for MvpAgent {
             .and_then(|v| v.as_str())
             .map(|s| s.to_string())
             .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        let display_as_cron = arguments.prompt.iter().any(|block| match block {
+            acp::ContentBlock::Text(text) => text
+                .meta
+                .as_ref()
+                .and_then(|m| m.get("displayAsCron"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
+            _ => false,
+        }) || arguments
+            .meta
+            .as_ref()
+            .and_then(|m| m.get("displayAsCron"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let client_origin = crate::session::PromptOrigin::resolve_client_prompt_origin(
+            &prompt_id,
+            display_as_cron,
+        )
+        .map_err(|reason| acp::Error::invalid_params().data(format!("promptId: {reason}")))?;
         let turn_number = self.allocate_turn_number(&arguments.session_id);
         tracing::Span::current().record("turn_number", turn_number);
         tracing::info!("Setting up prompt tracing");
@@ -1595,7 +1614,7 @@ impl acp::Agent for MvpAgent {
             .cmd_tx
             .send(SessionCommand::Prompt {
                 prompt_id: prompt_id.clone(),
-                origin: None,
+                origin: Some(client_origin),
                 prompt_blocks: arguments.prompt.clone(),
                 prompt_mode,
                 artifact_upload_ctx: trace_context
@@ -1701,13 +1720,21 @@ impl acp::Agent for MvpAgent {
             }
             let params = serde_json::value::to_raw_value(&payload)
                 .expect("prompt_complete params serialization");
-            self.gateway
-                .forward_fire_and_forget(
-                    acp::ExtNotification::new(
-                        "x.ai/session/prompt_complete",
-                        params.into(),
-                    ),
-                );
+            // Wait for the gateway notification queue to flush through
+            // `prompt_complete` (strictly after all turn `session/update`
+            // deltas and `TurnCompleted`) before returning `PromptResponse`
+            // (INV-CM-17). Bounded timeout avoids wedging on a stalled relay.
+            let prompt_complete_rx = self.gateway.forward_with_completion(
+                acp::ExtNotification::new(
+                    "x.ai/session/prompt_complete",
+                    params.into(),
+                ),
+            );
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                prompt_complete_rx,
+            )
+            .await;
         }
         {
             let end_activity = if handle

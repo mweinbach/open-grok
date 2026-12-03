@@ -527,7 +527,7 @@ impl SessionActor {
                 self.signals_handle().record_edit_and_retry();
             }
         }
-        if policy.authority != InputAuthority::ModelAuthoredUntrusted
+        if allows_direct_bash_execution(policy)
             && let Some(bash_command) = Self::extract_bash_command(&prompt_blocks)
         {
             return self
@@ -6031,4 +6031,47 @@ fn explicit_origin_controls_echo_without_prompt_id_inference() {
         ),
         UserEchoMode::Broadcast,
     );
+}
+
+fn allows_direct_bash_execution(policy: crate::session::InputPolicy) -> bool {
+    policy.authority == InputAuthority::HumanIntent
+}
+
+#[test]
+fn only_human_intent_authority_allows_direct_bash_execution() {
+    assert!(allows_direct_bash_execution(
+        crate::session::PromptOrigin::User.policy()
+    ));
+    for non_human in [
+        crate::session::PromptOrigin::NotificationDrain,
+        crate::session::PromptOrigin::GoalSummary,
+        crate::session::PromptOrigin::GoalClassifierNudge,
+        crate::session::PromptOrigin::PlanResume,
+        crate::session::PromptOrigin::SchedulerFired,
+        crate::session::PromptOrigin::TaskCompleted {
+            task_id: "t1".into(),
+        },
+        crate::session::PromptOrigin::SubagentCompleted {
+            subagent_id: "s1".into(),
+        },
+        crate::session::PromptOrigin::WorkflowCompleted {
+            completion_id: "w1".into(),
+        },
+        crate::session::PromptOrigin::ParentAgentMessage {
+            message_id: "m1".into(),
+            sender_session_id: "p".into(),
+        },
+        crate::session::PromptOrigin::AgentMessage {
+            message_id: "m2".into(),
+        },
+        crate::session::PromptOrigin::PeerSessionMessage {
+            message_id: "m3".into(),
+        },
+    ] {
+        assert!(
+            !allows_direct_bash_execution(non_human.policy()),
+            "{non_human:?} ({:?}) must never execute direct bash",
+            non_human.policy().authority
+        );
+    }
 }
