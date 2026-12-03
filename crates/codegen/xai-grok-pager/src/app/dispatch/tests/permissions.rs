@@ -311,6 +311,7 @@ fn rollback_permission_mode_unknown_canonical_defaults_to_ask() {
             key: "permission_mode",
             rollback_value: SettingValue::Enum("garbage-value"),
             error: "test-error".into(),
+            generation: 0,
         }),
         &mut app,
     );
@@ -362,6 +363,7 @@ fn rollback_permission_mode_refreshes_open_modal_snapshots() {
             key: "permission_mode",
             rollback_value: SettingValue::Enum("ask"),
             error: "test-error".into(),
+            generation: 0,
         }),
         &mut app,
     );
@@ -500,6 +502,7 @@ fn rollback_permission_mode_default_canonical_preserves_default() {
             key: "permission_mode",
             rollback_value: SettingValue::Enum("default"),
             error: "simulated".into(),
+            generation: 0,
         }),
         &mut app,
     );

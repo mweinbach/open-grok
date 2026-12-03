@@ -3666,6 +3666,7 @@ fn rollback_permission_mode_reverts_state_no_effect() {
             key: "permission_mode",
             rollback_value: SettingValue::Enum("ask"),
             error: "permission denied".into(),
+            generation: 0,
         }),
         &mut app,
     );
@@ -4147,6 +4148,7 @@ fn rollback_theme_reverts_current_ui_and_cache() {
                 key: "theme",
                 rollback_value: SettingValue::Enum("groknight"),
                 error: "disk full".into(),
+                generation: 0,
             }),
             &mut app,
         );
@@ -4174,6 +4176,7 @@ fn rollback_auto_dark_theme_reverts_current_ui() {
                 key: "auto_dark_theme",
                 rollback_value: SettingValue::Enum("groknight"),
                 error: "disk full".into(),
+                generation: 0,
             }),
             &mut app,
         );
@@ -4195,6 +4198,7 @@ fn rollback_auto_light_theme_reverts_current_ui() {
                 key: "auto_light_theme",
                 rollback_value: SettingValue::Enum("grokday"),
                 error: "disk full".into(),
+                generation: 0,
             }),
             &mut app,
         );
@@ -4220,6 +4224,7 @@ fn rollback_auto_dark_theme_with_auto_value_clears_to_none() {
                 key: "auto_dark_theme",
                 rollback_value: SettingValue::Enum("auto"),
                 error: "disk full".into(),
+                generation: 0,
             }),
             &mut app,
         );
@@ -4245,6 +4250,7 @@ fn rollback_auto_light_theme_with_auto_value_clears_to_none() {
                 key: "auto_light_theme",
                 rollback_value: SettingValue::Enum("auto"),
                 error: "disk full".into(),
+                generation: 0,
             }),
             &mut app,
         );

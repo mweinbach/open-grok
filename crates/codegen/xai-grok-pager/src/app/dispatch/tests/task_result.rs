@@ -3549,6 +3549,7 @@ fn rollback_known_key_reverts_cache_and_no_effect() {
             key: "compact_mode",
             rollback_value: SettingValue::Bool(false),
             error: "test-error".into(),
+            generation: 0,
         }),
         &mut app,
     );
@@ -3571,6 +3572,7 @@ fn rollback_unknown_key_does_not_panic() {
             key: "nonexistent_setting",
             rollback_value: SettingValue::Bool(true),
             error: "test-error".into(),
+            generation: 0,
         }),
         &mut app,
     );
@@ -3588,6 +3590,7 @@ fn persist_failed_toast_contains_key_and_error() {
             key: "compact_mode",
             rollback_value: SettingValue::Bool(false),
             error: "permission denied".into(),
+            generation: 0,
         }),
         &mut app,
     );
@@ -3615,6 +3618,7 @@ fn rollback_reverts_thread_local_cache_too() {
                 key: "compact_mode",
                 rollback_value: SettingValue::Bool(false),
                 error: "test-error".into(),
+                generation: 0,
             }),
             &mut app,
         );
@@ -3645,6 +3649,7 @@ fn rollback_to_always_approve_blocked_by_policy_pin() {
             key: "permission_mode",
             rollback_value: SettingValue::Enum("always-approve"),
             error: "permission denied".into(),
+            generation: 0,
         }),
         &mut app,
     );
@@ -3655,6 +3660,107 @@ fn rollback_to_always_approve_blocked_by_policy_pin() {
         "inner backstop must hold on the rollback path"
     );
     assert!(!app.default_yolo);
+}
+
+#[test]
+fn stale_setting_persist_failure_does_not_roll_back_newer_write() {
+    use crate::settings::SettingValue;
+    let mut app = test_app_with_agent();
+
+    // Optimistic transition v0 (false) -> v1 (true), then v1 -> v2 (false -> true).
+    let _ = dispatch(Action::SetCompactMode(true), &mut app);
+    assert!(app.current_ui.compact_mode);
+
+    // Mint two sequential generations for "compact_mode" as execute() does.
+    let gen1 = crate::app::effects::next_setting_persist_generation("compact_mode");
+    let gen2 = crate::app::effects::next_setting_persist_generation("compact_mode");
+    assert!(gen2 > gen1);
+
+    // Stale failure from gen1 must NOT roll back live state (still true).
+    let effects = dispatch(
+        Action::TaskComplete(TaskResult::SettingPersistFailed {
+            key: "compact_mode",
+            rollback_value: SettingValue::Bool(false),
+            error: "stale transient lock timeout".into(),
+            generation: gen1,
+        }),
+        &mut app,
+    );
+    assert!(effects.is_empty());
+    assert!(
+        app.current_ui.compact_mode,
+        "stale gen1 failure must not clobber newer write"
+    );
+
+    // Failure for the latest generation gen2 DOES roll back.
+    let _ = dispatch(
+        Action::TaskComplete(TaskResult::SettingPersistFailed {
+            key: "compact_mode",
+            rollback_value: SettingValue::Bool(false),
+            error: "latest write failed".into(),
+            generation: gen2,
+        }),
+        &mut app,
+    );
+    assert!(
+        !app.current_ui.compact_mode,
+        "latest gen2 failure must roll back live state"
+    );
+}
+
+#[test]
+fn set_web_search_source_deepseek_captures_deepseek_not_kimi_code() {
+    use crate::settings::SettingValue;
+    use xai_grok_shell::tools::config::{WebSearchSource, WebSearchSourceTarget};
+    let tmp = tempfile::tempdir().expect("tempdir");
+    // Isolate OPENGROK_HOME with config containing distinct KimiCode vs DeepSeek values.
+    let prev_home = std::env::var_os("OPENGROK_HOME");
+    unsafe {
+        std::env::set_var("OPENGROK_HOME", tmp.path());
+    }
+    let rt = tokio::runtime::Runtime::new().expect("tokio rt");
+    rt.block_on(async {
+        xai_grok_shell::util::config::set_web_search_source(
+            WebSearchSourceTarget::KimiCode,
+            WebSearchSource::Xai,
+        )
+        .await
+        .expect("seed kimi_code");
+        xai_grok_shell::util::config::set_web_search_source(
+            WebSearchSourceTarget::DeepSeek,
+            WebSearchSource::Perplexity,
+        )
+        .await
+        .expect("seed deepseek");
+    });
+
+    let mut app = test_app_with_agent();
+    let effects = dispatch(
+        Action::SetWebSearchSource {
+            key: "toolset.web_search_source.deepseek",
+            choice: "xai",
+        },
+        &mut app,
+    );
+
+    unsafe {
+        match prev_home {
+            Some(v) => std::env::set_var("OPENGROK_HOME", v),
+            None => std::env::remove_var("OPENGROK_HOME"),
+        }
+    }
+
+    assert!(
+        matches!(
+            effects.as_slice(),
+            [Effect::PersistSetting {
+                key: "toolset.web_search_source.deepseek",
+                value: SettingValue::Enum("xai"),
+                rollback_value: SettingValue::Enum("perplexity"),
+            }]
+        ),
+        "DeepSeek setter must capture DeepSeek prior value ('perplexity'), not KimiCode ('xai'), got {effects:?}"
+    );
 }
 
 /// A degraded conversations lane surfaces an actionable notice instead of

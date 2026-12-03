@@ -1174,6 +1174,7 @@ pub(crate) async fn persist_setting(
         | "toolset.web_search_source.kimi_platform"
         | "toolset.web_search_source.kimi_code"
         | "toolset.web_search_source.fireworks"
+        | "toolset.web_search_source.deepseek"
         | "toolset.web_search_source.opencode_go"
         | "toolset.web_search_source.openrouter" => {
             use xai_grok_shell::tools::config::{WebSearchSource, WebSearchSourceTarget};
@@ -1187,7 +1188,9 @@ pub(crate) async fn persist_setting(
                 "toolset.web_search_source.xai" => WebSearchSourceTarget::Xai,
                 "toolset.web_search_source.codex" => WebSearchSourceTarget::Codex,
                 "toolset.web_search_source.kimi_platform" => WebSearchSourceTarget::KimiPlatform,
+                "toolset.web_search_source.kimi_code" => WebSearchSourceTarget::KimiCode,
                 "toolset.web_search_source.fireworks" => WebSearchSourceTarget::Fireworks,
+                "toolset.web_search_source.deepseek" => WebSearchSourceTarget::DeepSeek,
                 "toolset.web_search_source.opencode_go" => WebSearchSourceTarget::OpenCodeGo,
                 "toolset.web_search_source.openrouter" => WebSearchSourceTarget::OpenRouter,
                 _ => WebSearchSourceTarget::KimiCode,
@@ -1813,6 +1816,7 @@ pub(super) fn route_permission_mode_result(
                 key: "permission_mode",
                 rollback_value: crate::settings::SettingValue::Enum(prev_canonical),
                 error: e,
+                generation: 0,
             }
         }
         (Err(e), PermissionModePersist::BestEffort) => {

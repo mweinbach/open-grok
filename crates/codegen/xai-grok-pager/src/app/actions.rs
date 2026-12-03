@@ -4264,11 +4264,14 @@ pub enum TaskResult {
         value: crate::settings::SettingValue,
     },
     /// Setting persist failed. Rolls back in-memory cache to
-    /// `rollback_value` and shows a failure toast.
+    /// `rollback_value` and shows a failure toast unless superseded by a
+    /// newer persist generation for the same key (`generation == 0` disables
+    /// staleness filtering for untagged synthetic tests).
     SettingPersistFailed {
         key: crate::settings::SettingKey,
         rollback_value: crate::settings::SettingValue,
         error: String,
+        generation: u64,
     },
     /// Best-effort persist failed (cycle_mode path). Logs + toasts but
     /// does NOT roll back in-memory state.

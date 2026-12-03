@@ -6701,7 +6701,20 @@ pub(super) fn dispatch_task_result(result: TaskResult, app: &mut AppView) -> Vec
             key,
             rollback_value,
             error,
+            generation,
         } => {
+            if generation != 0
+                && !crate::app::effects::is_latest_setting_persist_generation(key, generation)
+            {
+                tracing::info!(
+                    target: "settings",
+                    ?key,
+                    generation,
+                    %error,
+                    "ignoring stale setting persist failure; superseded by newer write"
+                );
+                return vec![];
+            }
             let rollback_effects = apply_setting_rollback(app, key, &rollback_value);
             tracing::warn!(target: "settings", ?key, ?rollback_value, %error, "setting persist failed; rolled back");
             toast_persist_failure(app, key, &error);

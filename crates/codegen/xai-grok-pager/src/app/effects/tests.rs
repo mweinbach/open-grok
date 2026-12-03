@@ -1586,7 +1586,7 @@ fn route_permission_mode_result_err_with_rollback_off_routes_to_failed() {
         "always-approve",
     );
     match result {
-        TaskResult::SettingPersistFailed { key, rollback_value, error } => {
+        TaskResult::SettingPersistFailed { key, rollback_value, error, .. } => {
             assert_eq!(key, "permission_mode");
             assert_eq!(rollback_value, crate::settings::SettingValue::Enum("ask"));
             assert_eq!(error, "simulated");
@@ -1604,7 +1604,7 @@ fn route_permission_mode_result_err_with_rollback_on_routes_to_failed() {
         "ask",
     );
     match result {
-        TaskResult::SettingPersistFailed { key, rollback_value, error } => {
+        TaskResult::SettingPersistFailed { key, rollback_value, error, .. } => {
             assert_eq!(key, "permission_mode");
             assert_eq!(
                     rollback_value,
@@ -1628,7 +1628,7 @@ fn route_permission_mode_result_err_with_rollback_default_routes_to_failed() {
         "always-approve",
     );
     match result {
-        TaskResult::SettingPersistFailed { key, rollback_value, error } => {
+        TaskResult::SettingPersistFailed { key, rollback_value, error, .. } => {
             assert_eq!(key, "permission_mode");
             assert_eq!(
                     rollback_value,
@@ -3001,4 +3001,68 @@ async fn resume_list_fetch_pages_and_rejects_repeated_cursors() {
         assert!(matches!(tasks.join_next().await.unwrap().unwrap(),
             TaskResult::SessionListLoaded { sessions, partial: Some(ConversationsPartial::BuildIncomplete), .. } if sessions.len() == 1));
     }
+}
+
+#[tokio::test]
+async fn persist_setting_ticket_serializes_same_key_fifo_and_tracks_latest_generation() {
+    let (ticket1, gen1) = persist_setting_ticket("show_timestamps");
+    let (mut ticket2, gen2) = persist_setting_ticket("show_timestamps");
+    assert!(gen2 > gen1);
+    assert!(!is_latest_setting_persist_generation(
+        "show_timestamps",
+        gen1
+    ));
+    assert!(is_latest_setting_persist_generation(
+        "show_timestamps",
+        gen2
+    ));
+
+    let entered_second = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let entered_second_task = entered_second.clone();
+    let second_task = tokio::spawn(async move {
+        ticket2.wait_turn().await;
+        entered_second_task.store(true, std::sync::atomic::Ordering::SeqCst);
+        drop(ticket2);
+    });
+
+    tokio::task::yield_now().await;
+    assert!(
+        !entered_second.load(std::sync::atomic::Ordering::SeqCst),
+        "second persist for the same key must wait until first ticket drops"
+    );
+
+    drop(ticket1);
+    second_task.await.unwrap();
+    assert!(entered_second.load(std::sync::atomic::Ordering::SeqCst));
+}
+
+#[tokio::test]
+async fn persist_setting_deepseek_web_search_source_round_trips_without_kimi_bleed() {
+    let _guard = setup_grok_home_in_tempdir();
+    // Seed KimiCode differently from DeepSeek to prove zero cross-provider bleed.
+    persist_setting(
+        "toolset.web_search_source.kimi_code",
+        crate::settings::SettingValue::Enum("xai"),
+    )
+    .await
+    .expect("kimi_code web_search_source persists");
+
+    persist_setting(
+        "toolset.web_search_source.deepseek",
+        crate::settings::SettingValue::Enum("perplexity"),
+    )
+    .await
+    .expect("deepseek web_search_source must persist without unknown-key error");
+
+    let cfg = xai_grok_shell::util::config::load_web_search_source_sync();
+    assert_eq!(
+        cfg.source_for(xai_grok_shell::tools::config::WebSearchSourceTarget::DeepSeek)
+            .as_str(),
+        "perplexity"
+    );
+    assert_eq!(
+        cfg.source_for(xai_grok_shell::tools::config::WebSearchSourceTarget::KimiCode)
+            .as_str(),
+        "xai"
+    );
 }

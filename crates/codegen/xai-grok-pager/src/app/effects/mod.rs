@@ -284,6 +284,52 @@ fn title_mutation_ticket(session_id: &acp::SessionId) -> KimiMutationTicket {
     KimiMutationQueue { inner }.enqueue()
 }
 
+static SETTING_PERSIST_LATEST_GEN: LazyLock<Mutex<std::collections::HashMap<&'static str, u64>>> =
+    LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
+static NEXT_SETTING_PERSIST_GEN: AtomicU64 = AtomicU64::new(1);
+
+/// Mint and record a monotonic persist generation for `key` so stale failures
+/// can be rejected without exposing the internal mutation ticket type.
+pub(crate) fn next_setting_persist_generation(key: &'static str) -> u64 {
+    let generation = NEXT_SETTING_PERSIST_GEN.fetch_add(1, Ordering::Relaxed);
+    {
+        let mut latest = SETTING_PERSIST_LATEST_GEN
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        latest.insert(key, generation);
+    }
+    generation
+}
+
+/// Admit `Effect::PersistSetting` tasks synchronously in dispatch order,
+/// serialized independently per setting key, and mint a monotonic per-key
+/// generation token so stale failures never roll back newer writes.
+fn persist_setting_ticket(key: &'static str) -> (KimiMutationTicket, u64) {
+    static QUEUES: LazyLock<
+        Mutex<std::collections::HashMap<&'static str, std::sync::Weak<KimiMutationQueueInner>>>,
+    > = LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
+    let mut queues = QUEUES.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    queues.retain(|_, queue| queue.strong_count() > 0);
+    let inner = queues
+        .get(key)
+        .and_then(std::sync::Weak::upgrade)
+        .unwrap_or_else(|| {
+            let queue = KimiMutationQueue::new();
+            queues.insert(key, Arc::downgrade(&queue.inner));
+            queue.inner
+        });
+    let generation = next_setting_persist_generation(key);
+    (KimiMutationQueue { inner }.enqueue(), generation)
+}
+
+/// Whether `generation` is still the latest persist generation dispatched for `key`.
+pub(crate) fn is_latest_setting_persist_generation(key: &'static str, generation: u64) -> bool {
+    let latest = SETTING_PERSIST_LATEST_GEN
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    latest.get(key).copied() == Some(generation)
+}
+
 fn latest_kimi_key_transport_token(endpoint: KimiApiEndpoint) -> &'static AtomicU64 {
     match endpoint {
         KimiApiEndpoint::Platform => &LATEST_KIMI_PLATFORM_KEY,
@@ -5648,35 +5694,60 @@ pub(crate) fn execute(
         }
         Effect::PersistPermissionMode { canonical, session_id, persist } => {
             let tx = acp_tx.clone();
-            tasks
-                .spawn(
-                    persist_permission_mode_and_notify(
-                        canonical,
-                        session_id,
-                        persist,
-                        tx,
-                    ),
-                );
-        }
-        Effect::PersistSetting { key, value, rollback_value } => {
-            tasks
-                .spawn(async move {
-                    match persist_setting(key, value.clone()).await {
-                        Ok(()) => {
-                            TaskResult::SettingPersisted {
-                                key,
-                                value,
-                            }
-                        }
-                        Err(error) => {
+            let (mut ticket, generation) = persist_setting_ticket("permission_mode");
+            tasks.spawn(async move {
+                ticket.wait_turn().await;
+                let _ticket = ticket;
+                match persist_permission_mode_and_notify(
+                    canonical,
+                    session_id,
+                    persist,
+                    tx,
+                )
+                .await
+                {
+                    TaskResult::SettingPersistFailed {
+                        key,
+                        rollback_value,
+                        error,
+                        ..
+                    } => {
+                        if !is_latest_setting_persist_generation(key, generation) {
+                            TaskResult::SettingPersistFailedBestEffort { key, error }
+                        } else {
                             TaskResult::SettingPersistFailed {
                                 key,
                                 rollback_value,
                                 error,
+                                generation,
                             }
                         }
                     }
-                });
+                    other => other,
+                }
+            });
+        }
+        Effect::PersistSetting { key, value, rollback_value } => {
+            let (mut ticket, generation) = persist_setting_ticket(key);
+            tasks.spawn(async move {
+                ticket.wait_turn().await;
+                let _ticket = ticket;
+                match persist_setting(key, value.clone()).await {
+                    Ok(()) => TaskResult::SettingPersisted { key, value },
+                    Err(error) => {
+                        if !is_latest_setting_persist_generation(key, generation) {
+                            TaskResult::SettingPersistFailedBestEffort { key, error }
+                        } else {
+                            TaskResult::SettingPersistFailed {
+                                key,
+                                rollback_value,
+                                error,
+                                generation,
+                            }
+                        }
+                    }
+                }
+            });
         }
         Effect::PersistFeatureOverride { feature, saved } => {
             tasks

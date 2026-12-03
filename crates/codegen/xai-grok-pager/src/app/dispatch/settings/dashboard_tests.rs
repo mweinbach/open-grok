@@ -97,6 +97,7 @@ fn first_dashboard_open_uses_previous_preference_until_save_finishes() {
             key: "dashboard_preview",
             error: "read only".to_owned(),
             rollback_value: SettingValue::Bool(true),
+            generation: 0,
         },
         &mut app,
     );
@@ -117,6 +118,7 @@ fn failed_preview_write_restores_the_previous_setting() {
             key: "dashboard_preview",
             error: "read only".to_owned(),
             rollback_value: SettingValue::Bool(true),
+            generation: 0,
         },
         &mut app,
     );
@@ -177,6 +179,7 @@ fn failed_preview_disable_preserves_reply_and_permission_drafts() {
                 key: "dashboard_preview",
                 rollback_value: SettingValue::Bool(true),
                 error: "read only".to_owned(),
+                generation: 0,
             },
             &mut app,
         );
