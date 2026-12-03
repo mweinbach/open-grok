@@ -3489,11 +3489,13 @@ impl SessionPersistence {
                     }
                 }
                 PersistenceMsg::CompactionCheckpoint(checkpoint) => {
-                    if let Err(error) = self
+                    let result = self
                         .storage
                         .write_compaction_checkpoint(&self.info, &checkpoint)
-                        .await
-                    {
+                        .await;
+                    self.observe_io(&result);
+                    if let Err(error) = result {
+                        self.note_write_failure(&error);
                         tracing::warn!(?error, "failed to write compaction checkpoint file");
                     }
                 }

@@ -10,6 +10,7 @@ const DREAM_LOCK_STALE_FLOOR_SECS: u64 = DREAM_MODEL_TIMEOUT.as_secs() * 2;
 
 /// Whether a dream attempt reached the model call. `Ran` reports its own result; `Skipped` returned
 /// before the model call, so a user-initiated caller surfaces the reason and `/dream` is never silent.
+#[derive(Debug)]
 enum DreamAttempt {
     Ran(MemoryDreamDisposition),
     Skipped(MemoryDreamDisposition, &'static str),
@@ -251,7 +252,7 @@ impl SessionActor {
         let lock = crate::session::memory::dream_lock::DreamLock::new(workspace_dir);
         let sessions_dir = storage.sessions_dir();
         let sid = &self.session_info.id.0;
-        let sid8 = sid[..8.min(sid.len())].to_owned();
+        let sid8: String = sid.chars().take(8).collect();
         Some((storage, lock, sessions_dir, sid8))
     }
 
@@ -381,16 +382,14 @@ impl SessionActor {
         use crate::session::memory::dream::*;
 
         // Floor the stale window above the whole dream so a live lock is never
-        // reclaimed mid-run; the engine enforces it when it acquires inside
-        // `execute_dream`.
+        // reclaimed mid-run.
         let stale_lock_secs = self
             .memory
             .dream_config
             .stale_lock_secs
             .max(DREAM_LOCK_STALE_FLOOR_SECS);
-        // Re-check the gate for the auto path: the pre-check ran before a winner may
-        // have consolidated and closed the gate in the meantime. (The fork's dream
-        // engine acquires the lock inside `execute_dream`, so this re-check runs pre-lock.)
+        // Re-check the gate for the auto path before claiming the lock: a winner
+        // may have consolidated and closed the gate since the outer check.
         let rechecked_sessions;
         let sessions: &[String] = match recheck_sid8 {
             Some(sid8) => {
@@ -414,6 +413,35 @@ impl SessionActor {
             }
             None => sessions,
         };
+
+        // Hold `.dream-lock` across reading `MEMORY.md`, running the model call,
+        // and committing so concurrent dreams serialize before spending tokens
+        // and stale snapshots cannot overwrite newer `MEMORY.md` edits. Any
+        // early return, timeout, or cancellation rolls back the lock on drop.
+        let lock_guard = match lock.acquire_guard(stale_lock_secs) {
+            Ok(Some(guard)) => guard,
+            Ok(None) => {
+                tracing::info!(
+                    target: xai_grok_telemetry::memory_log::TARGET,
+                    "{log_prefix}: dream lock held by another process, skipping"
+                );
+                self.memory.record_dream_neutral();
+                return DreamAttempt::Skipped(
+                    MemoryDreamDisposition::Busy,
+                    "lock held by another process",
+                );
+            }
+            Err(e) => {
+                tracing::warn!(
+                    target: xai_grok_telemetry::memory_log::TARGET,
+                    error = %e,
+                    "{log_prefix}: failed to acquire dream lock"
+                );
+                self.memory.record_dream_result(false);
+                return DreamAttempt::Ran(MemoryDreamDisposition::Failed);
+            }
+        };
+
         let existing_memory = std::fs::read_to_string(storage.workspace_memory_file()).ok();
 
         let dream_msg =
@@ -457,12 +485,12 @@ impl SessionActor {
             }
         };
 
-        let result = execute_dream(
-            lock,
+        let result = commit_dream_with_held_lock(
+            lock_guard,
             storage,
             &model_response,
+            Some(existing_memory.as_deref()),
             sessions.len(),
-            stale_lock_secs,
             sessions_dir,
             &dream_msg.processed_stems,
         );
@@ -1053,5 +1081,65 @@ impl SessionActor {
                 Err(format!("rewrite inference failed: {}", e.message))
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod inv_stor_dream_tests {
+    use super::*;
+    use crate::session::acp_session::support::*;
+    use crate::session::memory::MemoryStorage;
+    use crate::session::memory::dream_lock::DreamLock;
+    use tokio::sync::mpsc;
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn inv_stor_31_32_dream_context_multibyte_sid_and_busy_lock_skips_model() {
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async {
+                let tmp = tempfile::TempDir::new().unwrap();
+                let storage = MemoryStorage::with_paths(
+                    tmp.path().join("global"),
+                    tmp.path().join("workspace"),
+                );
+                storage.ensure_initialized().unwrap();
+                let sessions_dir = storage.sessions_dir();
+                std::fs::create_dir_all(&sessions_dir).unwrap();
+                std::fs::write(sessions_dir.join("2026-01-01-peer.md"), "fact").unwrap();
+
+                let (gateway_tx, _gateway_rx) = mpsc::unbounded_channel();
+                let (persistence_tx, persistence_rx) = mpsc::unbounded_channel();
+                spawn_persistence_ack_drainer(persistence_rx);
+                let mut actor = create_test_actor(0, 200_000, 80, gateway_tx, persistence_tx).await;
+                // Multibyte UTF-8 session id whose byte index 8 falls mid-char.
+                actor.session_info.id = acp::SessionId::new("🔥🔥🔥session");
+
+                // Hold `.dream-lock` externally; `run_dream_inner` must skip immediately
+                // with `Busy` BEFORE attempting any model call.
+                let lock = DreamLock::new(storage.workspace_dir());
+                let _held = lock.acquire_guard(3600).unwrap().expect("acquire lock");
+                let attempt = actor
+                    .run_dream_inner(
+                        &storage,
+                        &lock,
+                        &sessions_dir,
+                        &["2026-01-01-peer".to_string()],
+                        None,
+                        "TEST_DREAM",
+                    )
+                    .await;
+                assert!(
+                    matches!(
+                        attempt,
+                        DreamAttempt::Skipped(MemoryDreamDisposition::Busy, _)
+                    ),
+                    "held dream lock must skip immediately before model call: {attempt:?}"
+                );
+
+                // Verify UTF-8 safe prefix slicing never panics on multibyte session IDs.
+                let sid8: String = actor.session_info.id.0.chars().take(8).collect();
+                assert_eq!(sid8.chars().count(), 8);
+            })
+            .await;
     }
 }

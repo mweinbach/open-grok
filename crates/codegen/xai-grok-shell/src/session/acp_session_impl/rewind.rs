@@ -138,6 +138,69 @@ impl SessionActor {
         &self,
         request: RewindRequest,
     ) -> anyhow::Result<RewindResponse> {
+        struct RewindLifecycleDropGuard<'a> {
+            session: &'a SessionActor,
+            kind: LifecycleMutationKind,
+            armed: bool,
+        }
+        impl<'a> RewindLifecycleDropGuard<'a> {
+            fn new(session: &'a SessionActor, kind: LifecycleMutationKind) -> Self {
+                Self {
+                    session,
+                    kind,
+                    armed: true,
+                }
+            }
+            fn disarm(&mut self) {
+                self.armed = false;
+            }
+        }
+        impl Drop for RewindLifecycleDropGuard<'_> {
+            fn drop(&mut self) {
+                if !self.armed {
+                    return;
+                }
+                if let Ok(mut state) = self.session.state.try_lock()
+                    && state.lifecycle_mutation == Some(self.kind)
+                {
+                    state.lifecycle_mutation = None;
+                }
+            }
+        }
+
+        let target_index = request.target_prompt_index;
+        let mode = request.mode;
+        let mut lifecycle_guard = if request.force {
+            let kind = LifecycleMutationKind::Rewind;
+            if let Err(blocked) = self.begin_lifecycle_mutation(kind).await {
+                return Ok(RewindResponse {
+                    success: false,
+                    target_prompt_index: target_index,
+                    mode,
+                    reverted_files: vec![],
+                    clean_files: vec![],
+                    conflicts: vec![],
+                    prompt_text: None,
+                    error: Some(format!("Cannot rewind while {}.", blocked.message())),
+                });
+            }
+            Some(RewindLifecycleDropGuard::new(self, kind))
+        } else {
+            None
+        };
+
+        let result = self.handle_rewind_inner(request).await;
+
+        if let Some(guard) = lifecycle_guard.as_mut() {
+            guard.disarm();
+            self.end_lifecycle_mutation(LifecycleMutationKind::Rewind)
+                .await;
+        }
+
+        result
+    }
+
+    async fn handle_rewind_inner(&self, request: RewindRequest) -> anyhow::Result<RewindResponse> {
         let target_index = request.target_prompt_index;
         let mode = request.mode;
         let wants_file_revert = matches!(mode, RewindMode::All | RewindMode::FilesOnly);
@@ -275,6 +338,45 @@ impl SessionActor {
             let mut conversation = self.chat_state_handle.get_conversation().await;
 
             if needs_replay {
+                // Flush pending persistence messages so updates.jsonl and any
+                // recently written compaction checkpoint artifacts are durable
+                // on disk before reading them for replay.
+                let (respond_to, ack) = tokio::sync::oneshot::channel();
+                if self
+                    .notifications
+                    .persistence_tx
+                    .send(PersistenceMsg::FlushAndAck { respond_to })
+                    .is_ok()
+                {
+                    let flush_outcome =
+                        tokio::time::timeout(std::time::Duration::from_secs(30), ack).await;
+                    let flush_err = match flush_outcome {
+                        Ok(Ok(Ok(()))) => None,
+                        Ok(Ok(Err(e))) => Some(format!("persistence flush failed: {e}")),
+                        Ok(Err(_)) => Some("persistence flush was interrupted".to_string()),
+                        Err(_) => Some("persistence flush timed out".to_string()),
+                    };
+                    if let Some(detail) = flush_err {
+                        tracing::warn!(
+                            target_index,
+                            detail = %detail,
+                            "Persistence flush failed before cross-compaction rewind — aborting"
+                        );
+                        return Ok(RewindResponse {
+                            success: false,
+                            target_prompt_index: target_index,
+                            mode,
+                            reverted_files: vec![],
+                            clean_files: vec![],
+                            conflicts: vec![],
+                            prompt_text: None,
+                            error: Some(format!(
+                                "Cannot rewind to prompt #{target_index} — failed to flush pending session state ({detail})."
+                            )),
+                        });
+                    }
+                }
+
                 // The ACP transcript is a presentation stream, not the exact
                 // model-facing conversation. Only truncate the current rich
                 // history when its retained checkpoint is an exact prefix.
@@ -329,6 +431,32 @@ impl SessionActor {
             prepared_conversation = Some(conversation);
         }
 
+        // Reset the persistent Code Mode runtime BEFORE mutating files or
+        // conversation, and across ALL rewind modes (including FilesOnly) so
+        // cached JS state/handles never survive a workspace or timeline rollback.
+        if (wants_file_revert || wants_conversation_rewind)
+            && let Err(error) = self.rebuild_spec.code_mode_runtime.reset().await
+        {
+            tracing::warn!(
+                error = %error,
+                target_index,
+                ?mode,
+                "Failed to reset Code Mode runtime during rewind — aborting before mutations"
+            );
+            return Ok(RewindResponse {
+                success: false,
+                target_prompt_index: target_index,
+                mode,
+                reverted_files: vec![],
+                clean_files: vec![],
+                conflicts: vec![],
+                prompt_text: None,
+                error: Some(format!(
+                    "Cannot rewind to prompt #{target_index} — failed to reset Code Mode runtime ({error})."
+                )),
+            });
+        }
+
         // Replay is validated before the first file mutation. A failed
         // checkpoint must leave both files and the conversation untouched.
         // Execute file revert
@@ -376,22 +504,23 @@ impl SessionActor {
                 *pending = prompt_text.clone();
             }
 
-            // Write the truncated conversation back via the actor
-            // (handles both state update + persistence).
+            // Cancel in-flight requests/strips before mutating history.
             self.cancel_active_sampling_requests();
             self.cancel_pending_image_strips_for_rewind();
-            self.chat_state_handle.replace_conversation(conversation);
-            self.recap_epoch.set(self.recap_epoch.get().wrapping_add(1));
-            let _ = self
-                .notifications
-                .persistence_tx
-                .send(PersistenceMsg::LastRecap(None));
-            self.rearm_failed_server_announcements().await;
-            // Use a snapshot to set the correct prompt_index and truncated prompt_texts.
-            // The actor's TruncateToPromptIndex doesn't apply here because the
-            // conversation was already truncated locally. Instead, snapshot + restore
-            // with the corrected fields.
+
+            // Append RewindMarker to updates.jsonl BEFORE committing the
+            // rewritten chat_history.jsonl so a crash between the two can never
+            // leave chat_history rewound without its corresponding marker.
+            self.persist_xai_update_only(XaiSessionUpdate::RewindMarker {
+                target_prompt_index: target_index,
+                created_at: chrono::Utc::now().to_rfc3339(),
+            });
+
+            // Atomically replace conversation, prompt_index, prompt_texts,
+            // last_compaction_prompt_index, token estimate, and persist
+            // ReplaceChatHistory in a single ChatState actor command.
             if let Some(mut snap) = self.chat_state_handle.snapshot().await {
+                snap.conversation = conversation;
                 snap.prompt_index = target_index;
                 snap.prompt_texts.truncate(target_index);
                 // Cross-compaction rewind recomputes the marker (the rebuilt
@@ -400,31 +529,33 @@ impl SessionActor {
                 let new_marker =
                     replay_compaction_marker.unwrap_or(snap.last_compaction_prompt_index);
                 snap.last_compaction_prompt_index = new_marker;
-                self.chat_state_handle.restore_snapshot(snap);
+                let _ = self.chat_state_handle.commit_rewind_snapshot(snap).await;
             }
+            self.recap_epoch.set(self.recap_epoch.get().wrapping_add(1));
+            let _ = self
+                .notifications
+                .persistence_tx
+                .send(PersistenceMsg::LastRecap(None));
+            self.rearm_failed_server_announcements().await;
 
             // Conversation shrank — clear budget-based (size/schema) and stale
             // per-turn suppression so compaction can run against the smaller context.
-            // Account-state suppression (credit/auth → SUPPRESS_UNTIL_SUCCESS) isn't
-            // budget-related, so it persists until a successful model call.
-            if self
+            // Account/credential-state suppression (credit/auth → SUPPRESS_UNTIL_SUCCESS
+            // or SUPPRESS_AUTH) isn't budget-related, so it persists until recovery.
+            let current_suppression = self
                 .compaction
                 .auto_compact_suppressed
-                .load(std::sync::atomic::Ordering::Relaxed)
-                != crate::session::compaction_config::SUPPRESS_UNTIL_SUCCESS
-            {
+                .load(std::sync::atomic::Ordering::Relaxed);
+            if !matches!(
+                current_suppression,
+                crate::session::compaction_config::SUPPRESS_UNTIL_SUCCESS
+                    | crate::session::compaction_config::SUPPRESS_AUTH
+            ) {
                 self.compaction.auto_compact_suppressed.store(
                     crate::session::compaction_config::SUPPRESS_NONE,
                     std::sync::atomic::Ordering::Relaxed,
                 );
             }
-
-            // Append a RewindMarker to updates.jsonl so the replay pipeline can
-            // handle timeline branching (updates.jsonl is append-only).
-            self.persist_xai_update_only(XaiSessionUpdate::RewindMarker {
-                target_prompt_index: target_index,
-                created_at: chrono::Utc::now().to_rfc3339(),
-            });
 
             // The summary describes turns the rewind just removed; an
             // in-flight generation would re-persist one for them.
@@ -435,7 +566,6 @@ impl SessionActor {
                 .persistence_tx
                 .send(PersistenceMsg::LastTurnSummary(None));
 
-            let _ = self.rebuild_spec.code_mode_runtime.reset().await;
             let session_dir = crate::session::persistence::session_dir(&self.session_info);
             if !crate::session::persistence::title_is_manual_in_dir(&session_dir) {
                 let post_rewind_turns = crate::session::helpers::session_recap::main_turn_count(
@@ -567,5 +697,205 @@ impl SessionActor {
         }
 
         Ok(report)
+    }
+}
+
+#[cfg(test)]
+mod inv_stor_rewind_tests {
+    use super::*;
+    use crate::session::acp_session::support::*;
+    use std::sync::atomic::Ordering;
+    use tokio::sync::mpsc;
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn inv_stor_36_rewind_rejected_while_turn_or_lifecycle_mutation_active() {
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async {
+                let (gateway_tx, _gateway_rx) = mpsc::unbounded_channel();
+                let (persistence_tx, persistence_rx) = mpsc::unbounded_channel();
+                spawn_persistence_ack_drainer(persistence_rx);
+                let actor = create_test_actor(0, 200_000, 80, gateway_tx, persistence_tx).await;
+
+                // Seed two turns so prompt_index == 2.
+                actor.chat_state_handle.replace_conversation(vec![
+                    ConversationItem::system("sys"),
+                    ConversationItem::user("p0"),
+                    ConversationItem::assistant("a0"),
+                    ConversationItem::user("p1"),
+                    ConversationItem::assistant("a1"),
+                ]);
+                let mut snap = actor.chat_state_handle.snapshot().await.unwrap();
+                snap.prompt_index = 2;
+                snap.prompt_texts = vec!["p0".into(), "p1".into()];
+                actor.chat_state_handle.restore_snapshot(snap);
+
+                // 1) Active turn rejects committed rewind.
+                actor.session_turn_active.store(true, Ordering::Release);
+                let resp = actor
+                    .handle_rewind(RewindRequest {
+                        target_prompt_index: 1,
+                        force: true,
+                        mode: RewindMode::ConversationOnly,
+                    })
+                    .await
+                    .unwrap();
+                assert!(!resp.success, "rewind must fail while a turn is active");
+                assert!(
+                    resp.error
+                        .as_deref()
+                        .is_some_and(|e| e.contains("Cannot rewind while")),
+                    "unexpected error: {:?}",
+                    resp.error
+                );
+                actor.session_turn_active.store(false, Ordering::Release);
+
+                // 2) Active lifecycle mutation (e.g. detached /compact) rejects committed rewind.
+                actor
+                    .begin_lifecycle_mutation(LifecycleMutationKind::ManualCompaction)
+                    .await
+                    .unwrap();
+                let resp2 = actor
+                    .handle_rewind(RewindRequest {
+                        target_prompt_index: 1,
+                        force: true,
+                        mode: RewindMode::ConversationOnly,
+                    })
+                    .await
+                    .unwrap();
+                assert!(
+                    !resp2.success,
+                    "rewind must fail while manual compaction is in progress"
+                );
+                actor
+                    .end_lifecycle_mutation(LifecycleMutationKind::ManualCompaction)
+                    .await;
+
+                // 3) Once idle, rewind succeeds and releases the lifecycle mutation gate.
+                let resp3 = actor
+                    .handle_rewind(RewindRequest {
+                        target_prompt_index: 1,
+                        force: true,
+                        mode: RewindMode::ConversationOnly,
+                    })
+                    .await
+                    .unwrap();
+                assert!(resp3.success, "idle rewind must succeed: {:?}", resp3.error);
+                assert!(
+                    actor.state.lock().await.lifecycle_mutation.is_none(),
+                    "rewind must release lifecycle_mutation gate on exit"
+                );
+            })
+            .await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn inv_stor_37_rewind_preserves_suppress_auth_and_commits_atomically() {
+        use std::sync::Mutex as StdMutex;
+
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async {
+                let (gateway_tx, _gateway_rx) = mpsc::unbounded_channel();
+                let (persistence_tx, mut persistence_rx) = mpsc::unbounded_channel();
+                let events = Arc::new(StdMutex::new(Vec::<&'static str>::new()));
+                let events_task = Arc::clone(&events);
+                let drainer = tokio::task::spawn_local(async move {
+                    while let Some(msg) = persistence_rx.recv().await {
+                        match msg {
+                            PersistenceMsg::FlushAndAck { respond_to } => {
+                                events_task.lock().unwrap().push("flush");
+                                let _ = respond_to.send(Ok(()));
+                            }
+                            PersistenceMsg::Update(
+                                crate::session::storage::SessionUpdate::Xai(notif),
+                            ) if matches!(notif.update, XaiSessionUpdate::RewindMarker { .. }) => {
+                                events_task.lock().unwrap().push("rewind_marker");
+                            }
+                            _ => {}
+                        }
+                    }
+                });
+
+                let actor = create_test_actor(0, 200_000, 80, gateway_tx, persistence_tx).await;
+                actor.chat_state_handle.replace_conversation(vec![
+                    ConversationItem::system("sys"),
+                    ConversationItem::user("<user_info>test</user_info>"),
+                    ConversationItem::user("p0"),
+                    ConversationItem::assistant("a0"),
+                    ConversationItem::user("p1"),
+                    ConversationItem::assistant("a1"),
+                ]);
+                let mut snap = actor.chat_state_handle.snapshot().await.unwrap();
+                snap.prompt_index = 2;
+                snap.prompt_texts = vec!["p0".into(), "p1".into()];
+                actor.chat_state_handle.restore_snapshot(snap);
+
+                // Set SUPPRESS_AUTH before rewind; rewind must preserve it.
+                actor.compaction.auto_compact_suppressed.store(
+                    crate::session::compaction_config::SUPPRESS_AUTH,
+                    Ordering::Relaxed,
+                );
+
+                let resp = actor
+                    .handle_rewind(RewindRequest {
+                        target_prompt_index: 1,
+                        force: true,
+                        mode: RewindMode::ConversationOnly,
+                    })
+                    .await
+                    .unwrap();
+                assert!(resp.success, "rewind failed: {:?}", resp.error);
+                assert_eq!(
+                    actor
+                        .compaction
+                        .auto_compact_suppressed
+                        .load(Ordering::Relaxed),
+                    crate::session::compaction_config::SUPPRESS_AUTH,
+                    "SUPPRESS_AUTH must survive rewind"
+                );
+                let post_snap = actor.chat_state_handle.snapshot().await.unwrap();
+                assert_eq!(post_snap.prompt_index, 1);
+                assert_eq!(post_snap.prompt_texts, vec!["p0".to_string()]);
+                assert_eq!(post_snap.conversation.len(), 4);
+                drop(actor);
+                let _ = drainer.await;
+                assert!(events.lock().unwrap().contains(&"rewind_marker"));
+            })
+            .await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn inv_cm_08_files_only_rewind_resets_code_mode_runtime_generation() {
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async {
+                let (gateway_tx, _gateway_rx) = mpsc::unbounded_channel();
+                let (persistence_tx, persistence_rx) = mpsc::unbounded_channel();
+                spawn_persistence_ack_drainer(persistence_rx);
+                let actor = create_test_actor(0, 200_000, 80, gateway_tx, persistence_tx).await;
+
+                let gen_before = actor.rebuild_spec.code_mode_runtime.generation();
+                let resp = actor
+                    .handle_rewind(RewindRequest {
+                        target_prompt_index: 0,
+                        force: true,
+                        mode: RewindMode::FilesOnly,
+                    })
+                    .await
+                    .unwrap();
+                assert!(
+                    resp.success,
+                    "FilesOnly rewind must succeed: {:?}",
+                    resp.error
+                );
+                let gen_after = actor.rebuild_spec.code_mode_runtime.generation();
+                assert_eq!(
+                    gen_after,
+                    gen_before + 1,
+                    "FilesOnly rewind must reset Code Mode runtime generation"
+                );
+            })
+            .await;
     }
 }

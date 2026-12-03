@@ -1105,8 +1105,6 @@ impl SessionActor {
         ));
 
         let prompt_index_at_compaction = self.chat_state_handle.get_prompt_index().await;
-        self.chat_state_handle
-            .record_compaction_at(prompt_index_at_compaction);
         let original_user_info = self
             .chat_state_handle
             .get_conversation_item_at(1)
@@ -1126,12 +1124,15 @@ impl SessionActor {
                 }
                 _ => None,
             });
-        self.persist_compaction_checkpoint(
+        self.persist_compaction_checkpoint_durable(
             &replacement,
             prompt_index_at_compaction,
             auto_continue,
             original_user_info,
-        );
+        )
+        .await?;
+        self.chat_state_handle
+            .record_compaction_at(prompt_index_at_compaction);
 
         if self.startup_hints.inherited_prefix_len.is_some() {
             // The server compacted the complete fork history into its opaque
@@ -1280,6 +1281,8 @@ impl SessionActor {
                 crate::session::helpers::session_compact::compact_error_data(kind, &detail),
             ));
         }
+        self.flush_persistence_for_compaction("manual compaction completion")
+            .await?;
         use crate::extensions::notification::SessionUpdate as XaiSessionUpdate;
         let tokens_after = self.chat_state_handle.get_total_tokens().await;
         let span = tracing::Span::current();
@@ -2583,8 +2586,6 @@ impl SessionActor {
         };
         let post_compaction_ms = apply_start.elapsed().as_millis() as u64;
         let prompt_index_at_compaction = self.chat_state_handle.get_prompt_index().await;
-        self.chat_state_handle
-            .record_compaction_at(prompt_index_at_compaction);
         let original_user_info = self
             .chat_state_handle
             .get_conversation_item_at(1)
@@ -2600,12 +2601,6 @@ impl SessionActor {
                 }
                 _ => None,
             });
-        self.persist_compaction_checkpoint(
-            &compacted_history,
-            prompt_index_at_compaction,
-            auto_continue,
-            original_user_info,
-        );
         let prefix_len = if self
             .compaction
             .prefix_released
@@ -2626,6 +2621,18 @@ impl SessionActor {
             )
             .await
         };
+        // Persist the exact resolved history (including any preserved inherited
+        // fork prefix) and wait for durable checkpoint ack BEFORE mutating
+        // ChatState or emitting the CompactionCheckpoint marker.
+        self.persist_compaction_checkpoint_durable(
+            &compacted_history,
+            prompt_index_at_compaction,
+            auto_continue,
+            original_user_info,
+        )
+        .await?;
+        self.chat_state_handle
+            .record_compaction_at(prompt_index_at_compaction);
         self.chat_state_handle
             .replace_conversation_for_compaction(compacted_history);
         crate::session::memory::experience_ledger::mark_history_compacted(
@@ -3115,6 +3122,13 @@ impl SessionActor {
                 self.sampler_handle.codex_turn_state(),
             )
             .await;
+        let result = match result {
+            Ok(()) => {
+                self.flush_persistence_for_compaction("auto-compact completion")
+                    .await
+            }
+            Err(e) => Err(e),
+        };
         let elapsed_ms = compact_start.elapsed().as_millis() as i64;
         match result {
             Ok(()) => {
@@ -3230,6 +3244,82 @@ impl SessionActor {
             );
         }
     }
+    async fn flush_persistence_for_compaction(&self, context: &str) -> Result<(), acp::Error> {
+        let (respond_to, ack) = tokio::sync::oneshot::channel();
+        self.notifications
+            .persistence_tx
+            .send(PersistenceMsg::FlushAndAck { respond_to })
+            .map_err(|_| {
+                acp::Error::internal_error()
+                    .data(format!("Persistence channel unavailable during {context}"))
+            })?;
+        tokio::time::timeout(std::time::Duration::from_secs(30), ack)
+            .await
+            .map_err(|_| {
+                acp::Error::internal_error()
+                    .data(format!("Persistence flush timed out during {context}"))
+            })?
+            .map_err(|_| {
+                acp::Error::internal_error()
+                    .data(format!("Persistence flush interrupted during {context}"))
+            })?
+            .map_err(|e| {
+                acp::Error::internal_error()
+                    .data(format!("Persistence failed during {context}: {e}"))
+            })
+    }
+
+    /// Persist a compaction checkpoint durably: writes and fsyncs the checkpoint
+    /// file and awaits persistence acknowledgement BEFORE emitting the
+    /// `CompactionCheckpoint` marker into `updates.jsonl`. If checkpoint
+    /// persistence fails, returns `Err` and emits no marker.
+    pub(super) async fn persist_compaction_checkpoint_durable(
+        &self,
+        compacted_history: &[ConversationItem],
+        prompt_index_at_compaction: usize,
+        auto_continue: Option<crate::extensions::notification::AutoContinueInfo>,
+        original_user_info: Option<String>,
+    ) -> Result<(), acp::Error> {
+        use crate::extensions::notification::{
+            CompactionCheckpointFile, CompactionCheckpointInfo, SessionUpdate as XaiSessionUpdate,
+        };
+        let checkpoint_id = uuid::Uuid::new_v4().to_string();
+        let checkpoint_file = format!("compaction_checkpoints/{checkpoint_id}.json");
+        let created_at = chrono::Utc::now().to_rfc3339();
+        let file_data = CompactionCheckpointFile {
+            checkpoint_id: checkpoint_id.clone(),
+            prompt_index_at_compaction,
+            compacted_history: compacted_history.to_vec(),
+            schema_version: 1,
+            created_at: created_at.clone(),
+            original_user_info,
+            reread_file_paths: vec![],
+        };
+        self.notifications
+            .persistence_tx
+            .send(PersistenceMsg::CompactionCheckpoint(file_data))
+            .map_err(|_| {
+                acp::Error::internal_error()
+                    .data("Failed to send compaction checkpoint file to persistence channel")
+            })?;
+        self.flush_persistence_for_compaction("compaction checkpoint write")
+            .await?;
+        let info = CompactionCheckpointInfo {
+            checkpoint_id,
+            prompt_index_at_compaction,
+            checkpoint_file,
+            auto_continue,
+            schema_version: 1,
+            created_at,
+        };
+        self.persist_xai_update_only(XaiSessionUpdate::CompactionCheckpoint(Box::new(info)));
+        tracing::info!(
+            prompt_index_at_compaction,
+            "Persisted compaction checkpoint durably"
+        );
+        Ok(())
+    }
+
     /// Persist a compaction checkpoint: writes the compacted history to a separate file
     /// and records a `CompactionCheckpoint` marker in `updates.jsonl`.
     ///
@@ -4365,7 +4455,8 @@ mod inline_auto_compact_flow_tests {
         local
             .run_until(async {
                 let (gateway_tx, _gateway_rx) = mpsc::unbounded_channel();
-                let (persistence_tx, _persistence_rx) = mpsc::unbounded_channel();
+                let (persistence_tx, persistence_rx) = mpsc::unbounded_channel();
+                spawn_persistence_ack_drainer(persistence_rx);
                 let filler = "x".repeat(8_000);
                 let mut conv = vec![ConversationItem::system("small system prompt")];
                 for i in 0..9 {
@@ -4441,6 +4532,26 @@ mod inline_auto_compact_flow_tests {
             .run_until(async {
                 let (gateway_tx, _gateway_rx) = mpsc::unbounded_channel();
                 let (persistence_tx, mut persistence_rx) = mpsc::unbounded_channel();
+                let saw_failure = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let saw_failure_task = Arc::clone(&saw_failure);
+                let drainer = tokio::task::spawn_local(async move {
+                    while let Some(msg) = persistence_rx.recv().await {
+                        match msg {
+                            PersistenceMsg::FlushAndAck { respond_to } => {
+                                let _ = respond_to.send(Ok(()));
+                            }
+                            PersistenceMsg::Update(crate::session::storage::SessionUpdate::Xai(
+                                notif,
+                            )) if matches!(
+                                &notif.update,
+                                crate::extensions::notification::SessionUpdate::AutoCompactFailed { .. }
+                            ) => {
+                                saw_failure_task.store(true, Relaxed);
+                            }
+                            _ => {}
+                        }
+                    }
+                });
                 let huge_system = "s".repeat(150_000);
                 let conv = vec![
                     ConversationItem::system(huge_system),
@@ -4475,21 +4586,10 @@ mod inline_auto_compact_flow_tests {
                     SUPPRESS_STICKY,
                     "an over-threshold released history must set sticky suppression"
                 );
-                let mut saw_failure = false;
-                while let Ok(msg) = persistence_rx.try_recv() {
-                    if let PersistenceMsg::Update(crate::session::storage::SessionUpdate::Xai(
-                        notif,
-                    )) = msg
-                        && matches!(
-                            &notif.update,
-                            crate::extensions::notification::SessionUpdate::AutoCompactFailed { .. }
-                        )
-                    {
-                        saw_failure = true;
-                    }
-                }
+                drop(actor);
+                let _ = drainer.await;
                 assert!(
-                    !saw_failure,
+                    !saw_failure.load(Relaxed),
                     "successful compaction must not emit AutoCompactFailed"
                 );
             })
@@ -4945,6 +5045,230 @@ mod inline_auto_compact_flow_tests {
                 assert!(actor.transcript_hint().is_none());
                 let _ = std::fs::remove_file(&updates_path);
                 let _ = std::fs::remove_dir_all(&session_dir);
+            })
+            .await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn inv_stor_35_forked_compaction_checkpoint_matches_installed_history() {
+        use std::sync::Mutex as StdMutex;
+        use xai_grok_test_support::MockInferenceServer;
+
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async {
+                let (gateway_tx, _gateway_rx) = mpsc::unbounded_channel();
+                let (persistence_tx, mut persistence_rx) = mpsc::unbounded_channel();
+                let captured_checkpoints = Arc::new(StdMutex::new(Vec::new()));
+                let cap_task = Arc::clone(&captured_checkpoints);
+                let drainer = tokio::task::spawn_local(async move {
+                    while let Some(msg) = persistence_rx.recv().await {
+                        match msg {
+                            PersistenceMsg::CompactionCheckpoint(cp) => {
+                                cap_task.lock().unwrap().push(cp);
+                            }
+                            PersistenceMsg::FlushAndAck { respond_to } => {
+                                let _ = respond_to.send(Ok(()));
+                            }
+                            _ => {}
+                        }
+                    }
+                });
+
+                // Inherited prefix is small enough to stay preserved (not released).
+                let conv = vec![
+                    ConversationItem::system("sys"),
+                    ConversationItem::user("inherited user turn"),
+                    ConversationItem::assistant("inherited assistant turn"),
+                    ConversationItem::user("post-fork turn 1"),
+                    ConversationItem::assistant("post-fork reply 1"),
+                    ConversationItem::user("post-fork turn 2"),
+                ];
+                let mut actor = create_test_actor(0, 200_000, 85, gateway_tx, persistence_tx).await;
+                actor.startup_hints.inherited_prefix_len = Some(3);
+                let actor = Arc::new(actor);
+
+                let server = MockInferenceServer::start().await.unwrap();
+                server.set_response("Summary of prior post-fork work and decisions. ".repeat(20));
+                let mut cfg = actor.chat_state_handle.get_sampling_config().await.unwrap();
+                cfg.base_url = server.url();
+                actor.chat_state_handle.update_sampling_config(cfg);
+                actor.chat_state_handle.replace_conversation(conv);
+
+                actor
+                    .run_compact(None)
+                    .await
+                    .expect("forked compaction must succeed");
+                let installed = actor.chat_state_handle.get_conversation().await;
+                drop(actor);
+                let _ = drainer.await;
+
+                let cps = captured_checkpoints.lock().unwrap();
+                assert_eq!(cps.len(), 1, "expected exactly one persisted checkpoint");
+                assert_eq!(
+                    serde_json::to_value(&cps[0].compacted_history).unwrap(),
+                    serde_json::to_value(&installed).unwrap(),
+                    "persisted checkpoint history must match installed ChatState history (including preserved fork prefix)"
+                );
+            })
+            .await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn inv_stor_38_failed_checkpoint_suppresses_markers_and_success_flushes_before_completed()
+    {
+        use std::sync::Mutex as StdMutex;
+        use xai_grok_test_support::MockInferenceServer;
+
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async {
+                // Case 1: checkpoint persistence fails -> no CompactionCheckpoint marker,
+                // no AutoCompactCompleted notification, run_compact_only returns Err.
+                let (gateway_tx, mut gateway_rx) = mpsc::unbounded_channel();
+                let (persistence_tx, mut persistence_rx) = mpsc::unbounded_channel();
+                let events = Arc::new(StdMutex::new(Vec::<&'static str>::new()));
+                let events_task = Arc::clone(&events);
+                let drainer = tokio::task::spawn_local(async move {
+                    while let Some(msg) = persistence_rx.recv().await {
+                        match msg {
+                            PersistenceMsg::CompactionCheckpoint(_) => {
+                                events_task.lock().unwrap().push("checkpoint_file");
+                            }
+                            PersistenceMsg::FlushAndAck { respond_to } => {
+                                events_task.lock().unwrap().push("flush_fail");
+                                let _ = respond_to.send(Err(std::io::Error::other("disk full")));
+                            }
+                            PersistenceMsg::Update(crate::session::storage::SessionUpdate::Xai(
+                                notif,
+                            )) => {
+                                if matches!(
+                                    notif.update,
+                                    crate::extensions::notification::SessionUpdate::CompactionCheckpoint(_)
+                                ) {
+                                    events_task.lock().unwrap().push("checkpoint_marker");
+                                }
+                                if matches!(
+                                    notif.update,
+                                    crate::extensions::notification::SessionUpdate::AutoCompactCompleted { .. }
+                                ) {
+                                    events_task.lock().unwrap().push("auto_compact_completed");
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                });
+
+                let actor =
+                    Arc::new(create_test_actor(180_000, 200_000, 85, gateway_tx, persistence_tx).await);
+                let server = MockInferenceServer::start().await.unwrap();
+                server.set_response("Summary of prior work and decisions. ".repeat(20));
+                let mut cfg = actor.chat_state_handle.get_sampling_config().await.unwrap();
+                cfg.base_url = server.url();
+                actor.chat_state_handle.update_sampling_config(cfg);
+                actor.chat_state_handle.replace_conversation(vec![
+                    ConversationItem::system("sys"),
+                    ConversationItem::user("u1"),
+                    ConversationItem::assistant("a1"),
+                    ConversationItem::user("u2"),
+                ]);
+
+                let res = actor
+                    .run_compact_only(AutoCompactTriggerInfo {
+                        tokens_used: 180_000,
+                        context_window: 200_000,
+                        percentage: 90,
+                    })
+                    .await;
+                assert!(res.is_err(), "failed checkpoint write must fail compaction");
+                drop(actor);
+                let _ = drainer.await;
+                let log = events.lock().unwrap().clone();
+                assert!(log.contains(&"checkpoint_file"));
+                assert!(
+                    !log.contains(&"checkpoint_marker"),
+                    "CompactionCheckpoint marker must NOT be emitted when checkpoint write fails: {log:?}"
+                );
+                assert!(
+                    !log.contains(&"auto_compact_completed"),
+                    "AutoCompactCompleted must NOT be emitted when checkpoint write fails: {log:?}"
+                );
+                while let Ok(_msg) = gateway_rx.try_recv() {}
+
+                // Case 2: persistence succeeds -> FlushAndAck precedes AutoCompactCompleted.
+                let (gateway_tx2, _gateway_rx2) = mpsc::unbounded_channel();
+                let (persistence_tx2, mut persistence_rx2) = mpsc::unbounded_channel();
+                let ok_events = Arc::new(StdMutex::new(Vec::<&'static str>::new()));
+                let ok_task = Arc::clone(&ok_events);
+                let drainer2 = tokio::task::spawn_local(async move {
+                    while let Some(msg) = persistence_rx2.recv().await {
+                        match msg {
+                            PersistenceMsg::CompactionCheckpoint(_) => {
+                                ok_task.lock().unwrap().push("checkpoint_file");
+                            }
+                            PersistenceMsg::FlushAndAck { respond_to } => {
+                                ok_task.lock().unwrap().push("flush_ok");
+                                let _ = respond_to.send(Ok(()));
+                            }
+                            PersistenceMsg::Update(crate::session::storage::SessionUpdate::Xai(
+                                notif,
+                            )) => {
+                                if matches!(
+                                    notif.update,
+                                    crate::extensions::notification::SessionUpdate::CompactionCheckpoint(_)
+                                ) {
+                                    ok_task.lock().unwrap().push("checkpoint_marker");
+                                }
+                                if matches!(
+                                    notif.update,
+                                    crate::extensions::notification::SessionUpdate::AutoCompactCompleted { .. }
+                                ) {
+                                    ok_task.lock().unwrap().push("auto_compact_completed");
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                });
+                let actor2 = Arc::new(
+                    create_test_actor(180_000, 200_000, 85, gateway_tx2, persistence_tx2).await,
+                );
+                let mut cfg2 = actor2.chat_state_handle.get_sampling_config().await.unwrap();
+                cfg2.base_url = server.url();
+                actor2.chat_state_handle.update_sampling_config(cfg2);
+                actor2.chat_state_handle.replace_conversation(vec![
+                    ConversationItem::system("sys"),
+                    ConversationItem::user("u1"),
+                    ConversationItem::assistant("a1"),
+                    ConversationItem::user("u2"),
+                ]);
+                actor2
+                    .run_compact_only(AutoCompactTriggerInfo {
+                        tokens_used: 180_000,
+                        context_window: 200_000,
+                        percentage: 90,
+                    })
+                    .await
+                    .expect("compaction with healthy persistence must succeed");
+                drop(actor2);
+                let _ = drainer2.await;
+                let ok_log = ok_events.lock().unwrap().clone();
+                let marker_pos = ok_log
+                    .iter()
+                    .position(|e| *e == "checkpoint_marker")
+                    .expect("checkpoint_marker emitted");
+                let completed_pos = ok_log
+                    .iter()
+                    .position(|e| *e == "auto_compact_completed")
+                    .expect("auto_compact_completed emitted");
+                let flush_between = ok_log[marker_pos..completed_pos]
+                    .iter()
+                    .any(|e| *e == "flush_ok");
+                assert!(
+                    flush_between,
+                    "FlushAndAck must run between CompactionCheckpoint marker and AutoCompactCompleted: {ok_log:?}"
+                );
             })
             .await;
     }

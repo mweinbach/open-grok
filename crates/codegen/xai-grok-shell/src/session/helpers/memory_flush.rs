@@ -310,6 +310,9 @@ pub fn select_flush_window(
         .collect();
 
     let total = messages.len();
+    if total == 0 || recent_message_count == 0 {
+        return Vec::new();
+    }
     let mut start = total.saturating_sub(recent_message_count);
     while start > 0 && messages[start].role != Role::User {
         start -= 1;
@@ -702,5 +705,15 @@ mod tests {
             !result,
             "different content should not be flagged as duplicate"
         );
+    }
+
+    #[test]
+    fn inv_stor_42_select_flush_window_zero_count_and_empty_never_panic() {
+        let user_msg = ChatRequestMessage::user("hello");
+        let assistant_msg = ChatRequestMessage::assistant("hi", "test", None);
+        assert!(select_flush_window(vec![user_msg.clone()], 0).is_empty());
+        assert!(select_flush_window(vec![user_msg, assistant_msg], 0).is_empty());
+        assert!(select_flush_window(Vec::new(), 0).is_empty());
+        assert!(select_flush_window(Vec::new(), 5).is_empty());
     }
 }
