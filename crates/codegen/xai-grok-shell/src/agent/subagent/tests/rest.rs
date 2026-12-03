@@ -618,6 +618,7 @@ fn subagent_tool_params_carry_ask_user_question_timeouts() {
 /// sequence (snapshot → persist ref to meta.json → remove) and verifies the
 /// durable shell resume fallback sees the ref after removal.
 #[tokio::test]
+#[serial_test::serial]
 async fn completion_snapshot_sequence_persists_ref_then_removes_worktree() {
     xai_test_utils::require_git!();
     use xai_test_utils::git::{git_commit_all, init_git_repo};
@@ -687,6 +688,7 @@ async fn completion_snapshot_sequence_persists_ref_then_removes_worktree() {
 /// conservative cleanup rejects it. A snapshot must not force rehydration on
 /// top of that retained worktree.
 #[tokio::test]
+#[serial_test::serial]
 async fn retained_dirty_snapshot_resumes_only_with_proven_identity() {
     xai_test_utils::require_git!();
     use xai_test_utils::git::{git_commit_all, init_git_repo};

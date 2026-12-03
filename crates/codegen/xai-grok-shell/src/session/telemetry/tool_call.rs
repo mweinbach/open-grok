@@ -777,6 +777,13 @@ mod tests {
         let home = resolve_model_path(Path::new("/"), None, "~");
         assert_ne!(home, Path::new("/~"));
         let home_file = home.join("notes.md");
+        // Tmp takes precedence over Home (e.g. Windows %TEMP% under %USERPROFILE%),
+        // so isolated runners pointing HOME under TMPDIR classify as Tmp.
+        let expected_home_scope = if is_tmp(&home) {
+            PathScope::Tmp
+        } else {
+            PathScope::Home
+        };
         assert_eq!(
             path_scope(
                 &write,
@@ -784,7 +791,7 @@ mod tests {
                 cwd,
                 None
             ),
-            Some(PathScope::Home)
+            Some(expected_home_scope)
         );
         let read_id = read_file.as_str();
         let args = serde_json::json!({"target_file": "src/a.rs"});

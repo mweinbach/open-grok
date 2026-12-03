@@ -774,15 +774,29 @@ mod tests {
         assert!(leader1.try_acquire().unwrap());
         fs::write(leader1.socket_path(), "leader1-sock").unwrap();
 
-        // Simulate external eviction/unlink of leader1's lock path and successor takeover.
+        // Simulate external eviction/unlink of leader1's lock path and successor
+        // takeover on a separate thread (modeling a distinct leader process, since
+        // `xai-grok-file-lock` guards against same-thread reentrancy by path).
         fs::remove_file(leader1.lock_path()).unwrap();
-        let mut leader2 = test_lock(&temp);
-        assert!(leader2.try_acquire().unwrap());
-        leader2.cleanup_socket().unwrap();
-        fs::write(leader2.socket_path(), "leader2-live-sock").unwrap();
+        let lock_path = leader1.lock_path().clone();
+        let sock_path = leader1.socket_path().clone();
+        let (acquired_tx, acquired_rx) = std::sync::mpsc::channel();
+        let (drop_tx, drop_rx) = std::sync::mpsc::channel();
+        let successor = std::thread::spawn(move || {
+            let mut leader2 = LeaderLock::from_paths(lock_path, sock_path);
+            assert!(leader2.try_acquire().unwrap());
+            leader2.cleanup_socket().unwrap();
+            fs::write(leader2.socket_path(), "leader2-live-sock").unwrap();
+            acquired_tx.send(()).unwrap();
+            drop_rx.recv().unwrap();
+            leader2
+        });
+        acquired_rx.recv().unwrap();
 
         // Dropping leader1 must leave leader2's lock and socket untouched.
         drop(leader1);
+        drop_tx.send(()).unwrap();
+        let leader2 = successor.join().unwrap();
 
         assert!(
             leader2.lock_path().exists(),

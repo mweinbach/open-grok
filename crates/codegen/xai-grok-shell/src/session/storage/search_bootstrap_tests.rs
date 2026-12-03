@@ -110,6 +110,7 @@ async fn bootstrap_task_backlog_is_bounded_for_ten_thousand_sessions() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial(search_cache_epoch)]
 async fn bounded_bootstrap_indexes_and_prunes_multiple_batches() {
     use crate::session::storage::search_fts::SessionDoc;
 
@@ -215,6 +216,7 @@ async fn bounded_bootstrap_indexes_and_prunes_multiple_batches() {
 }
 
 #[tokio::test]
+#[serial_test::serial(search_cache_epoch)]
 async fn test_claimant_reindexes_even_when_marker_exists() {
     let tmp = tempfile::TempDir::new().unwrap();
     let db_path = search_db_path(tmp.path());
@@ -369,6 +371,7 @@ async fn test_waiter_gives_up_after_peer_wait() {
 }
 
 #[test]
+#[serial_test::serial(search_cache_epoch)]
 fn test_shared_index_reopens_after_epoch_change() {
     let tmp = tempfile::TempDir::new().unwrap();
     let db_path = search_db_path(tmp.path());
@@ -418,6 +421,7 @@ fn test_clear_last_bootstrap_at() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial(search_cache_epoch)]
 async fn test_concurrent_gates_single_flight() {
     let tmp = tempfile::TempDir::new().unwrap();
     let root = tmp.path().to_path_buf();
@@ -499,6 +503,7 @@ async fn test_concurrent_gates_single_flight() {
 /// before its first claim ran (`spawn_blocking` delay). Without adopting the
 /// new marker, the late first claim would reindex again as a "fresh" launch.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial(search_cache_epoch)]
 async fn test_launch_adopts_marker_written_before_first_claim() {
     let tmp = tempfile::TempDir::new().unwrap();
     let root = tmp.path().to_path_buf();

@@ -566,7 +566,9 @@ mod tests {
     // the store is synchronous before the channel send.
 
     #[tokio::test]
+    #[serial_test::serial]
     async fn test_bootstrap_once_sets_flag_eagerly() {
+        let _gate = crate::session::storage::search_gate::IndexGateGuard::open();
         let tmp = tempfile::TempDir::new().unwrap();
         SEARCH_INDEX_MANAGER.bootstrap_once(tmp.path().to_path_buf());
         assert!(

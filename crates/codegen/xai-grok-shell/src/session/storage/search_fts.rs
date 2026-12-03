@@ -1045,6 +1045,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(search_cache_epoch)]
     fn test_malformed_db_file_is_quarantined_and_recreated() {
         let tmp = TempDir::new().unwrap();
         let path = tmp.path().join("session_search.sqlite");
@@ -1075,6 +1076,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(search_cache_epoch)]
     fn test_with_index_retries_op_once_after_heal() {
         let tmp = TempDir::new().unwrap();
         let path = tmp.path().join("session_search.sqlite");

@@ -77,11 +77,12 @@ async fn seeded_active_plan_actor_with_edit_tools() -> (
     .await;
 
     let dir = tempfile::tempdir().unwrap();
-    let plan_path = dir.path().join("plan.md");
+    let dir_path = dunce::canonicalize(dir.path()).unwrap();
+    let plan_path = dir_path.join("plan.md");
     std::fs::write(&plan_path, SEED_PLAN).unwrap();
     {
         let mut tracker = actor.plan_mode.lock();
-        *tracker = crate::session::plan_mode::PlanModeTracker::new(dir.path().to_path_buf());
+        *tracker = crate::session::plan_mode::PlanModeTracker::new(dir_path);
         tracker.activate_from_tool();
     }
     actor
@@ -239,12 +240,12 @@ async fn mixed_permission_cancel_skips_exit_reverse_request() {
             .await;
 
             let dir = tempfile::tempdir().unwrap();
-            let plan_path = dir.path().join("plan.md");
+            let dir_path = dunce::canonicalize(dir.path()).unwrap();
+            let plan_path = dir_path.join("plan.md");
             std::fs::write(&plan_path, SEED_PLAN).unwrap();
             {
                 let mut tracker = actor.plan_mode.lock();
-                *tracker =
-                    crate::session::plan_mode::PlanModeTracker::new(dir.path().to_path_buf());
+                *tracker = crate::session::plan_mode::PlanModeTracker::new(dir_path);
                 tracker.activate_from_tool();
             }
             actor

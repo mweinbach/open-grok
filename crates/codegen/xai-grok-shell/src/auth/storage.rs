@@ -22,6 +22,17 @@ pub(crate) struct AuthFileLock {
     pub(super) _file: File,
 }
 
+impl Drop for AuthFileLock {
+    fn drop(&mut self) {
+        // Stop and join the heartbeat thread BEFORE releasing the flock so a
+        // late heartbeat can never stamp a successor's lock, then explicitly
+        // unlock the open file description so a concurrent fork-to-exec child
+        // in another thread cannot hold the flock past guard drop.
+        drop(self._heartbeat.take());
+        let _ = fs2::FileExt::unlock(&self._file);
+    }
+}
+
 impl AuthFileLock {
     /// Returns `true` while this guard still refers to the **live**
     /// `auth.json.lock` inode.
