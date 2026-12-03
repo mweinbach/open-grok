@@ -638,18 +638,13 @@ fn shown_banner_id(app: &AppView) -> Option<String> {
     )
     .and_then(|a| a.id.clone())
 }
-/// `AnnouncementsOpenCta(surface)` re-resolves through the slot gate and opens
-/// the promo url (observed via the `GROK_TEST_OPEN_URL_FILE` seam, from every
-/// surface); a critical owning the slot — or no usable cta — makes it a silent
-/// no-op (no open, so a stale prior-frame click can't leak the promo url).
-#[serial_test::serial(GROK_TEST_OPEN_URL_FILE)]
+/// `AnnouncementsOpenCta(surface)` re-resolves through the slot gate and emits
+/// `Effect::OpenExternalUrl` for the promo url (from every surface); a critical
+/// owning the slot — or no usable cta — makes it a silent no-op (no effect, so
+/// a stale prior-frame click can't leak the promo url).
 #[test]
 fn announcements_open_cta_opens_promo_and_noops_under_critical() {
     use xai_grok_telemetry::events::AnnouncementCtaSurface;
-    let url_file = std::env::temp_dir().join(format!("grok-cta-open-{}.txt", std::process::id()));
-    let _ = std::fs::remove_file(&url_file);
-    unsafe { std::env::set_var("GROK_TEST_OPEN_URL_FILE", &url_file) };
-    let opened = || std::fs::read_to_string(&url_file).unwrap_or_default();
     let mut app = test_app_with_agent();
     app.active_announcements = vec![promo_announcement("promo-open")];
     for surface in [
@@ -659,38 +654,37 @@ fn announcements_open_cta_opens_promo_and_noops_under_critical() {
         AnnouncementCtaSurface::Dashboard,
         AnnouncementCtaSurface::Keyboard,
     ] {
-        let _ = std::fs::write(&url_file, "");
         let effects = dispatch(Action::AnnouncementsOpenCta(surface), &mut app);
-        assert!(effects.is_empty(), "open is a side effect, not an Effect");
         assert!(
-            opened().lines().any(|l| l == "https://x.ai/promo-open"),
-            "surface {surface:?} must open the promo url; got {:?}",
-            opened()
+            matches!(
+                effects.as_slice(),
+                [Effect::OpenExternalUrl {
+                    agent_id: Some(AgentId(0)),
+                    url,
+                    fallback_on_unavailable: true,
+                }] if url == "https://x.ai/promo-open"
+            ),
+            "surface {surface:?} must emit OpenExternalUrl for promo url; got {effects:?}"
         );
     }
-    let _ = std::fs::write(&url_file, "");
     app.active_announcements = vec![
         critical_announcement("crit-a"),
         promo_announcement("promo-open"),
     ];
-    let _ = dispatch(
+    let effects = dispatch(
         Action::AnnouncementsOpenCta(AnnouncementCtaSurface::Keyboard),
         &mut app,
     );
     assert!(
-        opened().trim().is_empty(),
-        "a critical slot owner must make the open a no-op; got {:?}",
-        opened()
+        effects.is_empty(),
+        "a critical slot owner must make the open a no-op; got {effects:?}"
     );
-    let _ = std::fs::write(&url_file, "");
     app.active_announcements = vec![];
-    let _ = dispatch(
+    let effects = dispatch(
         Action::AnnouncementsOpenCta(AnnouncementCtaSurface::Banner),
         &mut app,
     );
-    assert!(opened().trim().is_empty(), "no cta → no open");
-    unsafe { std::env::remove_var("GROK_TEST_OPEN_URL_FILE") };
-    let _ = std::fs::remove_file(&url_file);
+    assert!(effects.is_empty(), "no cta → no open");
 }
 /// `AnnouncementCtaShown` latches once per (announcement, surface): first
 /// frame with an armed CTA rect emits, later frames don't, and a NEW

@@ -730,8 +730,7 @@ pub(super) fn dispatch_open_supergrok_url(app: &mut AppView) -> Vec<Effect> {
     // being correctly configured. If the URL already specifies a
     // referrer it's left alone.
     let url = crate::app::link_opener::ensure_query_param(url, "referrer", "grok-build");
-    super::ctx::open_url_or_show(app, &url);
-    vec![]
+    super::ctx::open_url_or_show(app, &url)
 }
 
 #[cfg(test)]

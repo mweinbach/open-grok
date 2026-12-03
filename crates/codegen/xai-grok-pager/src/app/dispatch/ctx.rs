@@ -81,28 +81,20 @@ pub(super) fn with_active_agent(app: &mut AppView, f: impl FnOnce(&mut AgentView
     }
 }
 
-/// Open `url` via the system browser, falling back to a visible URL when the
-/// browser cannot open (headless VM / missing opener). Prefer this over raw
-/// `open_url_if_safe` for user-initiated billing/upgrade CTAs.
-///
-/// When no agent is active (welcome/gate screen), still attempts the open and
-/// falls back to clipboard + toast.
-pub(super) fn open_url_or_show(app: &mut AppView, url: &str) {
-    if let Some(agent) = get_active_agent_mut(app) {
-        agent.open_url_or_show(url);
-        return;
-    }
-
-    use crate::app::link_opener::{OpenUrlResult, browser_unavailable_line, try_open_url};
-    use crate::terminal::hyperlinks::SchemeFilter;
-
-    match try_open_url(url, SchemeFilter::Standard) {
-        OpenUrlResult::Opened | OpenUrlResult::RejectedScheme => {}
-        OpenUrlResult::BrowserUnavailable => {
-            let copied = crate::clipboard::SystemClipboard::try_set(url).reported_success();
-            app.show_toast(&browser_unavailable_line(url, copied));
-        }
-    }
+/// Open `url` via the system browser off the dispatch thread, falling back to a
+/// visible URL + clipboard copy when the browser cannot open (headless VM /
+/// missing opener). Prefer this over raw `open_url_if_safe` for user-initiated
+/// billing/upgrade CTAs.
+pub(super) fn open_url_or_show(app: &AppView, url: &str) -> Vec<crate::app::actions::Effect> {
+    let agent_id = match app.active_view {
+        ActiveView::Agent(id) if app.agents.contains_key(&id) => Some(id),
+        _ => None,
+    };
+    vec![crate::app::actions::Effect::OpenExternalUrl {
+        agent_id,
+        url: url.to_owned(),
+        fallback_on_unavailable: true,
+    }]
 }
 
 /// Get a shared reference to the active agent view (if any).

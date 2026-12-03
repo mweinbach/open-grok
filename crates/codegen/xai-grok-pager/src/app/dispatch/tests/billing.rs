@@ -1098,18 +1098,21 @@ fn team_auth_disables_agent_billing_surface() {
     assert!(!app.agents.get(&AgentId(0)).unwrap().billing_surface_visible);
 }
 
-#[serial_test::serial(GROK_TEST_OPEN_URL_FILE)]
 #[test]
 fn manage_billing_gates_on_consumer_billing_surface() {
-    let out = std::env::temp_dir().join(format!("grok-manage-billing-{}.txt", std::process::id()));
-    let _ = std::fs::remove_file(&out);
-    // SAFETY: serialized via `serial_test` so no other test races the env var.
-    unsafe { std::env::set_var("GROK_TEST_OPEN_URL_FILE", &out) };
     let mut app = test_app_with_agent();
-    dispatch(Action::ManageBilling, &mut app);
-    let opened = std::fs::read_to_string(&out).unwrap_or_default();
-    assert!(opened.contains("grok.com/?_s=usage"), "got: {opened}");
-    let _ = std::fs::remove_file(&out);
+    let effects = dispatch(Action::ManageBilling, &mut app);
+    assert!(
+        matches!(
+            effects.as_slice(),
+            [Effect::OpenExternalUrl {
+                agent_id: Some(AgentId(0)),
+                url,
+                fallback_on_unavailable: true,
+            }] if url.contains("grok.com/?_s=usage")
+        ),
+        "expected OpenExternalUrl effect for manage billing, got: {effects:?}"
+    );
 
     // Non-consumer: silent no-op (slash command never offers manage).
     let mut app = test_app_with_agent();
@@ -1789,23 +1792,33 @@ fn unknown_non_restricted_command_still_passes_through() {
 /// `GROK_TEST_OPEN_URL_FILE` seam), `Action::OpenUrl` for a billing CTA
 /// must push a scrollback system message that includes the full URL —
 /// the headless-VM fix for silent Upgrade / Buy-more-credits no-ops.
-#[serial_test::serial(GROK_TEST_OPEN_URL_FILE)]
 #[test]
 fn open_url_shows_manual_url_when_browser_unavailable() {
-    // Point the test seam at a path whose parent dir does not exist so the
-    // write fails and `open_url` returns false (BrowserUnavailable).
-    let bad = std::env::temp_dir().join(format!(
-        "grok-open-url-missing-{}/out.txt",
-        std::process::id()
-    ));
-    // SAFETY: serialized via `serial_test` so no other test races the env var.
-    unsafe { std::env::set_var("GROK_TEST_OPEN_URL_FILE", &bad) };
-
     let mut app = test_app_with_agent();
     let before = agent_scrollback_len(&app);
     let url = UPSELL_URL_UPGRADE;
     let effects = dispatch(Action::OpenUrl(url.to_string()), &mut app);
-    assert!(effects.is_empty());
+    assert!(matches!(
+        effects.as_slice(),
+        [Effect::OpenExternalUrl {
+            agent_id: Some(AgentId(0)),
+            url: emitted_url,
+            fallback_on_unavailable: true,
+        }] if emitted_url == url
+    ));
+    // Pure dispatch: nothing written to scrollback until the effect completes.
+    assert_eq!(agent_scrollback_len(&app), before);
+
+    dispatch(
+        Action::TaskComplete(TaskResult::ExternalUrlOpened {
+            agent_id: Some(AgentId(0)),
+            url: url.to_string(),
+            result: crate::app::link_opener::OpenUrlResult::BrowserUnavailable,
+            copied_fallback: false,
+            fallback_on_unavailable: true,
+        }),
+        &mut app,
+    );
 
     assert_eq!(
         agent_scrollback_len(&app),
@@ -1826,57 +1839,49 @@ fn open_url_shows_manual_url_when_browser_unavailable() {
         .as_ref()
         .map(|(m, _)| m.as_str());
     assert_eq!(toast, Some("Browser unavailable - URL shown above"));
-
-    // SAFETY: serialized via `serial_test`; restore the env for other tests.
-    unsafe { std::env::remove_var("GROK_TEST_OPEN_URL_FILE") };
 }
 
-/// Successful open (test seam write OK) must not spam a fallback system message.
-#[serial_test::serial(GROK_TEST_OPEN_URL_FILE)]
+/// Successful open must not spam a fallback system message.
 #[test]
 fn open_url_does_not_show_fallback_when_opener_succeeds() {
-    let url_file =
-        std::env::temp_dir().join(format!("grok-open-url-ok-{}.txt", std::process::id()));
-    let _ = std::fs::remove_file(&url_file);
-    // SAFETY: serialized via `serial_test`.
-    unsafe { std::env::set_var("GROK_TEST_OPEN_URL_FILE", &url_file) };
-
     let mut app = test_app_with_agent();
     let before = agent_scrollback_len(&app);
     let url = UPSELL_URL_PAYG;
-    let _ = dispatch(Action::OpenUrl(url.to_string()), &mut app);
+    let effects = dispatch(Action::OpenUrl(url.to_string()), &mut app);
+    assert!(matches!(
+        effects.as_slice(),
+        [Effect::OpenExternalUrl {
+            agent_id: Some(AgentId(0)),
+            url: emitted_url,
+            fallback_on_unavailable: true,
+        }] if emitted_url == url
+    ));
+
+    dispatch(
+        Action::TaskComplete(TaskResult::ExternalUrlOpened {
+            agent_id: Some(AgentId(0)),
+            url: url.to_string(),
+            result: crate::app::link_opener::OpenUrlResult::Opened,
+            copied_fallback: false,
+            fallback_on_unavailable: true,
+        }),
+        &mut app,
+    );
 
     assert_eq!(
         agent_scrollback_len(&app),
         before,
         "successful open must not push a fallback system message"
     );
-    let recorded = std::fs::read_to_string(&url_file).unwrap_or_default();
-    assert!(
-        recorded.lines().any(|l| l == url),
-        "opener seam must record the URL; got {recorded:?}"
-    );
-
-    // SAFETY: serialized via `serial_test`.
-    unsafe { std::env::remove_var("GROK_TEST_OPEN_URL_FILE") };
-    let _ = std::fs::remove_file(&url_file);
 }
 
 /// Credit-limit upsell Q&A submit routes through OpenUrl; when the browser
 /// is unavailable the full option URL must land in scrollback.
-#[serial_test::serial(GROK_TEST_OPEN_URL_FILE)]
 #[test]
 fn credit_limit_upsell_submit_shows_url_when_browser_unavailable() {
     use crate::app::agent_view::translate_local_submit_for_test;
     use crate::app::app_view::InputOutcome;
     use crate::views::question_view::{LocalQuestionKind, QuestionSelection};
-
-    let bad = std::env::temp_dir().join(format!(
-        "grok-open-url-upsell-missing-{}/out.txt",
-        std::process::id()
-    ));
-    // SAFETY: serialized via `serial_test`.
-    unsafe { std::env::set_var("GROK_TEST_OPEN_URL_FILE", &bad) };
 
     let mut app = test_app_with_agent();
     open_upsell_qa(&mut app, CreditLimitUpsellMode::UnifiedCredits);
@@ -1904,16 +1909,31 @@ fn credit_limit_upsell_submit_shows_url_when_browser_unavailable() {
     assert_eq!(url, UPSELL_URL_PAYG);
 
     let before = agent_scrollback_len(&app);
-    let _ = dispatch(Action::OpenUrl(url.clone()), &mut app);
+    let effects = dispatch(Action::OpenUrl(url.clone()), &mut app);
+    assert!(matches!(
+        effects.as_slice(),
+        [Effect::OpenExternalUrl {
+            agent_id: Some(AgentId(0)),
+            url: emitted_url,
+            fallback_on_unavailable: true,
+        }] if emitted_url == &url
+    ));
+    dispatch(
+        Action::TaskComplete(TaskResult::ExternalUrlOpened {
+            agent_id: Some(AgentId(0)),
+            url: url.clone(),
+            result: crate::app::link_opener::OpenUrlResult::BrowserUnavailable,
+            copied_fallback: false,
+            fallback_on_unavailable: true,
+        }),
+        &mut app,
+    );
     let text = last_system_text(&app, AgentId(0));
     assert_eq!(agent_scrollback_len(&app), before + 1);
     assert!(
         text.contains(&url),
         "upsell URL missing from fallback: {text}"
     );
-
-    // SAFETY: serialized via `serial_test`.
-    unsafe { std::env::remove_var("GROK_TEST_OPEN_URL_FILE") };
 }
 
 #[test]

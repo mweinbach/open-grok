@@ -3008,6 +3008,7 @@ pub(super) fn dispatch_task_result(result: TaskResult, app: &mut AppView) -> Vec
             }
             app.perplexity_web_search_enabled = enabled;
             app.perplexity_web_search_update_pending = !reconciled;
+            super::settings::disk_cache::set_cached_perplexity_api_key_stored(api_key_configured);
             super::settings::ui::refresh_open_settings_modals(app);
             if let Some(error) = error {
                 app.show_toast(&format!(
@@ -3054,6 +3055,9 @@ pub(super) fn dispatch_task_result(result: TaskResult, app: &mut AppView) -> Vec
                 capture_kimi_sessions_created_during_update(app);
             }
             let storage_succeeded = error.is_none();
+            if storage_succeeded {
+                super::settings::disk_cache::set_cached_kimi_api_key_stored(endpoint, configured);
+            }
             super::settings::ui::refresh_open_settings_modals(app);
             let credential_status = match endpoint {
                 xai_grok_shell::kimi_models::KimiApiEndpoint::Platform => {
@@ -4229,6 +4233,12 @@ pub(super) fn dispatch_task_result(result: TaskResult, app: &mut AppView) -> Vec
             }
             capture_fireworks_sessions_created_during_update(app);
             let storage_succeeded = error.is_none();
+            if storage_succeeded {
+                super::settings::disk_cache::set_cached_provider_api_key_stored(
+                    xai_grok_shell::sampling::types::ModelProvider::Fireworks,
+                    configured,
+                );
+            }
             super::settings::ui::refresh_open_settings_modals(app);
             let credential_status = super::settings::ui::fireworks_api_key_status();
             let runtime_apply_unconfirmed = warning.is_some() && models.is_none();
@@ -4323,6 +4333,12 @@ pub(super) fn dispatch_task_result(result: TaskResult, app: &mut AppView) -> Vec
             }
             capture_deepseek_sessions_created_during_update(app);
             let storage_succeeded = error.is_none();
+            if storage_succeeded {
+                super::settings::disk_cache::set_cached_provider_api_key_stored(
+                    xai_grok_shell::sampling::types::ModelProvider::DeepSeek,
+                    configured,
+                );
+            }
             super::settings::ui::refresh_open_settings_modals(app);
             let credential_status = super::settings::ui::deepseek_api_key_status();
             let runtime_apply_unconfirmed = warning.is_some() && models.is_none();
@@ -4402,6 +4418,12 @@ pub(super) fn dispatch_task_result(result: TaskResult, app: &mut AppView) -> Vec
             }
             capture_meta_sessions_created_during_update(app);
             let storage_succeeded = error.is_none();
+            if storage_succeeded {
+                super::settings::disk_cache::set_cached_provider_api_key_stored(
+                    xai_grok_shell::sampling::types::ModelProvider::Meta,
+                    configured,
+                );
+            }
             super::settings::ui::refresh_open_settings_modals(app);
             let credential_status = super::settings::ui::meta_api_key_status();
             let runtime_apply_unconfirmed = warning.is_some() && models.is_none();
@@ -4480,6 +4502,12 @@ pub(super) fn dispatch_task_result(result: TaskResult, app: &mut AppView) -> Vec
             }
             capture_wafer_sessions_created_during_update(app);
             let storage_succeeded = error.is_none();
+            if storage_succeeded {
+                super::settings::disk_cache::set_cached_provider_api_key_stored(
+                    xai_grok_shell::sampling::types::ModelProvider::Wafer,
+                    configured,
+                );
+            }
             super::settings::ui::refresh_open_settings_modals(app);
             let credential_status = super::settings::ui::wafer_api_key_status();
             let runtime_apply_unconfirmed = warning.is_some() && models.is_none();
@@ -4559,6 +4587,12 @@ pub(super) fn dispatch_task_result(result: TaskResult, app: &mut AppView) -> Vec
             }
             capture_zai_sessions_created_during_update(app);
             let storage_succeeded = error.is_none();
+            if storage_succeeded {
+                super::settings::disk_cache::set_cached_provider_api_key_stored(
+                    xai_grok_shell::sampling::types::ModelProvider::Zai,
+                    configured,
+                );
+            }
             super::settings::ui::refresh_open_settings_modals(app);
             let credential_status = super::settings::ui::zai_api_key_status();
             let runtime_apply_unconfirmed = warning.is_some() && models.is_none();
@@ -4644,6 +4678,12 @@ pub(super) fn dispatch_task_result(result: TaskResult, app: &mut AppView) -> Vec
             }
             capture_runinfra_sessions_created_during_update(app);
             let storage_succeeded = error.is_none();
+            if storage_succeeded {
+                super::settings::disk_cache::set_cached_provider_api_key_stored(
+                    xai_grok_shell::sampling::types::ModelProvider::Runinfra,
+                    configured,
+                );
+            }
             super::settings::ui::refresh_open_settings_modals(app);
             let credential_status = super::settings::ui::runinfra_api_key_status();
             let runtime_apply_unconfirmed = warning.is_some() && models.is_none();
@@ -4730,6 +4770,12 @@ pub(super) fn dispatch_task_result(result: TaskResult, app: &mut AppView) -> Vec
             }
             capture_gemini_sessions_created_during_update(app);
             let storage_succeeded = error.is_none();
+            if storage_succeeded {
+                super::settings::disk_cache::set_cached_provider_api_key_stored(
+                    xai_grok_shell::sampling::types::ModelProvider::Gemini,
+                    configured,
+                );
+            }
             super::settings::ui::refresh_open_settings_modals(app);
             let credential_status = super::settings::ui::gemini_api_key_status();
             let runtime_apply_unconfirmed = warning.is_some() && models.is_none();
@@ -4885,6 +4931,12 @@ pub(super) fn dispatch_task_result(result: TaskResult, app: &mut AppView) -> Vec
             if let Some(models) = models {
                 apply_catalog_to_sessions(app, models);
             }
+            if operation_succeeded && let Some(stored) = configured {
+                super::settings::disk_cache::set_cached_provider_api_key_stored(
+                    xai_grok_shell::sampling::types::ModelProvider::OpenCodeGo,
+                    stored,
+                );
+            }
             super::settings::ui::refresh_open_settings_modals(app);
 
             if !mutation {
@@ -5002,6 +5054,12 @@ pub(super) fn dispatch_task_result(result: TaskResult, app: &mut AppView) -> Vec
             }
             if let Some(models) = models {
                 apply_catalog_to_sessions(app, models);
+            }
+            if operation_succeeded && let Some(stored) = configured {
+                super::settings::disk_cache::set_cached_provider_api_key_stored(
+                    xai_grok_shell::sampling::types::ModelProvider::OpenRouter,
+                    stored,
+                );
             }
             super::settings::ui::refresh_open_settings_modals(app);
 
@@ -6960,6 +7018,45 @@ pub(super) fn dispatch_task_result(result: TaskResult, app: &mut AppView) -> Vec
                 let text = crate::slash::commands::mission::format_mission_list_text(&missions);
                 agent.scrollback.push_block(RenderBlock::system(text));
             }
+            vec![]
+        }
+        TaskResult::ExternalUrlOpened {
+            agent_id,
+            url,
+            result,
+            copied_fallback,
+            fallback_on_unavailable,
+        } => {
+            use crate::app::link_opener::{
+                OpenUrlResult, browser_unavailable_line, browser_unavailable_message,
+            };
+            if fallback_on_unavailable && result == OpenUrlResult::BrowserUnavailable {
+                if let Some(id) = agent_id
+                    && let Some(parent) = app.agents.get_mut(&id)
+                {
+                    let target = if let Some(child_sid) = parent.active_subagent.clone()
+                        && let Some(child) = parent.subagent_views.get_mut(&child_sid)
+                    {
+                        child.as_mut()
+                    } else {
+                        parent
+                    };
+                    target
+                        .scrollback
+                        .push_block(RenderBlock::system(browser_unavailable_message(&url)));
+                    target.show_toast("Browser unavailable - URL shown above");
+                } else {
+                    app.show_toast(&browser_unavailable_line(&url, copied_fallback));
+                }
+            }
+            vec![]
+        }
+        TaskResult::LocalPathOpened { opened } => {
+            app.show_toast(if opened {
+                "Opening in default app\u{2026}"
+            } else {
+                "Could not open file"
+            });
             vec![]
         }
     }

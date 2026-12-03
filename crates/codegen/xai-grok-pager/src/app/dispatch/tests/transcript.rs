@@ -711,3 +711,97 @@ fn clipboard_probe_wrap_host_image_request_is_emitted_as_effect_not_direct_stder
         "remote wrap clipboard miss must emit Effect::RequestWrapHostClipboardImage instead of writing OSC directly to stderr, got {effects:?}"
     );
 }
+
+#[serial_test::serial(MOUSE_CAPTURE_ENABLED)]
+#[test]
+fn pure_dispatch_routes_open_url_open_link_and_mouse_capture_via_effects() {
+    use crate::app::link_opener::OpenUrlResult;
+    use std::sync::atomic::Ordering;
+
+    let mut app = test_app_with_agent();
+    let id = AgentId(0);
+
+    // 1. Action::OpenUrl (https://) emits OpenExternalUrl with fallback enabled.
+    let url_effects = dispatch(Action::OpenUrl("https://x.ai/docs".into()), &mut app);
+    assert!(matches!(
+        url_effects.as_slice(),
+        [Effect::OpenExternalUrl {
+            agent_id: Some(AgentId(0)),
+            url,
+            fallback_on_unavailable: true,
+        }] if url == "https://x.ai/docs"
+    ));
+
+    // 2. Action::OpenUrl (file://) emits OpenLocalPath; completion shows toast.
+    let file_effects = dispatch(Action::OpenUrl("file:///tmp/demo.txt".into()), &mut app);
+    assert!(matches!(
+        file_effects.as_slice(),
+        [Effect::OpenLocalPath { path }] if path == std::path::Path::new("/tmp/demo.txt")
+    ));
+    dispatch(
+        Action::TaskComplete(TaskResult::LocalPathOpened { opened: true }),
+        &mut app,
+    );
+    assert_eq!(
+        app.agents[&id].toast.as_ref().map(|(m, _)| m.as_str()),
+        Some("Opening in default app\u{2026}")
+    );
+
+    // 3. Action::OpenLink emits OpenExternalUrl / OpenLocalPath without direct I/O.
+    let link_effects = dispatch(
+        Action::OpenLink(crate::render::osc8::LinkTarget::Url(
+            "https://x.ai/pricing".into(),
+        )),
+        &mut app,
+    );
+    assert!(matches!(
+        link_effects.as_slice(),
+        [Effect::OpenExternalUrl {
+            agent_id: None,
+            url,
+            fallback_on_unavailable: false,
+        }] if url == "https://x.ai/pricing"
+    ));
+
+    // 4. Welcome screen ExternalUrlOpened(BrowserUnavailable) toasts the fallback line.
+    app.active_view = crate::app::app_view::ActiveView::Welcome;
+    let welcome_effects = dispatch(Action::OpenUrl("https://x.ai/welcome".into()), &mut app);
+    assert!(matches!(
+        welcome_effects.as_slice(),
+        [Effect::OpenExternalUrl {
+            agent_id: None,
+            url,
+            fallback_on_unavailable: true,
+        }] if url == "https://x.ai/welcome"
+    ));
+    dispatch(
+        Action::TaskComplete(TaskResult::ExternalUrlOpened {
+            agent_id: None,
+            url: "https://x.ai/welcome".into(),
+            result: OpenUrlResult::BrowserUnavailable,
+            copied_fallback: true,
+            fallback_on_unavailable: true,
+        }),
+        &mut app,
+    );
+    assert!(
+        app.welcome_toast
+            .as_ref()
+            .is_some_and(|(m, _)| m.contains("https://x.ai/welcome")),
+        "welcome screen fallback toast must include the URL"
+    );
+
+    // 5. ToggleMouseCapture emits Effect::SetMouseCapture instead of writing stderr directly.
+    let prev_mouse = crate::app::MOUSE_CAPTURE_ENABLED.swap(true, Ordering::AcqRel);
+    let disable_effects = dispatch(Action::ToggleMouseCapture, &mut app);
+    assert!(matches!(
+        disable_effects.as_slice(),
+        [Effect::SetMouseCapture { enable: false }]
+    ));
+    let enable_effects = dispatch(Action::ToggleMouseCapture, &mut app);
+    assert!(matches!(
+        enable_effects.as_slice(),
+        [Effect::SetMouseCapture { enable: true }]
+    ));
+    crate::app::MOUSE_CAPTURE_ENABLED.store(prev_mouse, Ordering::Release);
+}

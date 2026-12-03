@@ -3053,6 +3053,67 @@ pub enum Effect {
     DiscoverMissions {
         agent_id: AgentId,
     },
+    /// Open an external URL in the system browser off-thread (falling back to
+    /// clipboard + visible URL notice on `BrowserUnavailable` when requested).
+    OpenExternalUrl {
+        agent_id: Option<AgentId>,
+        url: String,
+        fallback_on_unavailable: bool,
+    },
+    /// Open a local file path in the OS default application off-thread.
+    OpenLocalPath {
+        path: std::path::PathBuf,
+    },
+    /// Toggle terminal mouse-reporting escape sequences on `stderr` off dispatch.
+    SetMouseCapture {
+        enable: bool,
+    },
+}
+
+/// Snapshot of shell-owned disk config & stored API-key flags hydrated off-thread.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiskSettingsSnapshot {
+    pub web_search_source: xai_grok_shell::tools::config::WebSearchSourceConfig,
+    pub x_search_enabled: bool,
+    pub local_feature_flags: std::collections::BTreeMap<&'static str, bool>,
+    pub kimi_api_key_stored: bool,
+    pub kimi_code_api_key_stored: bool,
+    pub fireworks_api_key_stored: bool,
+    pub deepseek_api_key_stored: bool,
+    pub meta_api_key_stored: bool,
+    pub opencode_go_api_key_stored: bool,
+    pub openrouter_api_key_stored: bool,
+    pub wafer_api_key_stored: bool,
+    pub zai_api_key_stored: bool,
+    pub runinfra_api_key_stored: bool,
+    pub gemini_api_key_stored: bool,
+    pub perplexity_api_key_stored: bool,
+}
+
+impl Default for DiskSettingsSnapshot {
+    fn default() -> Self {
+        let local_feature_flags = xai_grok_shell::util::config::LOCAL_FEATURE_FLAG_SPECS
+            .iter()
+            .map(|spec| (spec.key, spec.default))
+            .collect();
+        Self {
+            web_search_source: xai_grok_shell::tools::config::WebSearchSourceConfig::default(),
+            x_search_enabled: xai_grok_shell::tools::config::XSearchToolConfig::default().enabled,
+            local_feature_flags,
+            kimi_api_key_stored: false,
+            kimi_code_api_key_stored: false,
+            fireworks_api_key_stored: false,
+            deepseek_api_key_stored: false,
+            meta_api_key_stored: false,
+            opencode_go_api_key_stored: false,
+            openrouter_api_key_stored: false,
+            wafer_api_key_stored: false,
+            zai_api_key_stored: false,
+            runinfra_api_key_stored: false,
+            gemini_api_key_stored: false,
+            perplexity_api_key_stored: false,
+        }
+    }
 }
 
 /// Destination surface that reports feedback after [`Effect::CopyTextToClipboard`].
@@ -4447,11 +4508,21 @@ pub enum TaskResult {
         content: Option<String>,
     },
     DiskSettingsSnapshotLoaded {
-        snapshot: crate::app::dispatch::settings::disk_cache::DiskSettingsSnapshot,
+        snapshot: DiskSettingsSnapshot,
     },
     MissionsDiscovered {
         agent_id: AgentId,
         missions: Vec<xai_grok_tools::mission::MissionSummary>,
+    },
+    ExternalUrlOpened {
+        agent_id: Option<AgentId>,
+        url: String,
+        result: crate::app::link_opener::OpenUrlResult,
+        copied_fallback: bool,
+        fallback_on_unavailable: bool,
+    },
+    LocalPathOpened {
+        opened: bool,
     },
 }
 #[cfg(test)]

@@ -1114,7 +1114,7 @@ pub(in crate::app::dispatch) fn dispatch_toggle_timestamps(app: &mut AppView) ->
 /// teardown / panic paths read to decide whether to emit the reset.
 ///
 /// [`MOUSE_CAPTURE_ENABLED`]: crate::app::MOUSE_CAPTURE_ENABLED
-pub(in crate::app::dispatch) fn dispatch_toggle_mouse_capture(app: &mut AppView) {
+pub(in crate::app::dispatch) fn dispatch_toggle_mouse_capture(app: &mut AppView) -> Vec<Effect> {
     use std::sync::atomic::Ordering;
 
     // User took ownership; do not restore our previous hold when the native-select surface closes.
@@ -1130,21 +1130,6 @@ pub(in crate::app::dispatch) fn dispatch_toggle_mouse_capture(app: &mut AppView)
             "active_view": format!("{:?}", app.active_view),
         })),
     );
-    xai_grok_shell::util::with_locked_stderr(|stderr| {
-        let _ = if enable {
-            crossterm::execute!(stderr, crossterm::event::EnableMouseCapture)
-        } else {
-            crossterm::execute!(stderr, crossterm::event::DisableMouseCapture)
-        };
-    });
-    // On legacy conhost, DisableMouseCapture restores the *pre-capture* stdin
-    // mode, which may itself have QuickEdit off (per-window profile or a
-    // stale mode from a crashed run) — assert it so "mouse off" actually
-    // hands the terminal native drag-select, the whole point of the toggle.
-    #[cfg(windows)]
-    if !enable {
-        crate::app::win_native_selection::enable_native_selection();
-    }
     crate::app::MOUSE_CAPTURE_ENABLED.store(enable, Ordering::Release);
     // Use with_active_agent (not app.show_toast) so the toast lands on the
     // visible surface — same path as copy-to-clipboard toasts, including
@@ -1179,6 +1164,7 @@ pub(in crate::app::dispatch) fn dispatch_toggle_mouse_capture(app: &mut AppView)
             "toast_applied": toast_applied,
         })),
     );
+    vec![Effect::SetMouseCapture { enable }]
 }
 
 /// Helper to read the active agent's `multiline_mode` for the

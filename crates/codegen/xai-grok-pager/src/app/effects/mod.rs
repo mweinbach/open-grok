@@ -5833,6 +5833,67 @@ pub(crate) fn execute(
                 TaskResult::MissionsDiscovered { agent_id, missions }
             });
         }
+        Effect::OpenExternalUrl {
+            agent_id,
+            url,
+            fallback_on_unavailable,
+        } => {
+            tasks.spawn(async move {
+                let url_for_task = url.clone();
+                let (result, copied_fallback) = tokio::task::spawn_blocking(move || {
+                    use crate::app::link_opener::{OpenUrlResult, try_open_url};
+                    use crate::terminal::hyperlinks::SchemeFilter;
+                    let result = try_open_url(&url_for_task, SchemeFilter::Standard);
+                    let copied = if fallback_on_unavailable
+                        && result == OpenUrlResult::BrowserUnavailable
+                    {
+                        crate::clipboard::SystemClipboard::try_set(&url_for_task).reported_success()
+                    } else {
+                        false
+                    };
+                    (result, copied)
+                })
+                .await
+                .unwrap_or((
+                    crate::app::link_opener::OpenUrlResult::BrowserUnavailable,
+                    false,
+                ));
+                TaskResult::ExternalUrlOpened {
+                    agent_id,
+                    url,
+                    result,
+                    copied_fallback,
+                    fallback_on_unavailable,
+                }
+            });
+        }
+        Effect::OpenLocalPath { path } => {
+            tasks.spawn(async move {
+                let opened = tokio::task::spawn_blocking(move || {
+                    crate::app::link_opener::open_path(&path)
+                })
+                .await
+                .unwrap_or(false);
+                TaskResult::LocalPathOpened { opened }
+            });
+        }
+        Effect::SetMouseCapture { enable } => {
+            xai_grok_shell::util::with_locked_stderr(|stderr| {
+                let _ = if enable {
+                    crossterm::execute!(stderr, crossterm::event::EnableMouseCapture)
+                } else {
+                    crossterm::execute!(stderr, crossterm::event::DisableMouseCapture)
+                };
+            });
+            // On legacy conhost, DisableMouseCapture restores the *pre-capture* stdin
+            // mode, which may itself have QuickEdit off (per-window profile or a
+            // stale mode from a crashed run) — assert it so "mouse off" actually
+            // hands the terminal native drag-select, the whole point of the toggle.
+            #[cfg(windows)]
+            if !enable {
+                crate::app::win_native_selection::enable_native_selection();
+            }
+        }
         Effect::FetchChangelog => {
             tasks
                 .spawn(async move {

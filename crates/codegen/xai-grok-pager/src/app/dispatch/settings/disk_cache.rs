@@ -11,59 +11,14 @@
 use std::collections::BTreeMap;
 use std::sync::{LazyLock, Mutex};
 
+pub(crate) use crate::app::actions::DiskSettingsSnapshot;
 use crate::settings::SecretStatus;
 use xai_grok_shell::kimi_models::KimiApiEndpoint;
 use xai_grok_shell::sampling::types::ModelProvider;
 use xai_grok_shell::tools::config::{
     WebSearchSource, WebSearchSourceConfig, WebSearchSourceTarget,
 };
-use xai_grok_shell::util::config::{LOCAL_FEATURE_FLAG_SPECS, local_feature_flag_default};
-
-/// Snapshot of shell-owned disk config & stored API-key flags hydrated off-thread.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct DiskSettingsSnapshot {
-    pub web_search_source: WebSearchSourceConfig,
-    pub x_search_enabled: bool,
-    pub local_feature_flags: BTreeMap<&'static str, bool>,
-    pub kimi_api_key_stored: bool,
-    pub kimi_code_api_key_stored: bool,
-    pub fireworks_api_key_stored: bool,
-    pub deepseek_api_key_stored: bool,
-    pub meta_api_key_stored: bool,
-    pub opencode_go_api_key_stored: bool,
-    pub openrouter_api_key_stored: bool,
-    pub wafer_api_key_stored: bool,
-    pub zai_api_key_stored: bool,
-    pub runinfra_api_key_stored: bool,
-    pub gemini_api_key_stored: bool,
-    pub perplexity_api_key_stored: bool,
-}
-
-impl Default for DiskSettingsSnapshot {
-    fn default() -> Self {
-        let local_feature_flags = LOCAL_FEATURE_FLAG_SPECS
-            .iter()
-            .map(|spec| (spec.key, spec.default))
-            .collect();
-        Self {
-            web_search_source: WebSearchSourceConfig::default(),
-            x_search_enabled: xai_grok_shell::tools::config::XSearchToolConfig::default().enabled,
-            local_feature_flags,
-            kimi_api_key_stored: false,
-            kimi_code_api_key_stored: false,
-            fireworks_api_key_stored: false,
-            deepseek_api_key_stored: false,
-            meta_api_key_stored: false,
-            opencode_go_api_key_stored: false,
-            openrouter_api_key_stored: false,
-            wafer_api_key_stored: false,
-            zai_api_key_stored: false,
-            runinfra_api_key_stored: false,
-            gemini_api_key_stored: false,
-            perplexity_api_key_stored: false,
-        }
-    }
-}
+use xai_grok_shell::util::config::local_feature_flag_default;
 
 static DISK_SETTINGS_CACHE: LazyLock<Mutex<DiskSettingsSnapshot>> =
     LazyLock::new(|| Mutex::new(DiskSettingsSnapshot::default()));

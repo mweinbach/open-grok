@@ -714,8 +714,7 @@ fn dispatch_inner(action: Action, app: &mut AppView) -> Vec<Effect> {
                     "phase": "entered_dispatch_arm",
                 })),
             );
-            dispatch_toggle_mouse_capture(app);
-            vec![]
+            dispatch_toggle_mouse_capture(app)
         }
         Action::ToggleScrollDebugHud => {
             app.scroll_debug_hud.toggle();
@@ -794,11 +793,11 @@ fn dispatch_inner(action: Action, app: &mut AppView) -> Vec<Effect> {
                     surface: xai_grok_telemetry::events::CreditLimitUpsellSurface::InlineCard,
                     choice,
                 });
-                open_url_or_show(app, &url);
+                open_url_or_show(app, &url)
             } else {
                 dispatch_open_block_viewer(app);
+                vec![]
             }
-            vec![]
         }
         Action::OpenExtensionsModal { tab, trigger } => {
             if app.appearance.disable_plugins {
@@ -1269,7 +1268,7 @@ fn dispatch_inner(action: Action, app: &mut AppView) -> Vec<Effect> {
                     id: promo_id,
                     source: surface,
                 });
-                open_url_or_show(app, &url);
+                return open_url_or_show(app, &url);
             }
             vec![]
         }
@@ -1524,42 +1523,36 @@ fn dispatch_inner(action: Action, app: &mut AppView) -> Vec<Effect> {
         Action::RetryCreditLimitPrompt => super::billing::dispatch_retry_credit_limit_prompt(app),
         Action::OpenUrl(url) => {
             if url.starts_with("file://") {
-                let opened = url::Url::parse(&url)
+                if let Some(path) = url::Url::parse(&url)
                     .ok()
                     .and_then(|u| u.to_file_path().ok())
-                    .is_some_and(|path| crate::app::link_opener::open_path(&path));
-                app.show_toast(if opened {
-                    "Opening in default app\u{2026}"
+                {
+                    vec![Effect::OpenLocalPath { path }]
                 } else {
-                    "Could not open file"
-                });
+                    app.show_toast("Could not open file");
+                    vec![]
+                }
             } else {
-                open_url_or_show(app, &url);
+                open_url_or_show(app, &url)
             }
-            vec![]
         }
         Action::OpenLink(target) => {
             use crate::render::osc8::LinkTarget;
             match crate::render::osc8::resolve_link_open_target(&target) {
-                Some(LinkTarget::File(path)) => {
-                    let opened = crate::app::link_opener::open_path(&path);
-                    app.show_toast(if opened {
-                        "Opening in default app\u{2026}"
-                    } else {
-                        "Could not open file"
-                    });
-                }
-                Some(LinkTarget::Url(url)) => {
-                    crate::app::link_opener::open_url(&url);
-                }
-                None => {}
+                Some(LinkTarget::File(path)) => vec![Effect::OpenLocalPath {
+                    path: path.to_path_buf(),
+                }],
+                Some(LinkTarget::Url(url)) => vec![Effect::OpenExternalUrl {
+                    agent_id: None,
+                    url: url.to_string(),
+                    fallback_on_unavailable: false,
+                }],
+                None => vec![],
             }
-            vec![]
         }
         Action::OpenManagedConnectors => {
             let url = crate::views::mcps_modal::managed_connectors_url(app.team_id.as_deref());
-            open_url_or_show(app, &url);
-            vec![]
+            open_url_or_show(app, &url)
         }
         Action::OpenNextLink => {
             with_active_agent(app, |agent| agent.cycle_highlighted_link(true));
