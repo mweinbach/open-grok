@@ -21,16 +21,17 @@ fn held_prompt_notice(agent: &AgentView) -> Option<&'static str> {
     } else if agent.session.model_switch_pending || agent.session.pending_context_switch.is_some() {
         Some("Model change in progress; prompt queued")
     } else if agent.session.provider_rebind_pending {
-        Some("Kimi service update in progress; prompt queued")
+        Some("Provider update in progress; prompt queued")
     } else {
         None
     }
 }
 
-fn requeue_consumed_prompt(
+pub(super) fn requeue_consumed_prompt(
     agent: &mut AgentView,
     text: &str,
     images: Vec<crate::prompt_images::PastedImage>,
+    chip_elements: Vec<crate::app::agent::ChipElement>,
     toast: &str,
 ) {
     let queue_id = agent.session.next_queue_id;
@@ -40,6 +41,7 @@ fn requeue_consumed_prompt(
         .pending_prompts
         .push_front(crate::app::agent::QueuedPrompt {
             images,
+            chip_elements,
             ..crate::app::agent::QueuedPrompt::plain(
                 queue_id,
                 text,
@@ -79,7 +81,14 @@ pub(super) fn dispatch_interject_on(
     text: String,
     images: Vec<crate::prompt_images::PastedImage>,
 ) -> Vec<Effect> {
-    dispatch_interject_on_inner(app, id, text, images, /* user_submit */ true)
+    dispatch_interject_on_inner(
+        app,
+        id,
+        text,
+        images,
+        Vec::new(),
+        /* user_submit */ true,
+    )
 }
 
 /// Wait-start / Enter flush: same wire send, without submit side effects (voice stop, history, toast).
@@ -88,8 +97,16 @@ pub(super) fn dispatch_interject_from_held_queue(
     id: AgentId,
     text: String,
     images: Vec<crate::prompt_images::PastedImage>,
+    chip_elements: Vec<crate::app::agent::ChipElement>,
 ) -> Vec<Effect> {
-    dispatch_interject_on_inner(app, id, text, images, /* user_submit */ false)
+    dispatch_interject_on_inner(
+        app,
+        id,
+        text,
+        images,
+        chip_elements,
+        /* user_submit */ false,
+    )
 }
 
 fn dispatch_interject_on_inner(
@@ -97,6 +114,7 @@ fn dispatch_interject_on_inner(
     id: AgentId,
     text: String,
     images: Vec<crate::prompt_images::PastedImage>,
+    chip_elements: Vec<crate::app::agent::ChipElement>,
     user_submit: bool,
 ) -> Vec<Effect> {
     // Voice is app-wide and bound to the focused composer
@@ -118,7 +136,7 @@ fn dispatch_interject_on_inner(
     }
 
     if let Some(notice) = held_prompt_notice(agent) {
-        requeue_consumed_prompt(agent, &text, images, notice);
+        requeue_consumed_prompt(agent, &text, images, chip_elements, notice);
         return vec![];
     }
 
@@ -211,7 +229,7 @@ pub(super) fn dispatch_send_prompt_now(
         held_prompt_notice(agent)
     };
     if let Some(toast) = hold {
-        requeue_consumed_prompt(agent, &text, images, toast);
+        requeue_consumed_prompt(agent, &text, images, Vec::new(), toast);
         return vec![];
     }
 

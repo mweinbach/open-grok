@@ -1358,3 +1358,158 @@ fn feedback_modal_loaded_draft_sends_draft_body() {
         "draft submit keeps the modal open until the POST settles"
     );
 }
+
+#[test]
+fn btw_is_gated_fail_closed_during_rebind_model_switch_and_reconnect() {
+    let id = AgentId(0);
+
+    // 1. provider_rebind_pending
+    let mut app = test_app_with_agent();
+    app.agents
+        .get_mut(&id)
+        .unwrap()
+        .session
+        .provider_rebind_pending = true;
+    let effects = dispatch(Action::SendBtw("summarize".into()), &mut app);
+    assert!(
+        effects.is_empty(),
+        "provider_rebind_pending must block /btw"
+    );
+    assert!(app.agents[&id].btw_state.is_none());
+    let toast = app.agents[&id]
+        .toast
+        .as_ref()
+        .map(|(t, _)| t.as_str())
+        .unwrap_or("");
+    assert!(
+        toast.contains("Provider update") && !toast.contains("Kimi"),
+        "expected provider-agnostic toast, got {toast:?}"
+    );
+
+    // 2. model_switch_pending
+    let mut app = test_app_with_agent();
+    app.agents
+        .get_mut(&id)
+        .unwrap()
+        .session
+        .model_switch_pending = true;
+    let effects = dispatch(Action::SendBtw("summarize".into()), &mut app);
+    assert!(effects.is_empty(), "model_switch_pending must block /btw");
+    assert!(app.agents[&id].btw_state.is_none());
+
+    // 3. pending_context_switch
+    let mut app = test_app_with_agent();
+    app.agents
+        .get_mut(&id)
+        .unwrap()
+        .session
+        .pending_context_switch = Some((
+        acp::SessionId::new("test-session"),
+        acp::ModelId::new("m1"),
+        std::num::NonZeroU64::new(256_000).unwrap(),
+        1,
+    ));
+    let effects = dispatch(Action::SendBtw("summarize".into()), &mut app);
+    assert!(effects.is_empty(), "pending_context_switch must block /btw");
+    assert!(app.agents[&id].btw_state.is_none());
+
+    // 4. reconnect_pending
+    let mut app = test_app_with_agent();
+    app.reconnect_pending = true;
+    let effects = dispatch(Action::SendBtw("summarize".into()), &mut app);
+    assert!(effects.is_empty(), "reconnect_pending must block /btw");
+    assert!(app.agents[&id].btw_state.is_none());
+}
+
+#[test]
+fn release_queued_prompt_from_keeps_held_prompt_intact_during_rebind_or_switch() {
+    use crate::acp::tracker::{TurnActivity, WaitingReason};
+    let id = AgentId(0);
+    for (provider_rebind, model_switch) in [(true, false), (false, true)] {
+        let mut app = test_app_with_agent();
+        let chip = crate::app::agent::ChipElement {
+            range: 0..10,
+            kind: xai_ratatui_textarea::ElementKind(1),
+            display: Some(ratatui::text::Line::from("@README.md")),
+        };
+        {
+            let agent = app.agents.get_mut(&id).unwrap();
+            agent.session.state = crate::app::agent::AgentState::TurnRunning;
+            agent.session.provider_rebind_pending = provider_rebind;
+            agent.session.model_switch_pending = model_switch;
+            agent
+                .session
+                .set_compaction_activity(Some(TurnActivity::Waiting(WaitingReason::Sleep)));
+            assert!(
+                agent.is_parked_on_sendable_wait(),
+                "fixture must be parked on a sendable wait"
+            );
+            agent
+                .session
+                .pending_prompts
+                .push_back(crate::app::agent::QueuedPrompt {
+                    chip_elements: vec![chip.clone()],
+                    ..crate::app::agent::QueuedPrompt::plain(
+                        42,
+                        "@README.md explain",
+                        crate::app::agent::QueueEntryKind::Prompt,
+                    )
+                });
+        }
+
+        let effects = crate::app::dispatch::flush_held_local_queue_into_wait(&mut app, Some(id));
+        assert!(
+            effects.is_empty(),
+            "must not send while hold flag is active"
+        );
+        let agent = &app.agents[&id];
+        assert_eq!(agent.session.pending_prompts.len(), 1);
+        let front = agent.session.pending_prompts.front().unwrap();
+        assert_eq!(front.id, 42, "held row must not be popped and re-minted");
+        assert_eq!(
+            front.chip_elements.len(),
+            1,
+            "chip_elements must remain intact"
+        );
+        assert!(
+            agent.toast.is_none(),
+            "silent hold must not spam misleading toasts"
+        );
+    }
+}
+
+#[test]
+fn requeue_consumed_prompt_preserves_chips_and_uses_non_hardcoded_toast() {
+    let id = AgentId(0);
+    let mut app = test_app_with_agent();
+    let chip = crate::app::agent::ChipElement {
+        range: 0..10,
+        kind: xai_ratatui_textarea::ElementKind(1),
+        display: Some(ratatui::text::Line::from("@README.md")),
+    };
+    app.agents
+        .get_mut(&id)
+        .unwrap()
+        .session
+        .provider_rebind_pending = true;
+    let effects = crate::app::dispatch::interject::dispatch_interject_from_held_queue(
+        &mut app,
+        id,
+        "@README.md explain".into(),
+        Vec::new(),
+        vec![chip],
+    );
+    assert!(effects.is_empty());
+    let agent = &app.agents[&id];
+    let front = agent.session.pending_prompts.front().expect("requeued row");
+    assert_eq!(
+        front.chip_elements.len(),
+        1,
+        "chip_elements must be preserved"
+    );
+    let toast = agent.toast.as_ref().map(|(t, _)| t.as_str()).unwrap_or("");
+    assert!(
+        toast.contains("Provider update") && !toast.contains("Kimi"),
+        "expected non-hardcoded provider toast, got {toast:?}"
+    );
+}

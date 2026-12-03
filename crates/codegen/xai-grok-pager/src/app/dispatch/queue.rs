@@ -351,6 +351,8 @@ fn release_queued_prompt_from(app: &mut AppView, agent_id: Option<AgentId>) -> V
     }
     if !agent.is_parked_on_sendable_wait()
         || agent.session.pending_context_switch.is_some()
+        || agent.session.model_switch_pending
+        || agent.session.provider_rebind_pending
         || agent.session.loading_replay
         || agent.expect_send_now_cancel.is_some()
     {
@@ -393,7 +395,13 @@ fn release_queued_prompt_from(app: &mut AppView, agent_id: Option<AgentId>) -> V
             "prompt_len": queued.text.len(),
         })),
     );
-    super::interject::dispatch_interject_from_held_queue(app, id, queued.text, queued.images)
+    super::interject::dispatch_interject_from_held_queue(
+        app,
+        id,
+        queued.text,
+        queued.images,
+        queued.chip_elements,
+    )
 }
 
 /// `notices` is `AppView::pending_image_notices`: a queued image that cannot be read is reported there.
@@ -1308,7 +1316,7 @@ pub(super) fn dispatch_queue_interject_shared(
         {
             "Model change in progress; send now is paused"
         } else {
-            "Kimi service update in progress; send now is paused"
+            "Provider update in progress; send now is paused"
         };
         agent.show_toast(notice);
         return vec![];

@@ -658,10 +658,32 @@ pub(super) fn dispatch_send_btw(app: &mut AppView, question: String) -> Vec<Effe
         return vec![];
     };
     let minimal = app.screen_mode.is_minimal();
+    let reconnect_pending = app.reconnect_pending;
     let (session_id, minimal_request_id) = {
         let Some(agent) = app.agents.get_mut(&id) else {
             return vec![];
         };
+        let hold_notice = if reconnect_pending {
+            Some("Reconnecting to session; /btw is paused")
+        } else if agent.session.provider_rebind_pending {
+            Some("Provider update in progress; /btw is paused")
+        } else if agent.session.model_switch_pending
+            || agent.session.pending_context_switch.is_some()
+        {
+            Some("Model change in progress; /btw is paused")
+        } else {
+            None
+        };
+        if let Some(notice) = hold_notice {
+            if minimal {
+                agent
+                    .scrollback
+                    .push_block(crate::scrollback::block::RenderBlock::system(notice));
+            } else {
+                agent.show_toast(notice);
+            }
+            return vec![];
+        }
         let Some(session_id) = agent.session.session_id.clone() else {
             if minimal {
                 agent
