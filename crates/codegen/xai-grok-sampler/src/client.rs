@@ -1359,6 +1359,7 @@ struct ClientDefaults {
     reasoning_effort: Option<xai_grok_sampling_types::ReasoningEffort>,
     service_tier: Option<String>,
     reasoning_summary: Option<xai_grok_sampling_types::ReasoningSummary>,
+    wire_capabilities: xai_grok_sampling_types::ModelWireCapabilities,
     doom_loop_recovery: Option<xai_grok_sampling_types::DoomLoopRecoveryPolicy>,
     max_retries: u32,
 }
@@ -1615,10 +1616,16 @@ impl SamplingClient {
             }
         }
 
-        // Apply all extra headers verbatim. This is the single
-        // injection point for proxy-auth headers and any other URL- or
-        // environment-specific headers the session decides to set.
+        // Apply all extra headers verbatim, extracting and stripping our
+        // internal wire-capabilities carrier so it never reaches the wire.
+        let mut wire_capabilities = xai_grok_sampling_types::ModelWireCapabilities::default();
         for (key, value) in &config.extra_headers {
+            if key.eq_ignore_ascii_case(xai_grok_sampling_types::INTERNAL_WIRE_CAPABILITIES_HEADER)
+            {
+                wire_capabilities =
+                    xai_grok_sampling_types::ModelWireCapabilities::decode_header_value(value);
+                continue;
+            }
             let header_name = HeaderName::try_from(key.as_str())
                 .map_err(|_| SamplingError::InvalidConfiguration("Invalid extra header name"))?;
             let header_value = HeaderValue::from_str(value)
@@ -1658,27 +1665,14 @@ impl SamplingClient {
             }
         }
 
-        // Custom endpoints are user-supplied hosts. reqwest strips
-        // `Authorization` on a cross-host redirect but replays every other
-        // header, so a 3xx could forward `x-api-key` / `x-goog-api-key` to a
-        // host the user never configured. Custom sampling never follows
-        // redirects; discovery already refuses them (`custom_providers`).
-        let no_redirect = config.provider == ModelProvider::Custom;
-        let http = match (config.force_http1, no_redirect) {
-            (true, true) => {
-                tracing::info!(
-                    "Using redirect-free HTTP/1.1 for sampling client (force_http1=true)"
-                );
-                crate::shared_http::client_http1_no_redirect().map_err(SamplingError::Http)?
-            }
-            (true, false) => {
-                tracing::info!("Using HTTP/1.1 for sampling client (force_http1=true)");
-                crate::shared_http::client_http1().map_err(SamplingError::Http)?
-            }
-            (false, true) => {
-                crate::shared_http::client_no_redirect().map_err(SamplingError::Http)?
-            }
-            (false, false) => crate::shared_http::client().map_err(SamplingError::Http)?,
+        // Never follow HTTP 3xx redirects for any provider: reqwest strips
+        // `Authorization` on cross-host redirects but forwards `x-api-key`,
+        // `x-goog-api-key`, `ChatGPT-Account-ID`, and `x-codex-turn-state`.
+        let http = if config.force_http1 {
+            tracing::info!("Using redirect-free HTTP/1.1 for sampling client (force_http1=true)");
+            crate::shared_http::client_http1_no_redirect().map_err(SamplingError::Http)?
+        } else {
+            crate::shared_http::client_no_redirect().map_err(SamplingError::Http)?
         };
 
         tracing::info!(
@@ -1718,6 +1712,7 @@ impl SamplingClient {
             reasoning_effort: config.reasoning_effort,
             service_tier: config.service_tier,
             reasoning_summary: config.reasoning_summary,
+            wire_capabilities,
             doom_loop_recovery: config.doom_loop_recovery,
             max_retries,
         };
@@ -1746,6 +1741,11 @@ impl SamplingClient {
     /// Provider selected when this client was constructed.
     pub fn provider(&self) -> xai_grok_sampling_types::ModelProvider {
         self.defaults.provider
+    }
+
+    /// Configured endpoint base URL for this client.
+    pub fn base_url(&self) -> &str {
+        &self.base_url
     }
 
     fn capture_codex_turn_state(&self, headers: &HeaderMap) {
@@ -1848,6 +1848,9 @@ impl SamplingClient {
             injector.inject(&mut headers);
         }
 
+        headers.remove(HeaderName::from_static(
+            xai_grok_sampling_types::INTERNAL_WIRE_CAPABILITIES_HEADER,
+        ));
         self.provider_adapter.sanitize_headers(&mut headers);
         self.provider_adapter
             .apply_responses_lite_header(&mut headers, self.defaults.use_responses_lite);
@@ -2011,10 +2014,7 @@ impl SamplingClient {
             .trim_end_matches('/');
         if base.ends_with("/interactions") {
             base.to_owned()
-        } else if base.ends_with("/v1")
-            || base.ends_with("/v1beta")
-            || base.ends_with("/v1alpha")
-        {
+        } else if base.ends_with("/v1") || base.ends_with("/v1beta") || base.ends_with("/v1alpha") {
             format!("{base}/interactions")
         } else {
             format!("{base}/v1/interactions")
@@ -2027,10 +2027,11 @@ impl SamplingClient {
         mut request: ConversationRequest,
         ttl: &str,
     ) -> Result<xai_grok_sampling_types::google_ai_studio::CachedContent> {
-        xai_grok_sampling_types::scope_reasoning_payloads_for_route(
+        xai_grok_sampling_types::scope_reasoning_payloads_for_route_with_endpoint(
             &mut request.items,
             self.defaults.provider,
             ApiBackend::GoogleAiStudio,
+            Some(&self.base_url),
         );
         apply_google_cached_content_client_model(&mut request, &self.defaults.model);
         let model = request
@@ -2214,6 +2215,9 @@ impl SamplingClient {
                     .as_deref()
                     .or(request.x_grok_session_id.as_deref()),
             );
+        }
+        if request.wire_capabilities.is_default() {
+            request.wire_capabilities = self.defaults.wire_capabilities;
         }
         self.provider_adapter.sanitize_chat_request(&mut request);
         if let Some(reasoning_effort) = fireworks_reasoning_effort {
@@ -2977,7 +2981,10 @@ impl SamplingClient {
         })?;
         let extra_tool_entries = std::mem::take(&mut request.extra_tool_entries);
         splice_extra_tool_entries(&mut request_body, extra_tool_entries);
-        splice_plugins(&mut request_body, std::mem::take(&mut request.plugins));
+        let plugins = std::mem::take(&mut request.plugins);
+        if self.defaults.provider == ModelProvider::OpenRouter {
+            splice_plugins(&mut request_body, plugins);
+        }
         let native_multi_agent = has_native_multi_agent_tools(&request_body);
         // async-openai's ReasoningTextContent struct omits the `type`
         // discriminator that the Responses API requires on input. Patch
@@ -3189,7 +3196,10 @@ impl SamplingClient {
             request_body["stream_tool_calls"] = serde_json::json!(true);
         }
         splice_extra_tool_entries(&mut request_body, extra_tool_entries);
-        splice_plugins(&mut request_body, std::mem::take(&mut request.plugins));
+        let plugins = std::mem::take(&mut request.plugins);
+        if self.defaults.provider == ModelProvider::OpenRouter {
+            splice_plugins(&mut request_body, plugins);
+        }
         let native_multi_agent = has_native_multi_agent_tools(&request_body);
         xai_grok_sampling_types::patch_reasoning_text_types(&mut request_body);
         xai_grok_sampling_types::strip_sentinel_web_search_actions(&mut request_body);
@@ -4015,10 +4025,11 @@ impl SamplingClient {
         // Opaque reasoning (Google thought signatures, Responses/Messages
         // encrypted reasoning) is provider- and wire-private; drop whatever
         // the selected route cannot accept before any conversion reads it.
-        xai_grok_sampling_types::scope_reasoning_payloads_for_route(
+        xai_grok_sampling_types::scope_reasoning_payloads_for_route_with_endpoint(
             &mut request.items,
             self.defaults.provider,
             self.api_backend(),
+            Some(&self.base_url),
         );
 
         if request.model.is_none() {
@@ -4255,8 +4266,11 @@ impl SamplingClient {
         wrapper.x_grok_transient_retry = x_grok_transient_retry;
         wrapper.x_grok_agent_id = x_grok_agent_id;
         wrapper.extra_tool_entries = extra_tools;
-        wrapper.plugins =
-            xai_grok_sampling_types::openrouter_plugins_for_request(&request).unwrap_or_default();
+        wrapper.plugins = xai_grok_sampling_types::openrouter_plugins_for_provider_request(
+            &request,
+            self.defaults.provider,
+        )
+        .unwrap_or_default();
         wrapper.service_tier = request.service_tier.clone();
         wrapper.prompt_cache_options = request.prompt_cache_options.clone();
         wrapper.named_custom_tool_outputs = named_custom_tool_outputs;
@@ -4313,8 +4327,11 @@ impl SamplingClient {
         wrapper.x_grok_transient_retry = x_grok_transient_retry;
         wrapper.x_grok_agent_id = x_grok_agent_id;
         wrapper.extra_tool_entries = extra_tools;
-        wrapper.plugins =
-            xai_grok_sampling_types::openrouter_plugins_for_request(&request).unwrap_or_default();
+        wrapper.plugins = xai_grok_sampling_types::openrouter_plugins_for_provider_request(
+            &request,
+            self.defaults.provider,
+        )
+        .unwrap_or_default();
         wrapper.service_tier = request.service_tier.clone();
         wrapper.prompt_cache_options = request.prompt_cache_options.clone();
         wrapper.named_custom_tool_outputs = named_custom_tool_outputs;
@@ -4517,7 +4534,9 @@ impl SamplingClient {
                 crate::stream::collect_response(events).await
             }
             ApiBackend::GeminiInteractions => {
-                let (raw, meta) = self.conversation_stream_gemini_interactions(request).await?;
+                let (raw, meta) = self
+                    .conversation_stream_gemini_interactions(request)
+                    .await?;
                 let events = crate::stream::stream_gemini_interactions_for_provider(
                     raw,
                     meta,
@@ -4528,6 +4547,15 @@ impl SamplingClient {
                 crate::stream::collect_response(events).await
             }
         };
+        let result = result.map(|(mut response, metrics)| {
+            xai_grok_sampling_types::tag_response_reasoning_for_route(
+                &mut response.items,
+                self.defaults.provider,
+                self.api_backend(),
+                Some(&self.base_url),
+            );
+            (response, metrics)
+        });
         let response = result
             .map(|(response, _metrics)| response)
             .map_err(stream_collect_error)?;
@@ -5289,6 +5317,7 @@ mod tests {
             x_grok_user_id: None,
             extra_tool_entries: Vec::new(),
             plugins: None,
+            wire_capabilities: xai_grok_sampling_types::ModelWireCapabilities::default(),
             trace: None,
         };
 
@@ -7958,7 +7987,11 @@ mod tests {
             cfg.auth_scheme = AuthScheme::XGoogApiKey;
             cfg.base_url = base.to_string();
             let client = SamplingClient::new(cfg).unwrap();
-            assert_eq!(client.gemini_interactions_endpoint(), expected, "base={base}");
+            assert_eq!(
+                client.gemini_interactions_endpoint(),
+                expected,
+                "base={base}"
+            );
         }
     }
 

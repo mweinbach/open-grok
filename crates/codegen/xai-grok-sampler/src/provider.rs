@@ -714,19 +714,17 @@ impl ProviderAdapter for ZaiProvider {
             // payload the vendor may still reject.
             request.response_format = None;
         }
-        if let Some(effort) = request.reasoning_effort {
-            let model = request.model.as_deref().unwrap_or("");
-            if model.contains("glm-5.3")
-                && matches!(
-                    effort,
-                    ReasoningEffort::Medium
-                        | ReasoningEffort::None
-                        | ReasoningEffort::Minimal
-                        | ReasoningEffort::Xhigh
-                )
-            {
-                request.reasoning_effort = Some(ReasoningEffort::High);
-            }
+        if let Some(effort) = request.reasoning_effort
+            && request.wire_capabilities.remap_unsupported_efforts_to_high
+            && matches!(
+                effort,
+                ReasoningEffort::Medium
+                    | ReasoningEffort::None
+                    | ReasoningEffort::Minimal
+                    | ReasoningEffort::Xhigh
+            )
+        {
+            request.reasoning_effort = Some(ReasoningEffort::High);
         }
     }
 }
@@ -749,13 +747,11 @@ impl ProviderAdapter for RuninfraProvider {
         for message in &mut request.messages {
             message.model_id = None;
         }
-        if let Some(effort) = request.reasoning_effort {
-            let model = request.model.as_deref().unwrap_or("");
-            if (model.contains("glm-5-3") || model.contains("glm-5.3"))
-                && effort == ReasoningEffort::None
-            {
-                request.reasoning_effort = Some(ReasoningEffort::Low);
-            }
+        if let Some(effort) = request.reasoning_effort
+            && request.wire_capabilities.clamp_none_effort_to_low
+            && effort == ReasoningEffort::None
+        {
+            request.reasoning_effort = Some(ReasoningEffort::Low);
         }
     }
 }
@@ -801,10 +797,11 @@ impl ProviderAdapter for GeminiProvider {
             message.model_id = None;
         }
         hoist_tool_images_to_user_messages(&mut request.messages);
+        let caps = request.wire_capabilities;
         request.reasoning_effort = request
             .reasoning_effort
-            .and_then(|effort| normalize_gemini_reasoning_effort(request.model.as_deref(), effort));
-        if gemini_omits_sampling_params(request.model.as_deref()) {
+            .and_then(|effort| normalize_gemini_reasoning_effort(caps, effort));
+        if caps.omits_sampling_params {
             request.temperature = None;
             request.top_p = None;
         }
@@ -997,31 +994,6 @@ fn hoist_tool_images_to_user_messages(messages: &mut Vec<ChatRequestMessage>) {
     *messages = out;
 }
 
-fn gemini_rejects_minimal(model: Option<&str>) -> bool {
-    model.is_some_and(|id| {
-        let lower = id.to_ascii_lowercase();
-        lower.contains("gemini-4") || lower.contains("3.1-pro") || lower.contains("3.7-flash")
-    })
-}
-
-fn gemini_keeps_xhigh(model: Option<&str>) -> bool {
-    model.is_some_and(|id| {
-        let lower = id.to_ascii_lowercase();
-        lower.contains("hydrogen") || lower.contains("neon")
-    })
-}
-
-fn gemini_omits_sampling_params(model: Option<&str>) -> bool {
-    model.is_some_and(|id| {
-        let lower = id.to_ascii_lowercase();
-        lower.contains("gemini-4")
-            || lower.contains("gemini-3.6")
-            || lower.contains("gemini-3.7")
-            || lower.contains("gemini-3.8")
-            || lower.contains("gemini-3.9")
-    })
-}
-
 fn map_kimi_effort(effort: ReasoningEffort) -> Option<ReasoningEffort> {
     match effort {
         ReasoningEffort::None => None,
@@ -1034,15 +1006,15 @@ fn map_kimi_effort(effort: ReasoningEffort) -> Option<ReasoningEffort> {
 }
 
 fn normalize_gemini_reasoning_effort(
-    model: Option<&str>,
+    caps: xai_grok_sampling_types::ModelWireCapabilities,
     effort: ReasoningEffort,
 ) -> Option<ReasoningEffort> {
     match effort {
         // Gemini 3 cannot turn thinking fully off; omit so the model default applies.
         ReasoningEffort::None => None,
-        ReasoningEffort::Minimal if gemini_rejects_minimal(model) => Some(ReasoningEffort::Low),
+        ReasoningEffort::Minimal if caps.rejects_minimal_effort => Some(ReasoningEffort::Low),
         ReasoningEffort::Xhigh | ReasoningEffort::Max | ReasoningEffort::Ultra
-            if gemini_keeps_xhigh(model) =>
+            if caps.supports_xhigh_effort =>
         {
             Some(ReasoningEffort::Xhigh)
         }
@@ -1946,6 +1918,17 @@ fn patch_openai_responses_request(request_body: &mut Value, policy: ResponsesReq
         include.retain(|item| item.as_str() != Some("reasoning.encrypted_content"));
         if include.is_empty() {
             body.remove("include");
+        }
+    }
+    // Defense-in-depth (INV-PROV-02): a third-party/Custom endpoint must never
+    // receive opaque encrypted reasoning blobs from xAI/Codex/foreign providers.
+    if let Some(input) = body.get_mut("input").and_then(Value::as_array_mut) {
+        for item in input.iter_mut() {
+            if item.get("type").and_then(Value::as_str) == Some("reasoning")
+                && let Some(obj) = item.as_object_mut()
+            {
+                obj.remove("encrypted_content");
+            }
         }
     }
 }
@@ -3029,6 +3012,10 @@ mod tests {
         // encrypted CoT they cannot decrypt; `store: false` survives so a
         // vanilla OpenAI host does not persist the conversation.
         assert_eq!(request["input"].as_array().expect("input").len(), 2);
+        assert!(
+            request["input"][1].get("encrypted_content").is_none(),
+            "Custom endpoints must never receive opaque encrypted_content blobs"
+        );
         assert_eq!(request["store"], false);
         assert!(request.get("include").is_none());
         assert_eq!(request["reasoning"]["effort"], "high");
@@ -3176,11 +3163,12 @@ mod tests {
     #[test]
     fn zai_drops_json_schema_and_remaps_illegal_glm53_efforts() {
         let mut request = ChatCompletionRequest::new(
-            "glm-5.3-flash",
+            "custom-zai-alias",
             vec![xai_grok_sampling_types::types::ChatRequestMessage::user(
                 "hi",
             )],
         );
+        request.wire_capabilities.remap_unsupported_efforts_to_high = true;
         request.reasoning_effort = Some(ReasoningEffort::Medium);
         request.response_format = Some(xai_grok_sampling_types::rs::ResponseFormat::JsonSchema {
             json_schema: xai_grok_sampling_types::rs::ResponseFormatJsonSchema {
@@ -3227,8 +3215,10 @@ mod tests {
     fn runinfra_keeps_reasoning_and_clamps_glm_flash_none() {
         use xai_grok_sampling_types::types::{ChatRequestMessage, ToolDefinition};
 
-        let assistant = ChatRequestMessage::assistant("previous turn", "glm-5-3-flash", None);
-        let mut request = ChatCompletionRequest::new("glm-5-3-flash", vec![assistant]);
+        let assistant =
+            ChatRequestMessage::assistant("previous turn", "custom-runinfra-alias", None);
+        let mut request = ChatCompletionRequest::new("custom-runinfra-alias", vec![assistant]);
+        request.wire_capabilities.clamp_none_effort_to_low = true;
         request.temperature = Some(0.7);
         request.reasoning_effort = Some(ReasoningEffort::None);
         request.service_tier = Some("priority".to_owned());
@@ -3270,8 +3260,10 @@ mod tests {
     fn gemini_keeps_reasoning_and_rewrites_unsupported_efforts() {
         use xai_grok_sampling_types::types::{ChatRequestMessage, ToolDefinition};
 
-        let assistant = ChatRequestMessage::assistant("previous turn", "gemini-3.7-flash", None);
-        let mut request = ChatCompletionRequest::new("gemini-3.7-flash", vec![assistant]);
+        let assistant = ChatRequestMessage::assistant("previous turn", "custom-gemini-alias", None);
+        let mut request = ChatCompletionRequest::new("custom-gemini-alias", vec![assistant]);
+        request.wire_capabilities.rejects_minimal_effort = true;
+        request.wire_capabilities.omits_sampling_params = true;
         request.temperature = Some(0.7);
         request.reasoning_effort = Some(ReasoningEffort::Minimal);
         request.service_tier = Some("priority".to_owned());
@@ -3325,13 +3317,25 @@ mod tests {
         provider_adapter(ModelProvider::Gemini).sanitize_chat_request(&mut pro);
         assert_eq!(pro.reasoning_effort, Some(ReasoningEffort::High));
 
+        let rejects_min = xai_grok_sampling_types::ModelWireCapabilities {
+            rejects_minimal_effort: true,
+            ..Default::default()
+        };
+        let keeps_xhigh = xai_grok_sampling_types::ModelWireCapabilities {
+            supports_xhigh_effort: true,
+            ..Default::default()
+        };
         assert_eq!(
-            normalize_gemini_reasoning_effort(Some("gemini-3.7-flash"), ReasoningEffort::Minimal),
+            normalize_gemini_reasoning_effort(rejects_min, ReasoningEffort::Minimal),
             Some(ReasoningEffort::Low)
         );
         assert_eq!(
-            normalize_gemini_reasoning_effort(Some("gemini-3.6-flash"), ReasoningEffort::Minimal),
+            normalize_gemini_reasoning_effort(Default::default(), ReasoningEffort::Minimal),
             Some(ReasoningEffort::Minimal)
+        );
+        assert_eq!(
+            normalize_gemini_reasoning_effort(keeps_xhigh, ReasoningEffort::Ultra),
+            Some(ReasoningEffort::Xhigh)
         );
     }
 

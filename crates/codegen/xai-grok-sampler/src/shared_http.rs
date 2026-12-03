@@ -16,8 +16,6 @@
 use std::sync::OnceLock;
 use std::time::Duration;
 
-static SHARED_H2: OnceLock<reqwest::Client> = OnceLock::new();
-static SHARED_HTTP1: OnceLock<reqwest::Client> = OnceLock::new();
 static SHARED_H2_NO_REDIRECT: OnceLock<reqwest::Client> = OnceLock::new();
 static SHARED_HTTP1_NO_REDIRECT: OnceLock<reqwest::Client> = OnceLock::new();
 
@@ -58,48 +56,28 @@ fn shared(
     Ok(cell.get_or_init(|| built).clone())
 }
 
-/// Shared HTTP/2 sampling client (connection pooling + h2 keepalive).
-pub(crate) fn client() -> Result<reqwest::Client, reqwest::Error> {
-    shared(&SHARED_H2, build_http_client, sharing_disabled())
-}
-
-/// Shared HTTP/1.1 fallback client. Pool-less by construction, so sharing it
-/// is behaviorally identical to building a fresh one.
-pub(crate) fn client_http1() -> Result<reqwest::Client, reqwest::Error> {
-    shared(&SHARED_HTTP1, build_http_client_http1, sharing_disabled())
-}
-
-/// Redirect-free HTTP/2 client for untrusted Custom BYOK endpoints so custom
-/// auth headers (`x-api-key`, `x-goog-api-key`, `Authorization`) are never
-/// replayed to a 3xx redirect target.
+/// Redirect-free HTTP/2 sampling client (connection pooling + h2 keepalive).
+/// Disables HTTP 3xx redirect following across all providers so auth headers
+/// (`Authorization`, `x-api-key`, `x-goog-api-key`, `ChatGPT-Account-ID`,
+/// `x-codex-turn-state`) can never be forwarded to a redirect target.
 pub(crate) fn client_no_redirect() -> Result<reqwest::Client, reqwest::Error> {
     shared(
         &SHARED_H2_NO_REDIRECT,
-        build_http_client_no_redirect,
+        build_http_client_inner,
         sharing_disabled(),
     )
 }
 
-/// Redirect-free HTTP/1.1 fallback client for untrusted Custom BYOK endpoints.
+/// Redirect-free HTTP/1.1 fallback client. Pool-less by construction.
 pub(crate) fn client_http1_no_redirect() -> Result<reqwest::Client, reqwest::Error> {
     shared(
         &SHARED_HTTP1_NO_REDIRECT,
-        build_http_client_http1_no_redirect,
+        build_http_client_http1_inner,
         sharing_disabled(),
     )
 }
 
-/// Build a `reqwest::Client` for sampling with HTTP/2 + connection pooling.
-/// Env knobs are read once, when the shared client is first built.
-fn build_http_client() -> Result<reqwest::Client, reqwest::Error> {
-    build_http_client_inner(false)
-}
-
-fn build_http_client_no_redirect() -> Result<reqwest::Client, reqwest::Error> {
-    build_http_client_inner(true)
-}
-
-fn build_http_client_inner(no_redirect: bool) -> Result<reqwest::Client, reqwest::Error> {
+fn build_http_client_inner() -> Result<reqwest::Client, reqwest::Error> {
     let pool_max_idle: usize = std::env::var("GROK_POOL_MAX_IDLE")
         .ok()
         .and_then(|v| v.parse().ok())
@@ -114,7 +92,7 @@ fn build_http_client_inner(no_redirect: bool) -> Result<reqwest::Client, reqwest
         .unwrap_or(10);
 
     xai_grok_extra_ca::build_reqwest_client(|builder| {
-        let builder = builder
+        builder
             .pool_max_idle_per_host(pool_max_idle)
             .pool_idle_timeout(Duration::from_secs(pool_idle_timeout_secs))
             .connect_timeout(Duration::from_secs(connect_timeout_secs))
@@ -122,43 +100,27 @@ fn build_http_client_inner(no_redirect: bool) -> Result<reqwest::Client, reqwest
             // HTTP/2 keep-alive: ping every 15s, timeout after 5s.
             .http2_keep_alive_interval(Duration::from_secs(15))
             .http2_keep_alive_timeout(Duration::from_secs(5))
-            .http2_keep_alive_while_idle(true);
-        if no_redirect {
-            builder.redirect(reqwest::redirect::Policy::none())
-        } else {
-            builder
-        }
+            .http2_keep_alive_while_idle(true)
+            .redirect(reqwest::redirect::Policy::none())
     })
 }
 
 /// Build a `reqwest::Client` constrained to HTTP/1.1 with pooling disabled.
 /// Used as a fallback after HTTP/2 transport failures.
-fn build_http_client_http1() -> Result<reqwest::Client, reqwest::Error> {
-    build_http_client_http1_inner(false)
-}
-
-fn build_http_client_http1_no_redirect() -> Result<reqwest::Client, reqwest::Error> {
-    build_http_client_http1_inner(true)
-}
-
-fn build_http_client_http1_inner(no_redirect: bool) -> Result<reqwest::Client, reqwest::Error> {
+fn build_http_client_http1_inner() -> Result<reqwest::Client, reqwest::Error> {
     let connect_timeout_secs: u64 = std::env::var("GROK_CONNECT_TIMEOUT_SECS")
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(10);
 
     xai_grok_extra_ca::build_reqwest_client(|builder| {
-        let builder = builder
+        builder
             .http1_only()
             .pool_max_idle_per_host(0)
             .pool_idle_timeout(Duration::from_secs(0))
             .connect_timeout(Duration::from_secs(connect_timeout_secs))
-            .tcp_nodelay(true);
-        if no_redirect {
-            builder.redirect(reqwest::redirect::Policy::none())
-        } else {
-            builder
-        }
+            .tcp_nodelay(true)
+            .redirect(reqwest::redirect::Policy::none())
     })
 }
 

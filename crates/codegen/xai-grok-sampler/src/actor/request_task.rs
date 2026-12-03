@@ -570,6 +570,45 @@ async fn run_one_attempt(
     doom_check: Option<xai_grok_sampling_types::DoomLoopRecoveryPolicy>,
     output_observed: Arc<AtomicBool>,
 ) -> AttemptOutcome {
+    let outcome = run_one_attempt_inner(
+        client,
+        request,
+        request_id,
+        idle_timeout,
+        event_tx,
+        cancel_token,
+        doom_check,
+        output_observed,
+    )
+    .await;
+    match outcome {
+        AttemptOutcome::Completed {
+            mut response,
+            metrics,
+        } => {
+            xai_grok_sampling_types::tag_response_reasoning_for_route(
+                &mut response.items,
+                client.provider(),
+                client.api_backend(),
+                Some(client.base_url()),
+            );
+            AttemptOutcome::Completed { response, metrics }
+        }
+        other => other,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_one_attempt_inner(
+    client: &SamplingClient,
+    request: ConversationRequest,
+    request_id: RequestId,
+    idle_timeout: Duration,
+    event_tx: &mpsc::UnboundedSender<SamplingEvent>,
+    cancel_token: &CancellationToken,
+    doom_check: Option<xai_grok_sampling_types::DoomLoopRecoveryPolicy>,
+    output_observed: Arc<AtomicBool>,
+) -> AttemptOutcome {
     let length_policy = request.length_policy;
     match client.api_backend() {
         ApiBackend::ChatCompletions => {

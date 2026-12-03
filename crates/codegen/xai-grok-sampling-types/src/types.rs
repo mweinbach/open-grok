@@ -67,6 +67,88 @@ where
     Option::<T>::deserialize(deserializer).map(|opt| opt.unwrap_or_default())
 }
 
+/// Internal metadata header carrying [`ModelWireCapabilities`] through
+/// `extra_headers` across `SamplingConfig`/`SamplerConfig` without breaking
+/// struct literals. Always stripped by `SamplingClient` before any wire send.
+pub const INTERNAL_WIRE_CAPABILITIES_HEADER: &str = "x-opengrok-internal-wire-capabilities";
+
+/// Explicit per-model wire capability metadata derived from model configuration
+/// and catalog metadata rather than model-slug substring matching in adapters.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelWireCapabilities {
+    /// Z AI: remap unsupported reasoning efforts (Medium/None/Minimal/Xhigh) to High.
+    #[serde(default)]
+    pub remap_unsupported_efforts_to_high: bool,
+    /// RunInfra: clamp `ReasoningEffort::None` to `Low`.
+    #[serde(default)]
+    pub clamp_none_effort_to_low: bool,
+    /// Gemini: model rejects `ReasoningEffort::Minimal` (remap to `Low`).
+    #[serde(default)]
+    pub rejects_minimal_effort: bool,
+    /// Gemini: model accepts `ReasoningEffort::Xhigh` directly instead of clamping to `High`.
+    #[serde(default)]
+    pub supports_xhigh_effort: bool,
+    /// Gemini: model rejects explicit `temperature` and `top_p` sampling parameters.
+    #[serde(default)]
+    pub omits_sampling_params: bool,
+}
+
+impl ModelWireCapabilities {
+    pub const fn is_default(&self) -> bool {
+        !self.remap_unsupported_efforts_to_high
+            && !self.clamp_none_effort_to_low
+            && !self.rejects_minimal_effort
+            && !self.supports_xhigh_effort
+            && !self.omits_sampling_params
+    }
+
+    pub fn encode_header_value(&self) -> String {
+        let mut flags = Vec::new();
+        if self.remap_unsupported_efforts_to_high {
+            flags.push("remap_high");
+        }
+        if self.clamp_none_effort_to_low {
+            flags.push("clamp_none_low");
+        }
+        if self.rejects_minimal_effort {
+            flags.push("reject_minimal");
+        }
+        if self.supports_xhigh_effort {
+            flags.push("keep_xhigh");
+        }
+        if self.omits_sampling_params {
+            flags.push("omit_sampling");
+        }
+        flags.join(",")
+    }
+
+    pub fn decode_header_value(raw: &str) -> Self {
+        let mut caps = Self::default();
+        for token in raw.split(',').map(str::trim) {
+            match token {
+                "remap_high" => caps.remap_unsupported_efforts_to_high = true,
+                "clamp_none_low" => caps.clamp_none_effort_to_low = true,
+                "reject_minimal" => caps.rejects_minimal_effort = true,
+                "keep_xhigh" => caps.supports_xhigh_effort = true,
+                "omit_sampling" => caps.omits_sampling_params = true,
+                _ => {}
+            }
+        }
+        caps
+    }
+
+    pub fn stamp_headers(&self, headers: &mut indexmap::IndexMap<String, String>) {
+        if self.is_default() {
+            headers.shift_remove(INTERNAL_WIRE_CAPABILITIES_HEADER);
+        } else {
+            headers.insert(
+                INTERNAL_WIRE_CAPABILITIES_HEADER.to_owned(),
+                self.encode_header_value(),
+            );
+        }
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct ChatCompletionRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -144,6 +226,10 @@ pub struct ChatCompletionRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plugins: Option<Vec<serde_json::Value>>,
 
+    /// Explicit per-model wire capabilities (not serialized on the wire).
+    #[serde(skip)]
+    pub wire_capabilities: ModelWireCapabilities,
+
     /// Optional opaque tracing context (e.g., where to persist the finalized request payload).
     /// This is intentionally not serialized or deserialized.
     /// Consumers downcast via `trace.as_ref().unwrap().as_any().downcast_ref::<T>()`.
@@ -184,6 +270,7 @@ impl ChatCompletionRequest {
             x_grok_user_id: None,
             extra_tool_entries: Vec::new(),
             plugins: None,
+            wire_capabilities: ModelWireCapabilities::default(),
             trace: None,
         }
     }

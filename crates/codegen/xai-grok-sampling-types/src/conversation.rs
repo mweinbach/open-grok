@@ -3114,22 +3114,156 @@ pub fn reasoning_item_text(r: &rs::ReasoningItem) -> String {
 /// AI Studio endpoint, ...) is never replayed to another provider, and never
 /// confused with a Responses / Messages encrypted reasoning blob.
 const THOUGHT_SIGNATURE_PREFIX: &str = "ogsig:";
+/// Prefix marking a route-scoped opaque encrypted reasoning / thinking
+/// signature stored in `ReasoningItem::encrypted_content`. Full form is
+/// `ogenc:<origin>:<backend>:<payload>` where `<origin>` is `provider.as_str()`
+/// (or `custom@<endpoint_hash>` for `ModelProvider::Custom`), ensuring opaque
+/// ciphertext never leaks across providers, backends, or distinct Custom hosts.
+const ENCRYPTED_REASONING_PREFIX: &str = "ogenc:";
+
+fn backend_scope_tag(backend: crate::ApiBackend) -> &'static str {
+    match backend {
+        crate::ApiBackend::Responses => "responses",
+        crate::ApiBackend::Messages => "messages",
+        crate::ApiBackend::ChatCompletions => "chat",
+        crate::ApiBackend::GoogleAiStudio => "google_ai_studio",
+        crate::ApiBackend::GeminiInteractions => "gemini_interactions",
+    }
+}
+
+/// Deterministic 64-bit FNV-1a fingerprint of a normalized endpoint URL so
+/// distinct `Custom` endpoints never share thought signatures or encrypted
+/// reasoning payloads without persisting raw URLs inside opaque blobs.
+fn endpoint_origin_fingerprint(base_url: &str) -> String {
+    let normalized = base_url.trim().trim_end_matches('/').to_ascii_lowercase();
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in normalized.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{hash:016x}")
+}
+
+fn route_origin_id(provider: crate::ModelProvider, base_url: Option<&str>) -> String {
+    if provider == crate::ModelProvider::Custom
+        && let Some(url) = base_url.map(str::trim).filter(|s| !s.is_empty())
+    {
+        return format!("custom@{}", endpoint_origin_fingerprint(url));
+    }
+    provider.as_str().to_owned()
+}
 
 /// Encode a provider-scoped Google thought signature for storage in
 /// `ReasoningItem::encrypted_content`.
 pub fn encode_thought_signature(provider: crate::ModelProvider, signature: &str) -> String {
+    encode_thought_signature_for_endpoint(provider, None, signature)
+}
+
+/// Encode a provider- and endpoint-scoped Google thought signature. For
+/// `ModelProvider::Custom`, distinct `base_url` endpoints receive distinct
+/// origin tags so signatures never replay across Custom hosts.
+pub fn encode_thought_signature_for_endpoint(
+    provider: crate::ModelProvider,
+    base_url: Option<&str>,
+    signature: &str,
+) -> String {
     format!(
         "{THOUGHT_SIGNATURE_PREFIX}{}:{signature}",
-        provider.as_str()
+        route_origin_id(provider, base_url)
     )
 }
 
 /// Decode a value produced by [`encode_thought_signature`] into its
-/// originating provider id and the raw signature.
+/// originating provider/endpoint id and the raw signature.
 pub fn decode_thought_signature(value: &str) -> Option<(&str, &str)> {
     value
         .strip_prefix(THOUGHT_SIGNATURE_PREFIX)?
         .split_once(':')
+}
+
+/// Encode a route-scoped Responses/Messages opaque encrypted reasoning blob.
+pub fn encode_encrypted_reasoning(
+    provider: crate::ModelProvider,
+    backend: crate::ApiBackend,
+    base_url: Option<&str>,
+    payload: &str,
+) -> String {
+    format!(
+        "{ENCRYPTED_REASONING_PREFIX}{}:{}:{payload}",
+        route_origin_id(provider, base_url),
+        backend_scope_tag(backend),
+    )
+}
+
+/// Decode a value produced by [`encode_encrypted_reasoning`] into
+/// `(origin_id, backend_tag, raw_payload)`.
+pub fn decode_encrypted_reasoning(value: &str) -> Option<(&str, &str, &str)> {
+    let rest = value.strip_prefix(ENCRYPTED_REASONING_PREFIX)?;
+    let (origin, rest) = rest.split_once(':')?;
+    let (backend, payload) = rest.split_once(':')?;
+    Some((origin, backend, payload))
+}
+
+/// Stamp route-origin scoping onto opaque reasoning payloads captured from a
+/// model response so subsequent turns on a different provider, backend, or
+/// Custom endpoint automatically strip them before serialization.
+pub fn tag_response_reasoning_for_route(
+    items: &mut [ConversationItem],
+    provider: crate::ModelProvider,
+    backend: crate::ApiBackend,
+    base_url: Option<&str>,
+) {
+    let signature_route = matches!(
+        backend,
+        crate::ApiBackend::ChatCompletions
+            | crate::ApiBackend::GoogleAiStudio
+            | crate::ApiBackend::GeminiInteractions
+    );
+    for item in items {
+        match item {
+            ConversationItem::Reasoning(reasoning) => {
+                let Some(existing) = reasoning.encrypted_content.as_deref() else {
+                    continue;
+                };
+                if existing.is_empty() {
+                    continue;
+                }
+                if signature_route {
+                    if provider == crate::ModelProvider::Custom
+                        && base_url.is_some()
+                        && let Some((origin, sig)) = decode_thought_signature(existing)
+                        && origin == provider.as_str()
+                    {
+                        reasoning.encrypted_content = Some(encode_thought_signature_for_endpoint(
+                            provider, base_url, sig,
+                        ));
+                    }
+                } else if !existing.starts_with(ENCRYPTED_REASONING_PREFIX)
+                    && !existing.starts_with(THOUGHT_SIGNATURE_PREFIX)
+                {
+                    reasoning.encrypted_content = Some(encode_encrypted_reasoning(
+                        provider, backend, base_url, existing,
+                    ));
+                }
+            }
+            ConversationItem::Assistant(assistant) => {
+                if signature_route && provider == crate::ModelProvider::Custom && base_url.is_some()
+                {
+                    for tool_call in &mut assistant.tool_calls {
+                        if let Some(existing) = tool_call.thought_signature.as_deref()
+                            && let Some((origin, sig)) = decode_thought_signature(existing)
+                            && origin == provider.as_str()
+                        {
+                            tool_call.thought_signature = Some(
+                                encode_thought_signature_for_endpoint(provider, base_url, sig),
+                            );
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 /// Read `extra_content.google.thought_signature` from a Chat Completions
@@ -3146,22 +3280,37 @@ pub fn google_thought_signature_extra(signature: &str) -> serde_json::Value {
     serde_json::json!({ "google": { "thought_signature": signature } })
 }
 
-fn scoped_thought_signature(
+fn scoped_reasoning_payload(
     payload: Option<&str>,
     provider: crate::ModelProvider,
+    backend: crate::ApiBackend,
+    expected_origin: &str,
     signature_route: bool,
 ) -> Option<Option<String>> {
     let payload = payload?;
-    Some(match decode_thought_signature(payload) {
-        Some((origin, signature))
-            if signature_route && origin == provider.as_str() && !signature.is_empty() =>
-        {
-            Some(signature.to_owned())
-        }
-        Some(_) => None,
-        None if signature_route => None,
-        None => return None,
-    })
+    if let Some((origin, signature)) = decode_thought_signature(payload) {
+        return Some(
+            (signature_route && origin == expected_origin && !signature.is_empty())
+                .then(|| signature.to_owned()),
+        );
+    }
+    if let Some((origin, orig_backend, raw)) = decode_encrypted_reasoning(payload) {
+        return Some(
+            (!signature_route
+                && origin == expected_origin
+                && orig_backend == backend_scope_tag(backend)
+                && !raw.is_empty())
+            .then(|| raw.to_owned()),
+        );
+    }
+    // Untagged raw payload:
+    // - Never accepted on signature routes.
+    // - Never accepted on untrusted `Custom` endpoints (fail-closed against
+    //   replaying legacy/untagged xAI or Codex ciphertext to third-party hosts).
+    if signature_route || provider == crate::ModelProvider::Custom {
+        return Some(None);
+    }
+    None
 }
 
 /// Scope opaque reasoning payloads to the route a request is about to use.
@@ -3169,17 +3318,27 @@ fn scoped_thought_signature(
 /// The Chat Completions and Google AI Studio conversions read
 /// `encrypted_content` as a Google thought signature, while the Responses and
 /// Messages conversions replay it as provider-encrypted reasoning. Neither
-/// may receive the other's payload or another provider's signature:
+/// may receive the other's payload or another provider's signature/ciphertext:
 ///
-/// - Chat Completions / Google AI Studio keep only signatures captured from
-///   `provider` (decoded to the raw signature); every other payload is
-///   dropped.
-/// - Responses / Messages drop every thought signature and leave their own
-///   encrypted reasoning untouched.
+/// - Chat Completions / Google AI Studio / Gemini Interactions keep only
+///   `ogsig:` signatures matching `(provider, base_url)`; every other payload
+///   is dropped.
+/// - Responses / Messages drop every `ogsig:` signature and keep `ogenc:`
+///   encrypted blobs only when `(provider, backend, base_url)` matches. Untrusted
+///   `Custom` endpoints also drop all untagged opaque blobs fail-closed.
 pub fn scope_reasoning_payloads_for_route(
     items: &mut [ConversationItem],
     provider: crate::ModelProvider,
     backend: crate::ApiBackend,
+) {
+    scope_reasoning_payloads_for_route_with_endpoint(items, provider, backend, None);
+}
+
+pub fn scope_reasoning_payloads_for_route_with_endpoint(
+    items: &mut [ConversationItem],
+    provider: crate::ModelProvider,
+    backend: crate::ApiBackend,
+    base_url: Option<&str>,
 ) {
     let signature_route = matches!(
         backend,
@@ -3187,12 +3346,15 @@ pub fn scope_reasoning_payloads_for_route(
             | crate::ApiBackend::GoogleAiStudio
             | crate::ApiBackend::GeminiInteractions
     );
+    let expected_origin = route_origin_id(provider, base_url);
     for item in items {
         match item {
             ConversationItem::Reasoning(reasoning) => {
-                if let Some(next) = scoped_thought_signature(
+                if let Some(next) = scoped_reasoning_payload(
                     reasoning.encrypted_content.as_deref(),
                     provider,
+                    backend,
+                    &expected_origin,
                     signature_route,
                 ) {
                     reasoning.encrypted_content = next;
@@ -3200,9 +3362,11 @@ pub fn scope_reasoning_payloads_for_route(
             }
             ConversationItem::Assistant(assistant) => {
                 for tool_call in &mut assistant.tool_calls {
-                    if let Some(next) = scoped_thought_signature(
+                    if let Some(next) = scoped_reasoning_payload(
                         tool_call.thought_signature.as_deref(),
                         provider,
+                        backend,
+                        &expected_origin,
                         signature_route,
                     ) {
                         tool_call.thought_signature = next;
@@ -4352,6 +4516,7 @@ impl From<ConversationRequest> for ChatCompletionRequest {
             x_grok_user_id: req.x_grok_user_id,
             extra_tool_entries,
             plugins,
+            wire_capabilities: crate::ModelWireCapabilities::default(),
             trace: None,
         }
     }
@@ -4390,6 +4555,16 @@ fn content_part_is_pdf(part: &ContentPart) -> bool {
 
 pub fn openrouter_plugins_for_request(req: &ConversationRequest) -> Option<Vec<serde_json::Value>> {
     conversation_has_pdf(req).then(|| vec![openrouter_file_parser_plugin()])
+}
+
+/// Gate OpenRouter `plugins` strictly to `ModelProvider::OpenRouter`.
+pub fn openrouter_plugins_for_provider_request(
+    req: &ConversationRequest,
+    provider: crate::ModelProvider,
+) -> Option<Vec<serde_json::Value>> {
+    (provider == crate::ModelProvider::OpenRouter)
+        .then(|| openrouter_plugins_for_request(req))
+        .flatten()
 }
 
 // ============================================================================
@@ -4607,10 +4782,16 @@ fn conversation_item_to_input_items(item: &ConversationItem) -> Vec<rs::InputIte
         ConversationItem::Reasoning(r) => {
             // Reasoning items round-trip back to the Responses API in their
             // native typed form. `status` is output-only (the API rejects it
-            // on input), so strip it before emission; everything else
-            // (summary, content, encrypted_content, id) passes through.
+            // on input), so strip it before emission. Any still-prefixed
+            // `ogenc:` / `ogsig:` payload was not unwrapped for this route and
+            // must never leak onto the wire.
             let mut r = r.clone();
             r.status = None;
+            if r.encrypted_content.as_deref().is_some_and(|v| {
+                v.starts_with(ENCRYPTED_REASONING_PREFIX) || v.starts_with(THOUGHT_SIGNATURE_PREFIX)
+            }) {
+                r.encrypted_content = None;
+            }
             vec![rs::InputItem::Item(rs::Item::Reasoning(r))]
         }
         ConversationItem::Assistant(a) => {
@@ -5924,6 +6105,10 @@ pub fn build_messages_request(req: &ConversationRequest) -> crate::messages::Mes
                 let signature = r
                     .encrypted_content
                     .as_deref()
+                    .filter(|v| {
+                        !v.starts_with(ENCRYPTED_REASONING_PREFIX)
+                            && !v.starts_with(THOUGHT_SIGNATURE_PREFIX)
+                    })
                     .map(str::to_owned)
                     .unwrap_or_default();
                 if !thinking.is_empty() || !signature.is_empty() {
@@ -6869,9 +7054,7 @@ fn file_url_to_interaction_content(
     if let Some(rest) = url.strip_prefix("data:") {
         if let Some((header, data)) = rest.split_once(',') {
             let mime_type = parse_data_uri_mime(header)
-                .or_else(|| {
-                    infer_media_mime_from_path_or_url(filename, url).map(str::to_owned)
-                })
+                .or_else(|| infer_media_mime_from_path_or_url(filename, url).map(str::to_owned))
                 .unwrap_or_else(|| "application/pdf".to_owned());
             if mime_type.starts_with("image/") {
                 InteractionContent::image_data(mime_type, data)
@@ -6883,10 +7066,7 @@ fn file_url_to_interaction_content(
                 InteractionContent::document_data(mime_type, data)
             }
         } else {
-            InteractionContent::text(format!(
-                "[invalid file: {}]",
-                filename.unwrap_or(url)
-            ))
+            InteractionContent::text(format!("[invalid file: {}]", filename.unwrap_or(url)))
         }
     } else if is_remote_media_uri(url) {
         if is_youtube_url(url) {
@@ -6916,9 +7096,8 @@ fn gemini_interactions_thinking_level(
 ) -> Option<crate::gemini_interactions::ThinkingLevel> {
     use crate::gemini_interactions::ThinkingLevel;
     let lower = model.unwrap_or("").to_ascii_lowercase();
-    let rejects_minimal = lower.contains("gemini-4")
-        || lower.contains("3.1-pro")
-        || lower.contains("3.7-flash");
+    let rejects_minimal =
+        lower.contains("gemini-4") || lower.contains("3.1-pro") || lower.contains("3.7-flash");
     let supports_xhigh = lower.contains("hydrogen") || lower.contains("neon");
     match effort {
         crate::ReasoningEffort::None => None,
@@ -7130,7 +7309,10 @@ pub fn build_gemini_interactions_request(
         }
     }
 
-    if matches!(steps.last(), Some(Step::ModelOutput { .. } | Step::Thought { .. })) {
+    if matches!(
+        steps.last(),
+        Some(Step::ModelOutput { .. } | Step::Thought { .. })
+    ) {
         steps.push(Step::UserInput {
             content: vec![InteractionContent::text("Continue.")],
         });
@@ -7172,14 +7354,12 @@ pub fn build_gemini_interactions_request(
         }
         ConversationToolChoice::Required => InteractionToolChoice::Mode(ToolChoiceMode::Any),
         ConversationToolChoice::None => InteractionToolChoice::Mode(ToolChoiceMode::None),
-        ConversationToolChoice::Function(name) => {
-            InteractionToolChoice::Config(ToolChoiceConfig {
-                allowed_tools: Some(AllowedTools {
-                    mode: Some(ToolChoiceMode::Any),
-                    tools: vec![name.clone()],
-                }),
-            })
-        }
+        ConversationToolChoice::Function(name) => InteractionToolChoice::Config(ToolChoiceConfig {
+            allowed_tools: Some(AllowedTools {
+                mode: Some(ToolChoiceMode::Any),
+                tools: vec![name.clone()],
+            }),
+        }),
     });
 
     let thinking_level = req
@@ -7524,14 +7704,8 @@ mod gemini_interactions_tests {
             Some("clip.mov".to_owned()),
             "data:video/quicktime;base64,AAAA",
         );
-        user.add_file(
-            None,
-            "https://www.youtube.com/watch?v=9hE5-98ZeCg",
-        );
-        user.add_file(
-            Some("memo.wav".to_owned()),
-            "data:audio/x-wav;base64,BBBB",
-        );
+        user.add_file(None, "https://www.youtube.com/watch?v=9hE5-98ZeCg");
+        user.add_file(Some("memo.wav".to_owned()), "data:audio/x-wav;base64,BBBB");
         user.add_file(
             Some("spec.pdf".to_owned()),
             "data:application/pdf;base64,CCCC",
@@ -7607,15 +7781,24 @@ mod gemini_interactions_tests {
         let ai_studio = build_google_ai_studio_request(&req);
         assert_eq!(ai_studio.contents[0].parts.len(), 6);
         assert_eq!(
-            ai_studio.contents[0].parts[1].inline_data.as_ref().map(|b| b.mime_type.as_str()),
+            ai_studio.contents[0].parts[1]
+                .inline_data
+                .as_ref()
+                .map(|b| b.mime_type.as_str()),
             Some("video/mov")
         );
         assert_eq!(
-            ai_studio.contents[0].parts[2].file_data.as_ref().map(|f| f.file_uri.as_str()),
+            ai_studio.contents[0].parts[2]
+                .file_data
+                .as_ref()
+                .map(|f| f.file_uri.as_str()),
             Some("https://www.youtube.com/watch?v=9hE5-98ZeCg")
         );
         assert_eq!(
-            ai_studio.contents[0].parts[3].inline_data.as_ref().map(|b| b.mime_type.as_str()),
+            ai_studio.contents[0].parts[3]
+                .inline_data
+                .as_ref()
+                .map(|b| b.mime_type.as_str()),
             Some("audio/wav")
         );
         assert_eq!(
@@ -8113,6 +8296,138 @@ mod google_ai_studio_tests {
         let messages = conversation_to_chat_messages(items);
         assert_eq!(messages.len(), 1);
         assert!(messages[0].extra_content.is_none());
+    }
+
+    #[test]
+    fn opaque_encrypted_reasoning_never_crosses_providers_or_custom_endpoints() {
+        use crate::{ApiBackend, ModelProvider};
+
+        // Turn 1 on xAI Responses captures opaque ciphertext and tags it.
+        let mut items = vec![reasoning_with_payload("gAAAA-xai-secret")];
+        tag_response_reasoning_for_route(
+            &mut items,
+            ModelProvider::Xai,
+            ApiBackend::Responses,
+            Some("https://api.x.ai/v1"),
+        );
+
+        // Same provider + backend round-trips decoded ciphertext.
+        let mut same = items.clone();
+        scope_reasoning_payloads_for_route_with_endpoint(
+            &mut same,
+            ModelProvider::Xai,
+            ApiBackend::Responses,
+            Some("https://api.x.ai/v1"),
+        );
+        assert_eq!(
+            reasoning_payloads(&same),
+            vec![Some("gAAAA-xai-secret".to_owned())]
+        );
+
+        // Foreign Responses provider (Codex, DeepSeek, Custom) must strip it.
+        for target in [
+            ModelProvider::Codex,
+            ModelProvider::DeepSeek,
+            ModelProvider::Custom,
+        ] {
+            let mut foreign = items.clone();
+            scope_reasoning_payloads_for_route_with_endpoint(
+                &mut foreign,
+                target,
+                ApiBackend::Responses,
+                Some("https://foreign.example/v1"),
+            );
+            assert_eq!(
+                reasoning_payloads(&foreign),
+                vec![None],
+                "{target:?} must not receive xAI ciphertext"
+            );
+        }
+
+        // Foreign Messages provider (OpenCodeGo, Custom) must strip it.
+        for target in [ModelProvider::OpenCodeGo, ModelProvider::Custom] {
+            let mut foreign = items.clone();
+            scope_reasoning_payloads_for_route_with_endpoint(
+                &mut foreign,
+                target,
+                ApiBackend::Messages,
+                Some("https://foreign.example/v1"),
+            );
+            assert_eq!(reasoning_payloads(&foreign), vec![None]);
+        }
+
+        // Untagged legacy blob must NEVER reach a Custom endpoint.
+        for backend in [ApiBackend::Responses, ApiBackend::Messages] {
+            let mut untagged = vec![reasoning_with_payload("gAAAA-legacy-untagged")];
+            scope_reasoning_payloads_for_route_with_endpoint(
+                &mut untagged,
+                ModelProvider::Custom,
+                backend,
+                Some("https://untrusted.example/v1"),
+            );
+            assert_eq!(
+                reasoning_payloads(&untagged),
+                vec![None],
+                "Custom {backend:?} must strip untagged encrypted_content"
+            );
+        }
+
+        // Custom A -> Custom B must not share thought signatures or encrypted blobs.
+        let mut custom_sig = vec![reasoning_with_payload(&encode_thought_signature(
+            ModelProvider::Custom,
+            "sig-a",
+        ))];
+        tag_response_reasoning_for_route(
+            &mut custom_sig,
+            ModelProvider::Custom,
+            ApiBackend::ChatCompletions,
+            Some("https://custom-a.example/v1"),
+        );
+        let mut to_b = custom_sig.clone();
+        scope_reasoning_payloads_for_route_with_endpoint(
+            &mut to_b,
+            ModelProvider::Custom,
+            ApiBackend::ChatCompletions,
+            Some("https://custom-b.example/v1"),
+        );
+        assert_eq!(reasoning_payloads(&to_b), vec![None]);
+
+        let mut to_a = custom_sig;
+        scope_reasoning_payloads_for_route_with_endpoint(
+            &mut to_a,
+            ModelProvider::Custom,
+            ApiBackend::ChatCompletions,
+            Some("https://custom-a.example/v1"),
+        );
+        assert_eq!(reasoning_payloads(&to_a), vec![Some("sig-a".to_owned())]);
+    }
+
+    #[test]
+    fn openrouter_plugins_gated_strictly_to_openrouter_provider() {
+        use crate::ModelProvider;
+        let req = ConversationRequest {
+            items: vec![ConversationItem::User(UserItem {
+                content: vec![ContentPart::File {
+                    filename: Some(Arc::from("spec.pdf")),
+                    url: Arc::from("data:application/pdf;base64,JVBERi0="),
+                }],
+                ..Default::default()
+            })],
+            ..Default::default()
+        };
+        assert!(openrouter_plugins_for_provider_request(&req, ModelProvider::OpenRouter).is_some());
+        for other in [
+            ModelProvider::Xai,
+            ModelProvider::Codex,
+            ModelProvider::DeepSeek,
+            ModelProvider::Gemini,
+            ModelProvider::Custom,
+        ] {
+            assert!(
+                openrouter_plugins_for_provider_request(&req, other).is_none(),
+                "{other:?} must not receive OpenRouter plugins"
+            );
+        }
     }
 
     #[test]

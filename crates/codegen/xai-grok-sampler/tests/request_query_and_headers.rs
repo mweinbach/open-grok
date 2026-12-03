@@ -66,14 +66,22 @@ async fn request_carries_query_params_and_env_http_headers() {
 /// Spawn a server whose chat endpoint 307-redirects to a second server and
 /// return how many requests reached the redirect target and whether any of
 /// them carried the API key.
-async fn redirect_target_hits(provider: xai_grok_sampling_types::ModelProvider) -> (usize, bool) {
+async fn redirect_target_hits(
+    provider: xai_grok_sampling_types::ModelProvider,
+    backend: xai_grok_sampling_types::ApiBackend,
+) -> (usize, bool) {
     use axum::http::{StatusCode, header::LOCATION};
     use axum::response::IntoResponse;
+
+    let path = match backend {
+        xai_grok_sampling_types::ApiBackend::Responses => "/v1/responses",
+        _ => "/v1/chat/completions",
+    };
 
     let hits: Arc<Mutex<Vec<HeaderMap>>> = Arc::new(Mutex::new(Vec::new()));
     let sink = Arc::clone(&hits);
     let target = Router::new().route(
-        "/v1/chat/completions",
+        path,
         post(move |headers: HeaderMap| {
             let sink = Arc::clone(&sink);
             async move {
@@ -88,12 +96,9 @@ async fn redirect_target_hits(provider: xai_grok_sampling_types::ModelProvider) 
         let _ = axum::serve(target_listener, target).await;
     });
 
-    let location = format!(
-        "http://localhost:{}/v1/chat/completions",
-        target_addr.port()
-    );
+    let location = format!("http://localhost:{}{}", target_addr.port(), path);
     let origin = Router::new().route(
-        "/v1/chat/completions",
+        path,
         post(move || {
             let location = location.clone();
             async move { (StatusCode::TEMPORARY_REDIRECT, [(LOCATION, location)]).into_response() }
@@ -107,9 +112,21 @@ async fn redirect_target_hits(provider: xai_grok_sampling_types::ModelProvider) 
 
     let mut cfg = support::test_config(&format!("http://{origin_addr}/v1"), "redirect-secret");
     cfg.provider = provider;
+    cfg.api_backend = backend;
     cfg.auth_scheme = xai_grok_sampler::AuthScheme::XApiKey;
     let client = SamplingClient::new(cfg).expect("client builds");
-    support::send_one(&client).await;
+    match backend {
+        xai_grok_sampling_types::ApiBackend::Responses => {
+            let req = xai_grok_sampling_types::ConversationRequest {
+                items: vec![xai_grok_sampling_types::ConversationItem::user("hi")],
+                ..Default::default()
+            };
+            let _ = client.conversation_stream_responses(req).await;
+        }
+        _ => {
+            support::send_one(&client).await;
+        }
+    }
 
     let hits = hits.lock().unwrap();
     let leaked = hits.iter().any(|headers| {
@@ -121,19 +138,24 @@ async fn redirect_target_hits(provider: xai_grok_sampling_types::ModelProvider) 
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn custom_endpoint_never_follows_redirects_with_its_api_key() {
-    use xai_grok_sampling_types::ModelProvider;
+async fn all_providers_never_follow_redirects_with_credentials() {
+    use xai_grok_sampling_types::{ApiBackend, ModelProvider};
 
-    // Control: a built-in provider still follows the redirect, and reqwest
-    // replays `x-api-key` to the new host (only `Authorization` is stripped).
-    // This proves the harness can observe a leak.
-    let (hits, leaked) = redirect_target_hits(ModelProvider::Xai).await;
-    assert!(
-        hits > 0 && leaked,
-        "control redirect was not followed with the key"
-    );
-
-    let (hits, leaked) = redirect_target_hits(ModelProvider::Custom).await;
-    assert_eq!(hits, 0, "Custom sampling must not follow redirects");
-    assert!(!leaked);
+    for (provider, backend) in [
+        (ModelProvider::Xai, ApiBackend::ChatCompletions),
+        (ModelProvider::Codex, ApiBackend::Responses),
+        (ModelProvider::Gemini, ApiBackend::ChatCompletions),
+        (ModelProvider::OpenCodeGo, ApiBackend::ChatCompletions),
+        (ModelProvider::Custom, ApiBackend::ChatCompletions),
+    ] {
+        let (hits, leaked) = redirect_target_hits(provider, backend).await;
+        assert_eq!(
+            hits, 0,
+            "{provider:?} sampling must not follow HTTP 3xx redirects"
+        );
+        assert!(
+            !leaked,
+            "{provider:?} must never forward credentials to a redirect target"
+        );
+    }
 }
