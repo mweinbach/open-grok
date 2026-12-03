@@ -121,9 +121,10 @@ struct ClientState {
     /// earlier messages arrived), each ACP message is checked so we never miss a late
     /// `initialize`. After it is seen once, we skip the per-message parse as an optimisation.
     initialize_seen: bool,
-    /// Patch the next response's `modelState.currentModelId` to match `default_model`.
-    /// Set on outbound `initialize`, cleared after patching the response.
-    patch_initialize_model: bool,
+    /// Namespaced request ID of the client's outbound `initialize` request whose
+    /// response should have `modelState.currentModelId` patched to match
+    /// `default_model`. Cleared once that exact response ID arrives.
+    pending_initialize_req_id: Option<String>,
     /// Whether this client has completed IPC registration. Used to keep `client_count`
     /// accurate — only registered clients are counted, so pre-registration connections
     /// (which may time out) don't inflate the count and block auto-updates.
@@ -319,6 +320,11 @@ fn rewrite_request_id(
 /// `pending_load_by_req`) without re-parsing the original payload. On `None`,
 /// `json` is untouched.
 fn parse_response_id(json: &mut serde_json::Value) -> Option<(ClientId, String)> {
+    // Only JSON-RPC responses (never reverse-RPC requests carrying `method`)
+    // may be matched as responses and decrement `pending_requests`.
+    if json.get("method").is_some() {
+        return None;
+    }
     let id = json.get("id")?;
     let id_str = id.as_str()?;
     let (client_part, original_json) = id_str.split_once(ID_NAMESPACE_SEP)?;
@@ -502,7 +508,12 @@ fn is_scheduled_task_inject_prompt(json: &serde_json::Value) -> bool {
 fn is_interaction_request(json: &serde_json::Value) -> bool {
     matches!(
         method_of(json),
-        Some("session/request_permission" | "x.ai/ask_user_question" | "x.ai/exit_plan_mode")
+        Some(
+            "session/request_permission"
+                | "x.ai/ask_user_question"
+                | "x.ai/exit_plan_mode"
+                | "x.ai/mcp/elicit"
+        )
     )
 }
 /// Extract the `tool_call_id` an interaction reverse-request carries, so the
@@ -1623,7 +1634,7 @@ pub async fn run_leader_server(
                             capabilities: ClientCapabilities::default(),
                             client_type: String::new(),
                             initialize_seen: false,
-                            patch_initialize_model: false,
+                            pending_initialize_req_id: None,
                             registered: false,
                         },
                     );
@@ -1886,6 +1897,7 @@ pub async fn run_leader_server(
                             client.capabilities.default_model = Some(new_model);
                         }
                     }
+                    let mut track_initialize_model_patch = false;
                     if let (Some(json), Some(client)) = (json.as_mut(), clients.get_mut(&id)) {
                         if !client.initialize_seen {
                             let (injected, was_initialize) =
@@ -1899,7 +1911,7 @@ pub async fn run_leader_server(
                                     .as_ref()
                                     .is_some_and(|m| !m.is_empty())
                                 {
-                                    client.patch_initialize_model = true;
+                                    track_initialize_model_patch = true;
                                 }
                             }
                         }
@@ -1916,6 +1928,12 @@ pub async fn run_leader_server(
                     }
                     let rewritten = json.as_mut().and_then(|j| rewrite_request_id(j, id));
                     payload_mutated |= rewritten.is_some();
+                    if track_initialize_model_patch
+                        && let Some((ns_id, _)) = rewritten.as_ref()
+                        && let Some(client) = clients.get_mut(&id)
+                    {
+                        client.pending_initialize_req_id = Some(ns_id.clone());
+                    }
                     if let Some(json) = json.as_ref()
                         && is_session_attach_request(json)
                         && let Some(load_sid) = extract_session_id(json)
@@ -1981,8 +1999,12 @@ pub async fn run_leader_server(
                             session_id, "Subscribed client to session from response"
                         );
                     }
-                    if client.patch_initialize_model {
-                        client.patch_initialize_model = false;
+                    if client
+                        .pending_initialize_req_id
+                        .as_deref()
+                        .is_some_and(|init_id| init_id == raw_response_id.as_str())
+                    {
+                        client.pending_initialize_req_id = None;
                         patch_initialize_response_model(json, &client.capabilities.default_model);
                     }
                     let restored_payload: Arc<str> = json.to_string().into();
@@ -2193,6 +2215,7 @@ pub async fn run_leader_server(
                 let is_inject_prompt = json.as_ref().is_some_and(is_scheduled_task_inject_prompt);
                 let is_interaction =
                     is_reverse_request && json.as_ref().is_some_and(is_interaction_request);
+                let mut cached_interaction = false;
                 if is_interaction
                     && let Some(ref sid) = session_id
                     && let Some(tcid) = json.as_ref().and_then(extract_interaction_tool_call_id)
@@ -2201,6 +2224,7 @@ pub async fn run_leader_server(
                         .entry(sid.clone())
                         .or_default()
                         .insert(tcid, payload.clone());
+                    cached_interaction = true;
                 }
                 if let Some(ref sid) = session_id
                     && session_subscribers.contains_key(sid.as_str())
@@ -2239,6 +2263,18 @@ pub async fn run_leader_server(
                     } else if let Some(subs) = session_subscribers.get(sid.as_str()) {
                         for &cid in subs.iter() {
                             if let Some(buf) = load_live_buffer.get_mut(&(cid, sid.clone())) {
+                                // Cached interaction reverse-RPCs are replayed exactly once from
+                                // `interaction_requests` after `session/load` finishes (if still
+                                // pending). Buffering them here too would double-deliver the same
+                                // JSON-RPC request ID to the loading client (INV-CM-21).
+                                if cached_interaction {
+                                    trace!(
+                                        client_id = cid.0,
+                                        session_id = sid.as_str(),
+                                        "Deferring cached interaction reverse-RPC to post-load replay"
+                                    );
+                                    continue;
+                                }
                                 if buf.len() < MAX_BUFFERED_LIVE_PER_LOAD {
                                     buf.push((payload.clone(), event_seq));
                                     trace!(
@@ -3421,6 +3457,7 @@ mod tests {
             "session/request_permission",
             "x.ai/ask_user_question",
             "x.ai/exit_plan_mode",
+            "x.ai/mcp/elicit",
         ] {
             let payload = format!(r#"{{"jsonrpc":"2.0","id":1,"method":"{m}","params":{{}}}}"#);
             assert!(
@@ -3428,7 +3465,11 @@ mod tests {
                 "{m} (direct) must be an interaction"
             );
         }
-        for m in ["x.ai/ask_user_question", "x.ai/exit_plan_mode"] {
+        for m in [
+            "x.ai/ask_user_question",
+            "x.ai/exit_plan_mode",
+            "x.ai/mcp/elicit",
+        ] {
             let payload = format!(
                 r#"{{"jsonrpc":"2.0","id":1,"method":"_{m}","params":{{"method":"{m}","params":{{}}}}}}"#
             );
@@ -3443,6 +3484,24 @@ mod tests {
         assert!(!is_interaction_request(&pv(
             r#"{"jsonrpc":"2.0","method":"x.ai/sessions/changed","params":{}}"#
         )));
+    }
+
+    #[test]
+    fn parse_response_id_rejects_reverse_rpc_requests_with_method() {
+        let mut reverse_req = pv(
+            r#"{"jsonrpc":"2.0","id":"42|7","method":"session/request_permission","params":{}}"#,
+        );
+        assert!(
+            parse_response_id(&mut reverse_req).is_none(),
+            "reverse-RPC carrying `method` must not be misclassified as a response"
+        );
+        assert_eq!(reverse_req["id"], "42|7");
+
+        let mut resp = pv(r#"{"jsonrpc":"2.0","id":"42|7","result":{"ok":true}}"#);
+        let (client_id, raw_id) = parse_response_id(&mut resp).expect("response must parse");
+        assert_eq!(client_id, ClientId(42));
+        assert_eq!(raw_id, "42|7");
+        assert_eq!(resp["id"], 7);
     }
     #[test]
     fn extract_interaction_tool_call_id_handles_direct_and_nested() {
@@ -6874,6 +6933,182 @@ mod tests {
             .expect("Subscriber B should still receive untagged live notifications")
             .unwrap();
         assert!(matches!(msg, ServerMessage::Acp { .. }));
+        cancel.cancel();
+    }
+
+    /// Regression (INV-CM-21): interaction reverse-RPCs (including MCP elicitation)
+    /// emitted while `session/load` is in flight must be delivered at most once
+    /// (not duplicated from both `load_live_buffer` and `interaction_requests`).
+    #[tokio::test]
+    async fn interaction_during_in_flight_session_load_is_delivered_exactly_once() {
+        let temp = TempDir::new().unwrap();
+        let (sock_path, cancel, response_tx) = setup_persistent_server(&temp).await;
+
+        let stream_b = LeaderStream::connect(&sock_path).await.unwrap();
+        let (mut reader_b, mut writer_b) = tokio::io::split(stream_b);
+        write_message(
+            &mut writer_b,
+            &ClientMessage::Register {
+                client_type: "test-b".into(),
+                mode: ClientMode::Stdio,
+                capabilities: ClientCapabilities::default(),
+            },
+        )
+        .await
+        .unwrap();
+        let id_b = match read_message(&mut reader_b).await.unwrap() {
+            ServerMessage::Registered { client_id, .. } => client_id,
+            other => panic!("Expected Registered, got {:?}", other),
+        };
+
+        // Client B starts an in-flight `session/load`.
+        write_message(
+            &mut writer_b,
+            &ClientMessage::Acp {
+                payload: r#"{"jsonrpc":"2.0","method":"session/load","id":10,"params":{"sessionId":"sess-1","cwd":"/tmp"}}"#.into(),
+            },
+        )
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        // While `session/load` is in flight, agent emits a permission request AND an MCP elicitation.
+        response_tx
+            .send(
+                r#"{"jsonrpc":"2.0","id":99,"method":"session/request_permission","params":{"sessionId":"sess-1","toolCall":{"toolCallId":"tc-1"}}}"#
+                    .into(),
+            )
+            .unwrap();
+        response_tx
+            .send(
+                r#"{"jsonrpc":"2.0","id":100,"method":"_x.ai/mcp/elicit","params":{"method":"x.ai/mcp/elicit","params":{"sessionId":"sess-1","toolCallId":"elicit-1"}}}"#
+                    .into(),
+            )
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        // Complete `session/load` for Client B.
+        response_tx
+            .send(format!(
+                r#"{{"jsonrpc":"2.0","id":"{id_b}|10","result":{{"sessionId":"sess-1"}}}}"#
+            ))
+            .unwrap();
+
+        let mut received_ids = Vec::new();
+        for _ in 0..3 {
+            let msg: ServerMessage =
+                tokio::time::timeout(Duration::from_millis(500), read_message(&mut reader_b))
+                    .await
+                    .expect("expected load response + 2 interaction requests")
+                    .unwrap();
+            let ServerMessage::Acp { payload } = msg else {
+                panic!("expected Acp, got {msg:?}");
+            };
+            let v: serde_json::Value = serde_json::from_str(&payload).unwrap();
+            received_ids.push(v["id"].as_i64().unwrap());
+        }
+        assert_eq!(received_ids[0], 10);
+        let mut interaction_ids = received_ids[1..].to_vec();
+        interaction_ids.sort();
+        assert_eq!(interaction_ids, vec![99, 100]);
+
+        // No duplicate delivery of id 99 or 100 may follow.
+        let extra: Result<Result<ServerMessage, _>, _> =
+            tokio::time::timeout(Duration::from_millis(150), read_message(&mut reader_b)).await;
+        assert!(
+            extra.is_err(),
+            "interaction reverse-RPCs must not be double-delivered: got {extra:?}"
+        );
+        cancel.cancel();
+    }
+
+    /// Regression (INV-CM-21): `patch_initialize_response_model` must match the
+    /// exact `initialize` request ID, not whichever response arrives first.
+    #[tokio::test]
+    async fn initialize_model_patch_matches_exact_initialize_request_id() {
+        let temp = TempDir::new().unwrap();
+        let (sock_path, cancel, response_tx) = setup_persistent_server(&temp).await;
+
+        let stream = LeaderStream::connect(&sock_path).await.unwrap();
+        let (mut reader, mut writer) = tokio::io::split(stream);
+        write_message(
+            &mut writer,
+            &ClientMessage::Register {
+                client_type: "test-init".into(),
+                mode: ClientMode::Stdio,
+                capabilities: ClientCapabilities {
+                    default_model: Some("grok-custom".into()),
+                    ..ClientCapabilities::default()
+                },
+            },
+        )
+        .await
+        .unwrap();
+        let cid = match read_message(&mut reader).await.unwrap() {
+            ServerMessage::Registered { client_id, .. } => client_id,
+            other => panic!("Expected Registered, got {:?}", other),
+        };
+
+        // Send `initialize` (id=1) and a second request (id=2).
+        write_message(
+            &mut writer,
+            &ClientMessage::Acp {
+                payload: r#"{"jsonrpc":"2.0","method":"initialize","id":1,"params":{}}"#.into(),
+            },
+        )
+        .await
+        .unwrap();
+        write_message(
+            &mut writer,
+            &ClientMessage::Acp {
+                payload: r#"{"jsonrpc":"2.0","method":"x.ai/ping","id":2,"params":{}}"#.into(),
+            },
+        )
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        // Respond to id=2 FIRST, then id=1 (`initialize`) SECOND.
+        response_tx
+            .send(format!(
+                r#"{{"jsonrpc":"2.0","id":"{cid}|2","result":{{"meta":{{"modelState":{{"currentModelId":"other-response"}}}}}}}}"#
+            ))
+            .unwrap();
+        response_tx
+            .send(format!(
+                r#"{{"jsonrpc":"2.0","id":"{cid}|1","result":{{"meta":{{"modelState":{{"currentModelId":"server-default"}}}}}}}}"#
+            ))
+            .unwrap();
+
+        let msg1: ServerMessage =
+            tokio::time::timeout(Duration::from_millis(500), read_message(&mut reader))
+                .await
+                .unwrap()
+                .unwrap();
+        let ServerMessage::Acp { payload: p1 } = msg1 else {
+            panic!("expected Acp");
+        };
+        let v1: serde_json::Value = serde_json::from_str(&p1).unwrap();
+        assert_eq!(v1["id"], 2);
+        assert_eq!(
+            v1["result"]["meta"]["modelState"]["currentModelId"], "other-response",
+            "non-initialize response arriving first must NOT be patched"
+        );
+
+        let msg2: ServerMessage =
+            tokio::time::timeout(Duration::from_millis(500), read_message(&mut reader))
+                .await
+                .unwrap()
+                .unwrap();
+        let ServerMessage::Acp { payload: p2 } = msg2 else {
+            panic!("expected Acp");
+        };
+        let v2: serde_json::Value = serde_json::from_str(&p2).unwrap();
+        assert_eq!(v2["id"], 1);
+        assert_eq!(
+            v2["result"]["meta"]["modelState"]["currentModelId"], "grok-custom",
+            "initialize response must still be patched even when another response completed earlier"
+        );
         cancel.cancel();
     }
 }

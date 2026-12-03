@@ -252,6 +252,29 @@ impl LeaderLock {
     pub fn is_held(&self) -> bool {
         self.lock_file.is_some()
     }
+
+    /// Verify while still holding `self.lock_file` that `self.lock_path` on disk
+    /// still refers to the exact same inode we locked (so an evicted leader can
+    /// never delete a successor leader's live socket or lock file).
+    fn owns_current_lock_path(&self) -> bool {
+        let Some(held) = &self.lock_file else {
+            return false;
+        };
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let (Ok(held_meta), Ok(path_meta)) = (held.metadata(), fs::metadata(&self.lock_path))
+            else {
+                return false;
+            };
+            held_meta.dev() == path_meta.dev() && held_meta.ino() == path_meta.ino()
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = held;
+            true
+        }
+    }
 }
 
 #[cfg(test)]
@@ -279,15 +302,22 @@ impl LeaderLock {
 
 impl Drop for LeaderLock {
     fn drop(&mut self) {
-        // Lock is automatically released when file is closed.
-        // We only clean up files if was_leader is true, which means:
+        // We only clean up files if `was_leader` is true, which means:
         // - We acquired the lock AND
-        // - We did NOT call release() (which clears was_leader)
-        // This ensures the spawner doesn't delete files when handing off to the leader.
-        if self.was_leader {
-            let _ = fs::remove_file(&self.lock_path);
+        // - We did NOT call `release()` (which clears `was_leader`).
+        //
+        // CRITICAL ORDERING (INV-CM-22): unlink `sock_path` BEFORE unlinking
+        // `lock_path` and BEFORE releasing `flock` (dropping `self.lock_file`),
+        // and only if our held fd still matches `lock_path`'s current inode.
+        // Unlinking `lock_path` first allows a successor leader to create a new
+        // lock inode, acquire `flock`, bind its live `leader.sock`, and then have
+        // our subsequent `remove_file(&self.sock_path)` delete the live socket.
+        if self.was_leader && self.owns_current_lock_path() {
             let _ = fs::remove_file(&self.sock_path);
+            let _ = fs::remove_file(&self.lock_path);
         }
+        // Release flock only after cleanup finishes.
+        drop(self.lock_file.take());
     }
 }
 
@@ -731,5 +761,83 @@ mod tests {
         assert!(lock2.is_held());
 
         handle.join().unwrap();
+    }
+
+    /// Regression (INV-CM-22): if an exiting leader's lock file inode was replaced
+    /// by a successor leader, dropping the old leader must NOT delete the successor's
+    /// live `leader.sock` or `leader.lock`.
+    #[cfg(unix)]
+    #[test]
+    fn drop_does_not_unlink_successor_socket_when_lock_inode_replaced() {
+        let temp = TempDir::new().unwrap();
+        let mut leader1 = test_lock(&temp);
+        assert!(leader1.try_acquire().unwrap());
+        fs::write(leader1.socket_path(), "leader1-sock").unwrap();
+
+        // Simulate external eviction/unlink of leader1's lock path and successor takeover.
+        fs::remove_file(leader1.lock_path()).unwrap();
+        let mut leader2 = test_lock(&temp);
+        assert!(leader2.try_acquire().unwrap());
+        leader2.cleanup_socket().unwrap();
+        fs::write(leader2.socket_path(), "leader2-live-sock").unwrap();
+
+        // Dropping leader1 must leave leader2's lock and socket untouched.
+        drop(leader1);
+
+        assert!(
+            leader2.lock_path().exists(),
+            "old leader drop must not unlink successor's lock file"
+        );
+        assert!(
+            leader2.socket_path().exists(),
+            "old leader drop must not unlink successor's live socket"
+        );
+        assert_eq!(
+            fs::read_to_string(leader2.socket_path()).unwrap(),
+            "leader2-live-sock"
+        );
+    }
+
+    /// Regression (INV-CM-22): a contending successor cannot acquire the lock and
+    /// bind a new socket before the exiting leader has finished unlinking its own
+    /// socket.
+    #[test]
+    fn drop_unlinks_socket_before_releasing_lock() {
+        let temp = TempDir::new().unwrap();
+        let lock_path = temp.path().join("leader.lock");
+        let sock_path = temp.path().join("leader.sock");
+
+        for round in 0..25 {
+            let mut leader1 = LeaderLock::from_paths(lock_path.clone(), sock_path.clone());
+            assert!(leader1.try_acquire().unwrap());
+            fs::write(&sock_path, format!("old-{round}")).unwrap();
+
+            let lp = lock_path.clone();
+            let sp = sock_path.clone();
+            let contender = std::thread::spawn(move || {
+                let mut leader2 = LeaderLock::from_paths(lp, sp.clone());
+                loop {
+                    if leader2.try_acquire().unwrap() {
+                        // Once leader2 holds the lock, leader1's socket MUST already be gone.
+                        assert!(
+                            !sp.exists(),
+                            "round {round}: successor acquired lock while predecessor's socket still existed"
+                        );
+                        fs::write(&sp, format!("new-{round}")).unwrap();
+                        return leader2;
+                    }
+                    std::thread::yield_now();
+                }
+            });
+
+            drop(leader1);
+            let leader2 = contender.join().unwrap();
+            assert_eq!(
+                fs::read_to_string(&sock_path).unwrap(),
+                format!("new-{round}"),
+                "round {round}: predecessor drop must not delete successor's socket"
+            );
+            drop(leader2);
+        }
     }
 }

@@ -41,14 +41,19 @@ pub(crate) async fn read_frame<R: AsyncRead + Unpin>(
     Ok(buf)
 }
 
+fn validate_frame_len(byte_len: usize) -> Result<u32, ProtocolError> {
+    let len = u32::try_from(byte_len).map_err(|_| ProtocolError::MessageTooLarge(u32::MAX))?;
+    if len > MAX_MESSAGE_SIZE {
+        return Err(ProtocolError::MessageTooLarge(len));
+    }
+    Ok(len)
+}
+
 pub(crate) async fn write_frame<W: AsyncWrite + Unpin>(
     writer: &mut W,
     data: &[u8],
 ) -> Result<(), ProtocolError> {
-    let len = data.len() as u32;
-    if len > MAX_MESSAGE_SIZE {
-        return Err(ProtocolError::MessageTooLarge(len));
-    }
+    let len = validate_frame_len(data.len())?;
 
     writer.write_all(&len.to_be_bytes()).await?;
     writer.write_all(data).await?;
@@ -549,6 +554,32 @@ mod tests {
                 assert_eq!(size, MAX_MESSAGE_SIZE + 1);
             }
             other => panic!("expected MessageTooLarge, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn validate_frame_len_rejects_u32_overflow_and_oversized() {
+        assert_eq!(
+            validate_frame_len(MAX_MESSAGE_SIZE as usize).unwrap(),
+            MAX_MESSAGE_SIZE
+        );
+        assert!(matches!(
+            validate_frame_len(MAX_MESSAGE_SIZE as usize + 1),
+            Err(ProtocolError::MessageTooLarge(size)) if size == MAX_MESSAGE_SIZE + 1
+        ));
+        #[cfg(target_pointer_width = "64")]
+        {
+            // Previously `(1usize << 32) as u32` truncated to 0 and bypassed MAX_MESSAGE_SIZE!
+            let wrapped_zero = 1usize << 32;
+            assert!(matches!(
+                validate_frame_len(wrapped_zero),
+                Err(ProtocolError::MessageTooLarge(u32::MAX))
+            ));
+            let wrapped_small = (1usize << 32) + 128;
+            assert!(matches!(
+                validate_frame_len(wrapped_small),
+                Err(ProtocolError::MessageTooLarge(u32::MAX))
+            ));
         }
     }
 
