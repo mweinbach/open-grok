@@ -1546,6 +1546,7 @@ fn marketplace_list_loaded_sanitizes_components_at_ingestion() {
     dispatch(
         Action::TaskComplete(TaskResult::MarketplaceListLoaded {
             agent_id: id,
+            modal_generation: 0,
             result: Ok(response),
         }),
         &mut app,

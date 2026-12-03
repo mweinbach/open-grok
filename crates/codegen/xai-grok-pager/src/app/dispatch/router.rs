@@ -829,6 +829,10 @@ fn dispatch_inner(action: Action, app: &mut AppView) -> Vec<Effect> {
             let Some(session_id) = agent.session.session_id.clone() else {
                 return vec![];
             };
+            if let Some(ref mut modal) = agent.extensions_modal {
+                modal.active_mutation_tab =
+                    Some(crate::views::extensions_modal::ExtensionsTab::McpServers);
+            }
             vec![Effect::McpAuthTrigger {
                 agent_id: id,
                 session_id,
@@ -848,6 +852,10 @@ fn dispatch_inner(action: Action, app: &mut AppView) -> Vec<Effect> {
             let Some(session_id) = agent.session.session_id.clone() else {
                 return vec![];
             };
+            if let Some(ref mut modal) = agent.extensions_modal {
+                modal.active_mutation_tab =
+                    Some(crate::views::extensions_modal::ExtensionsTab::McpServers);
+            }
             vec![Effect::McpSetupSubmit {
                 agent_id: id,
                 session_id,
@@ -892,12 +900,17 @@ fn dispatch_inner(action: Action, app: &mut AppView) -> Vec<Effect> {
             let Some(agent) = app.agents.get_mut(&id) else {
                 return vec![];
             };
-            if let Some(ref mut modal) = agent.extensions_modal {
-                modal.mcps_data = crate::views::extensions_modal::TabDataState::Loading;
-            }
             let Some(session_id) = agent.session.session_id.clone() else {
                 return vec![];
             };
+            if let Some(ref mut modal) = agent.extensions_modal {
+                modal.mcps_data = crate::views::extensions_modal::TabDataState::Loading;
+                super::transcript::record_extensions_modal_generation(
+                    id,
+                    &session_id,
+                    modal.modal_generation,
+                );
+            }
             vec![Effect::FetchMcpsList {
                 agent_id: id,
                 session_id,
@@ -908,12 +921,16 @@ fn dispatch_inner(action: Action, app: &mut AppView) -> Vec<Effect> {
             let ActiveView::Agent(id) = app.active_view else {
                 return vec![];
             };
-            let Some(agent) = app.agents.get(&id) else {
+            let Some(agent) = app.agents.get_mut(&id) else {
                 return vec![];
             };
             let Some(session_id) = agent.session.session_id.clone() else {
                 return vec![];
             };
+            if let Some(ref mut modal) = agent.extensions_modal {
+                modal.active_mutation_tab =
+                    Some(crate::views::extensions_modal::ExtensionsTab::Hooks);
+            }
             vec![Effect::HooksAction {
                 agent_id: id,
                 session_id,
@@ -924,12 +941,16 @@ fn dispatch_inner(action: Action, app: &mut AppView) -> Vec<Effect> {
             let ActiveView::Agent(id) = app.active_view else {
                 return vec![];
             };
-            let Some(agent) = app.agents.get(&id) else {
+            let Some(agent) = app.agents.get_mut(&id) else {
                 return vec![];
             };
             let Some(session_id) = agent.session.session_id.clone() else {
                 return vec![];
             };
+            if let Some(ref mut modal) = agent.extensions_modal {
+                modal.active_mutation_tab =
+                    Some(crate::views::extensions_modal::ExtensionsTab::Plugins);
+            }
             vec![Effect::PluginsAction {
                 agent_id: id,
                 session_id,
@@ -940,12 +961,16 @@ fn dispatch_inner(action: Action, app: &mut AppView) -> Vec<Effect> {
             let ActiveView::Agent(id) = app.active_view else {
                 return vec![];
             };
-            let Some(agent) = app.agents.get(&id) else {
+            let Some(agent) = app.agents.get_mut(&id) else {
                 return vec![];
             };
             let Some(session_id) = agent.session.session_id.clone() else {
                 return vec![];
             };
+            if let Some(ref mut modal) = agent.extensions_modal {
+                modal.active_mutation_tab =
+                    Some(crate::views::extensions_modal::ExtensionsTab::Marketplace);
+            }
             vec![Effect::MarketplaceAction {
                 agent_id: id,
                 session_id,
@@ -956,12 +981,16 @@ fn dispatch_inner(action: Action, app: &mut AppView) -> Vec<Effect> {
             let ActiveView::Agent(id) = app.active_view else {
                 return vec![];
             };
-            let Some(agent) = app.agents.get(&id) else {
+            let Some(agent) = app.agents.get_mut(&id) else {
                 return vec![];
             };
             let Some(session_id) = agent.session.session_id.clone() else {
                 return vec![];
             };
+            if let Some(ref mut modal) = agent.extensions_modal {
+                modal.active_mutation_tab =
+                    Some(crate::views::extensions_modal::ExtensionsTab::McpServers);
+            }
             vec![Effect::UpsertMcpServer {
                 agent_id: id,
                 session_id,
@@ -973,12 +1002,16 @@ fn dispatch_inner(action: Action, app: &mut AppView) -> Vec<Effect> {
             let ActiveView::Agent(id) = app.active_view else {
                 return vec![];
             };
-            let Some(agent) = app.agents.get(&id) else {
+            let Some(agent) = app.agents.get_mut(&id) else {
                 return vec![];
             };
             let Some(session_id) = agent.session.session_id.clone() else {
                 return vec![];
             };
+            if let Some(ref mut modal) = agent.extensions_modal {
+                modal.active_mutation_tab =
+                    Some(crate::views::extensions_modal::ExtensionsTab::McpServers);
+            }
             vec![Effect::DeleteMcpServer {
                 agent_id: id,
                 session_id,
@@ -1017,12 +1050,16 @@ fn dispatch_inner(action: Action, app: &mut AppView) -> Vec<Effect> {
             let ActiveView::Agent(id) = app.active_view else {
                 return vec![];
             };
-            let Some(agent) = app.agents.get(&id) else {
+            let Some(agent) = app.agents.get_mut(&id) else {
                 return vec![];
             };
             let Some(session_id) = agent.session.session_id.clone() else {
                 return vec![];
             };
+            if let Some(ref mut modal) = agent.extensions_modal {
+                modal.active_mutation_tab =
+                    Some(crate::views::extensions_modal::ExtensionsTab::McpServers);
+            }
             vec![Effect::ToggleMcpServer {
                 agent_id: id,
                 session_id,
@@ -1038,12 +1075,16 @@ fn dispatch_inner(action: Action, app: &mut AppView) -> Vec<Effect> {
             let ActiveView::Agent(id) = app.active_view else {
                 return vec![];
             };
-            let Some(agent) = app.agents.get(&id) else {
+            let Some(agent) = app.agents.get_mut(&id) else {
                 return vec![];
             };
             let Some(session_id) = agent.session.session_id.clone() else {
                 return vec![];
             };
+            if let Some(ref mut modal) = agent.extensions_modal {
+                modal.active_mutation_tab =
+                    Some(crate::views::extensions_modal::ExtensionsTab::McpServers);
+            }
             vec![Effect::ToggleMcpTool {
                 agent_id: id,
                 session_id,
@@ -1979,6 +2020,7 @@ pub(super) fn dispatch_action_result(
     match result {
         Err(e) => {
             if let Some(ref mut modal) = agent.extensions_modal {
+                modal.active_mutation_tab = None;
                 modal.pending_action = None;
                 modal.pending_entry_index = None;
                 modal.modal_message = Some(crate::views::extensions_modal::ModalMessage::Error(e));
@@ -2002,6 +2044,7 @@ pub(super) fn dispatch_action_result(
                                     crate::views::extensions_modal::RESULT_NOTICE_TICKS,
                             });
                     }
+                    modal.active_mutation_tab = None;
                     modal.pending_action = None;
                     modal.pending_entry_index = None;
                 }
@@ -2013,13 +2056,21 @@ pub(super) fn dispatch_action_result(
                             action: xai_hooks_plugins_types::PluginsAction::Reload,
                         });
                     } else if let Some(modal) = agent.extensions_modal.as_mut() {
+                        let modal_generation = modal.modal_generation;
+                        super::transcript::record_extensions_modal_generation(
+                            agent_id,
+                            &session_id,
+                            modal_generation,
+                        );
                         effects.push(Effect::FetchHooksList {
                             agent_id,
                             session_id: session_id.clone(),
+                            modal_generation,
                         });
                         effects.push(Effect::FetchPluginsList {
                             agent_id,
                             session_id: session_id.clone(),
+                            modal_generation,
                         });
                         crate::app::dispatch::transcript::push_marketplace_fetch(
                             modal,
@@ -2080,6 +2131,7 @@ pub(super) fn dispatch_action_result(
                     None
                 };
                 if let Some(ref mut modal) = agent.extensions_modal {
+                    modal.active_mutation_tab = None;
                     modal.pending_action = None;
                     modal.pending_entry_index = None;
                     modal.modal_message = Some(

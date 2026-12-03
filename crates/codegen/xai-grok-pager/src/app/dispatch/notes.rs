@@ -651,6 +651,21 @@ fn extract_session_context(agent: &AgentView) -> String {
     parts.join("\n")
 }
 
+/// Active fullscreen `/btw` request per `(view_instance_id, session_id)`.
+///
+/// Keyed by `QueuePane::view_instance_id()` so distinct `AgentView` instances
+/// (including parallel unit tests sharing `AgentId(0)`) never collide.
+static ACTIVE_FULLSCREEN_BTW_REQUEST: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<(u64, String), uuid::Uuid>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+fn fullscreen_btw_key(
+    agent: &crate::app::agent_view::AgentView,
+    session_id: &agent_client_protocol::SessionId,
+) -> (u64, String) {
+    (agent.queue.view_instance_id(), session_id.0.to_string())
+}
+
 /// Send a /btw side question. Bypasses the prompt queue — works even while
 /// the agent is mid-turn. Fires an ACP ext method and shows a loading overlay.
 pub(super) fn dispatch_send_btw(app: &mut AppView, question: String) -> Vec<Effect> {
@@ -659,7 +674,7 @@ pub(super) fn dispatch_send_btw(app: &mut AppView, question: String) -> Vec<Effe
     };
     let minimal = app.screen_mode.is_minimal();
     let reconnect_pending = app.reconnect_pending;
-    let (session_id, minimal_request_id) = {
+    let (session_id, minimal_request_id, fullscreen_request_id) = {
         let Some(agent) = app.agents.get_mut(&id) else {
             return vec![];
         };
@@ -700,20 +715,28 @@ pub(super) fn dispatch_send_btw(app: &mut AppView, question: String) -> Vec<Effe
         // Composer clearing belongs to the submit funnel: `dispatch_send_prompt_inner` clears it
         // when `consume_input` is set, so draft-preserving callers (palette, edited
         // queue row) keep theirs.
-        let minimal_request_id = if minimal {
-            Some(crate::minimal_api::start_minimal_btw(
-                agent,
-                question.clone(),
-            ))
+        let (minimal_request_id, fullscreen_request_id) = if minimal {
+            (
+                Some(crate::minimal_api::start_minimal_btw(
+                    agent,
+                    question.clone(),
+                )),
+                None,
+            )
         } else {
+            let req_id = uuid::Uuid::new_v4();
+            ACTIVE_FULLSCREEN_BTW_REQUEST
+                .lock()
+                .expect("fullscreen btw registry")
+                .insert(fullscreen_btw_key(agent, &session_id), req_id);
             agent.btw_state = Some(crate::views::btw_overlay::BtwOverlayState::Loading {
                 question: question.clone(),
             });
             // Prompt keeps focus while the answer is in flight (panel focuses on Done).
             agent.btw_focused = false;
-            None
+            (None, Some(req_id))
         };
-        (session_id, minimal_request_id)
+        (session_id, minimal_request_id, fullscreen_request_id)
     };
 
     vec![Effect::SendBtw {
@@ -721,6 +744,7 @@ pub(super) fn dispatch_send_btw(app: &mut AppView, question: String) -> Vec<Effe
         session_id,
         question,
         minimal_request_id,
+        fullscreen_request_id,
     }]
 }
 
@@ -864,6 +888,7 @@ pub(super) fn handle_btw_response(
     agent_id: AgentId,
     result: Result<String, String>,
     minimal_request_id: Option<uuid::Uuid>,
+    fullscreen_request_id: Option<uuid::Uuid>,
     skipped_image_numbers: &[usize],
 ) -> Vec<Effect> {
     if let Some(agent) = app.agents.get_mut(&agent_id) {
@@ -876,13 +901,33 @@ pub(super) fn handle_btw_response(
             }
             return vec![];
         }
+        // Fullscreen `/btw`: a dismissed overlay (`None`) or already-finished
+        // overlay (`Done`/`Error`) must never be resurrected by a late callback.
+        let Some(BtwOverlayState::Loading { question }) = agent.btw_state.as_ref() else {
+            return vec![];
+        };
+        let question = question.clone();
+        if let Some(session_id) = agent.session.session_id.as_ref() {
+            let key = fullscreen_btw_key(agent, session_id);
+            let mut active = ACTIVE_FULLSCREEN_BTW_REQUEST
+                .lock()
+                .expect("fullscreen btw registry");
+            if let Some(req_id) = fullscreen_request_id {
+                if active.get(&key).copied() != Some(req_id) {
+                    // Superseded by a newer `/btw` request: drop without
+                    // disturbing the active loading overlay or its token.
+                    return vec![];
+                }
+                active.remove(&key);
+            } else {
+                active.remove(&key);
+            }
+        } else if fullscreen_request_id.is_some() {
+            return vec![];
+        }
         // Cap drops and read failures are disjoint sets; the flush shows them as one message.
         app.pending_image_notices
             .extend(agent.skipped_image_send_notice(skipped_image_numbers));
-        let question = match &agent.btw_state {
-            Some(BtwOverlayState::Loading { question }) => question.clone(),
-            _ => String::new(),
-        };
         match result {
             Ok(response) => {
                 // Answer arrived: show it (until Esc) and focus the panel

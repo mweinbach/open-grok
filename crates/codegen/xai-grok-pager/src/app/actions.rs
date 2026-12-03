@@ -2453,11 +2453,15 @@ pub enum Effect {
     FetchHooksList {
         agent_id: AgentId,
         session_id: acp::SessionId,
+        /// Owning `ExtensionsModalState::modal_generation` (`0` = untagged).
+        modal_generation: u64,
     },
     /// Fetch plugins list from the shell (x.ai/plugins/list).
     FetchPluginsList {
         agent_id: AgentId,
         session_id: acp::SessionId,
+        /// Owning `ExtensionsModalState::modal_generation` (`0` = untagged).
+        modal_generation: u64,
     },
     /// Fetch the `/memory` modal contents (x.ai/memory/list).
     FetchMemoryList {
@@ -2503,6 +2507,8 @@ pub enum Effect {
     FetchMarketplaceList {
         agent_id: AgentId,
         session_id: acp::SessionId,
+        /// Owning `ExtensionsModalState::modal_generation` (`0` = untagged).
+        modal_generation: u64,
     },
     /// Background check and auto-update for marketplace plugins on session start.
     CheckMarketplaceUpdates {
@@ -2690,6 +2696,9 @@ pub enum Effect {
         question: String,
         /// Correlates minimal responses; fullscreen leaves this unset.
         minimal_request_id: Option<uuid::Uuid>,
+        /// Correlates fullscreen responses so dismissed/superseded `/btw`
+        /// requests never resurrect the overlay or misattribute answers.
+        fullscreen_request_id: Option<uuid::Uuid>,
     },
     /// Request a session recap via the x.ai/recap ext method. Fire-and-forget:
     /// the recap arrives later as a `SessionRecap` notification.
@@ -2868,16 +2877,22 @@ pub enum Effect {
     FetchRewindPoints {
         agent_id: AgentId,
         session_id: acp::SessionId,
+        /// Monotonic rewind request token (`0` = legacy untagged test).
+        request_id: u64,
     },
     /// Await cancellation before requesting the rewind points.
     CancelTurnThenFetchRewindPoints {
         agent_id: AgentId,
         session_id: acp::SessionId,
+        /// Monotonic rewind request token (`0` = legacy untagged test).
+        request_id: u64,
     },
     RewindExecute {
         agent_id: AgentId,
         session_id: acp::SessionId,
         target_prompt_index: usize,
+        /// Monotonic rewind request token (`0` = legacy untagged test).
+        request_id: u64,
     },
     /// Fetch billing/credit usage from the agent's `x.ai/billing` extension.
     /// When `silent` is true the result updates `credit_balance` without
@@ -3713,6 +3728,8 @@ pub enum TaskResult {
     /// MCP server list fetched from shell.
     McpsListLoaded {
         agent_id: AgentId,
+        /// Owning `ExtensionsModalState::modal_generation` (`0` = untagged).
+        modal_generation: u64,
         result: Result<Vec<crate::views::mcps_modal::McpServerInfo>, String>,
     },
     /// MCP auth trigger completed.
@@ -3729,11 +3746,15 @@ pub enum TaskResult {
     /// Hooks list fetched from shell.
     HooksListLoaded {
         agent_id: AgentId,
+        /// Owning `ExtensionsModalState::modal_generation` (`0` = untagged).
+        modal_generation: u64,
         result: Result<xai_hooks_plugins_types::HooksListResponse, String>,
     },
     /// Plugins list fetched from shell.
     PluginsListLoaded {
         agent_id: AgentId,
+        /// Owning `ExtensionsModalState::modal_generation` (`0` = untagged).
+        modal_generation: u64,
         result: Result<xai_hooks_plugins_types::PluginsListResponse, String>,
     },
     /// Memory listing fetched for the `/memory` modal.
@@ -3775,6 +3796,8 @@ pub enum TaskResult {
     /// Marketplace list loaded.
     MarketplaceListLoaded {
         agent_id: AgentId,
+        /// Owning `ExtensionsModalState::modal_generation` (`0` = untagged).
+        modal_generation: u64,
         result: Result<xai_hooks_plugins_types::MarketplaceListResponse, String>,
     },
     /// Official-marketplace CTA catalog loaded into agent-level state.
@@ -4044,6 +4067,8 @@ pub enum TaskResult {
         result: Result<String, String>,
         /// Correlates minimal responses; fullscreen leaves this unset.
         minimal_request_id: Option<uuid::Uuid>,
+        /// Correlates fullscreen responses; minimal leaves this unset.
+        fullscreen_request_id: Option<uuid::Uuid>,
         /// Attachments whose bytes could not be loaded; reported by display number.
         skipped_image_numbers: Vec<usize>,
     },
@@ -4186,18 +4211,26 @@ pub enum TaskResult {
     },
     RewindPointsLoaded {
         agent_id: AgentId,
+        /// Echo of [`Effect::FetchRewindPoints::request_id`] (`0` = untagged).
+        request_id: u64,
         points: Vec<crate::views::rewind::RewindPointInfo>,
     },
     RewindPointsFailed {
         agent_id: AgentId,
+        /// Echo of [`Effect::FetchRewindPoints::request_id`] (`0` = untagged).
+        request_id: u64,
         error: String,
     },
     RewindExecuteComplete {
         agent_id: AgentId,
+        /// Echo of [`Effect::RewindExecute::request_id`] (`0` = untagged).
+        request_id: u64,
         response: crate::views::rewind::RewindResponse,
     },
     RewindExecuteFailed {
         agent_id: AgentId,
+        /// Echo of [`Effect::RewindExecute::request_id`] (`0` = untagged).
+        request_id: u64,
         error: String,
     },
     /// Billing data fetched from the agent.

@@ -983,6 +983,11 @@ pub(super) fn handle_mcp_auth_trigger_done(
         return vec![];
     };
     if let Some(ref mut modal) = agent.extensions_modal {
+        if modal.active_mutation_tab
+            == Some(crate::views::extensions_modal::ExtensionsTab::McpServers)
+        {
+            modal.active_mutation_tab = None;
+        }
         modal.pending_action = None;
         modal.pending_entry_index = None;
         match result {
@@ -1054,6 +1059,11 @@ pub(super) fn handle_mcp_setup_submit_done(
     };
     if let Some(ref mut modal) = agent.extensions_modal {
         if let Err(error) = result {
+            if modal.active_mutation_tab
+                == Some(crate::views::extensions_modal::ExtensionsTab::McpServers)
+            {
+                modal.active_mutation_tab = None;
+            }
             modal.pending_action = None;
             modal.pending_entry_index = None;
             modal.modal_message = Some(crate::views::extensions_modal::ModalMessage::Error(
@@ -1061,11 +1071,13 @@ pub(super) fn handle_mcp_setup_submit_done(
             ));
             return vec![];
         }
+        modal.active_mutation_tab = Some(crate::views::extensions_modal::ExtensionsTab::McpServers);
         modal.pending_action = Some(format!("Authenticating {server_name}..."));
         modal.pending_entry_index = None;
     }
     let Some(session_id) = agent.session.session_id.clone() else {
         if let Some(ref mut modal) = agent.extensions_modal {
+            modal.active_mutation_tab = None;
             modal.pending_action = None;
             modal.modal_message = Some(crate::views::extensions_modal::ModalMessage::Error(
                 format!("{server_name}: no active session for authentication"),

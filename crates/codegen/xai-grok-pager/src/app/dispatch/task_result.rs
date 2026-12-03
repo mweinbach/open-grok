@@ -24,7 +24,8 @@ use super::prompt::{
 };
 use super::queue::push_and_page_flip;
 use super::rewind::{
-    dispatch_rewind_success, handle_rewind_execute_failed, handle_rewind_points_loaded,
+    dispatch_rewind_success, handle_rewind_execute_failed, handle_rewind_points_failed,
+    handle_rewind_points_loaded,
 };
 use super::router::{dispatch, dispatch_action_result};
 use super::session::foreign::{
@@ -5298,17 +5299,27 @@ pub(super) fn dispatch_task_result(result: TaskResult, app: &mut AppView) -> Vec
         } => handle_auth_url_ready(app, request_seq, auth_url, external, mode),
         TaskResult::AuthCodeSubmitted { .. } => vec![],
         TaskResult::AuthCancelComplete => vec![],
-        TaskResult::McpsListLoaded { agent_id, result } => {
-            use crate::views::extensions_modal::TabDataState;
+        TaskResult::McpsListLoaded {
+            agent_id,
+            modal_generation,
+            result,
+        } => {
+            use crate::views::extensions_modal::{ExtensionsTab, TabDataState};
             if let Some(agent) = app.agents.get_mut(&agent_id)
                 && let Some(ref mut modal) = agent.extensions_modal
+                && modal.matches_generation(modal_generation)
             {
-                modal.pending_action = None;
-                modal.pending_entry_index = None;
                 modal.mcps_data = match result {
                     Ok(response) => TabDataState::Loaded(response),
                     Err(e) => TabDataState::Error(e),
                 };
+                if modal.active_tab == ExtensionsTab::McpServers
+                    && modal.active_mutation_tab.is_none()
+                    && (modal.mcps_awaiting_refresh || modal.pending_action.is_some())
+                {
+                    modal.mcps_awaiting_refresh = false;
+                    modal.clear_pending_action_for_tab(ExtensionsTab::McpServers);
+                }
             }
             vec![]
         }
@@ -5322,12 +5333,16 @@ pub(super) fn dispatch_task_result(result: TaskResult, app: &mut AppView) -> Vec
             server_name,
             result,
         } => handle_mcp_setup_submit_done(app, agent_id, server_name, result),
-        TaskResult::HooksListLoaded { agent_id, result } => {
-            handle_hooks_list_loaded(app, agent_id, result)
-        }
-        TaskResult::PluginsListLoaded { agent_id, result } => {
-            handle_plugins_list_loaded(app, agent_id, result)
-        }
+        TaskResult::HooksListLoaded {
+            agent_id,
+            modal_generation,
+            result,
+        } => handle_hooks_list_loaded(app, agent_id, modal_generation, result),
+        TaskResult::PluginsListLoaded {
+            agent_id,
+            modal_generation,
+            result,
+        } => handle_plugins_list_loaded(app, agent_id, modal_generation, result),
         TaskResult::MemoryListLoaded { agent_id, result } => {
             if let Some(agent) = app.agents.get_mut(&agent_id) {
                 match result {
@@ -5421,9 +5436,11 @@ pub(super) fn dispatch_task_result(result: TaskResult, app: &mut AppView) -> Vec
         TaskResult::MarketplaceUpdatesAvailable { agent_id, updates } => {
             handle_marketplace_updates_available(app, agent_id, updates)
         }
-        TaskResult::MarketplaceListLoaded { agent_id, result } => {
-            handle_marketplace_list_loaded(app, agent_id, result)
-        }
+        TaskResult::MarketplaceListLoaded {
+            agent_id,
+            modal_generation,
+            result,
+        } => handle_marketplace_list_loaded(app, agent_id, modal_generation, result),
         TaskResult::PluginCtaCatalogLoaded { agent_id, result } => {
             handle_plugin_cta_catalog_loaded(app, agent_id, result)
         }
@@ -5438,8 +5455,9 @@ pub(super) fn dispatch_task_result(result: TaskResult, app: &mut AppView) -> Vec
                 && let Some(ref mut modal) = agent.extensions_modal
                 && modal.show_skills_listing(fetch, result)
             {
-                modal.pending_action = None;
-                modal.pending_entry_index = None;
+                modal.clear_pending_action_for_tab(
+                    crate::views::extensions_modal::ExtensionsTab::Skills,
+                );
             }
             vec![]
         }
@@ -6137,12 +6155,14 @@ pub(super) fn dispatch_task_result(result: TaskResult, app: &mut AppView) -> Vec
             agent_id,
             result,
             minimal_request_id,
+            fullscreen_request_id,
             skipped_image_numbers,
         } => handle_btw_response(
             app,
             agent_id,
             result,
             minimal_request_id,
+            fullscreen_request_id,
             &skipped_image_numbers,
         ),
         TaskResult::InterjectQueued { .. } => vec![],
@@ -6650,23 +6670,26 @@ pub(super) fn dispatch_task_result(result: TaskResult, app: &mut AppView) -> Vec
             },
             results,
         ),
-        TaskResult::RewindPointsLoaded { agent_id, points } => {
-            handle_rewind_points_loaded(app, agent_id, points)
-        }
-        TaskResult::RewindPointsFailed { agent_id, error } => {
-            let Some(agent) = app.agents.get_mut(&agent_id) else {
-                return vec![];
-            };
-            agent.rewind_state = None;
-            app.show_toast(&format!("Undo failed: {error}"));
-            vec![]
-        }
-        TaskResult::RewindExecuteComplete { agent_id, response } => {
-            dispatch_rewind_success(app, agent_id, response)
-        }
-        TaskResult::RewindExecuteFailed { agent_id, error } => {
-            handle_rewind_execute_failed(app, agent_id, error)
-        }
+        TaskResult::RewindPointsLoaded {
+            agent_id,
+            request_id,
+            points,
+        } => handle_rewind_points_loaded(app, agent_id, request_id, points),
+        TaskResult::RewindPointsFailed {
+            agent_id,
+            request_id,
+            error,
+        } => handle_rewind_points_failed(app, agent_id, request_id, error),
+        TaskResult::RewindExecuteComplete {
+            agent_id,
+            request_id,
+            response,
+        } => dispatch_rewind_success(app, agent_id, request_id, response),
+        TaskResult::RewindExecuteFailed {
+            agent_id,
+            request_id,
+            error,
+        } => handle_rewind_execute_failed(app, agent_id, request_id, error),
         TaskResult::SuggestionDebounceExpired {
             agent_id,
             generation,

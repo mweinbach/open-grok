@@ -506,6 +506,10 @@ pub struct QueuePane {
     /// Content area from the last `render`, used to hit-test which row the
     /// mouse is over (for `hovered_row_id`).
     last_inner: Option<Rect>,
+    /// Process-unique monotonic ID for the owning `AgentView` instance.
+    /// Used by modal/request generation registries so parallel tests and
+    /// distinct views with the same `AgentId` / `SessionId` never collide.
+    view_instance_id: u64,
 }
 
 impl Default for QueuePane {
@@ -517,6 +521,9 @@ impl Default for QueuePane {
 impl QueuePane {
     /// Create a new empty queue pane.
     pub fn new() -> Self {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT_VIEW_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
+        let view_instance_id = NEXT_VIEW_INSTANCE_ID.fetch_add(1, Ordering::Relaxed);
         let config = ListPaneConfig {
             follow_enabled: false,
             wrap_toggle_enabled: false,
@@ -541,7 +548,13 @@ impl QueuePane {
             edit_button: RowActionButton::default(),
             hovered_row_id: None,
             last_inner: None,
+            view_instance_id,
         }
+    }
+
+    /// Process-unique monotonic identifier for the owning `AgentView`.
+    pub(crate) fn view_instance_id(&self) -> u64 {
+        self.view_instance_id
     }
 
     // -- Data management -----------------------------------------------------

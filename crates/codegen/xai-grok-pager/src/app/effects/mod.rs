@@ -5923,6 +5923,11 @@ pub(crate) fn execute(
         }
         Effect::FetchMcpsList { agent_id, session_id, cache } => {
             let tx = acp_tx.clone();
+            let modal_generation =
+                crate::app::dispatch::active_extensions_modal_generation(
+                    agent_id,
+                    &session_id,
+                );
             tasks
                 .spawn(async move {
                     let params = serde_json::json!({
@@ -5960,6 +5965,7 @@ pub(crate) fn execute(
                     };
                     TaskResult::McpsListLoaded {
                         agent_id,
+                        modal_generation,
                         result,
                     }
                 });
@@ -6078,7 +6084,11 @@ pub(crate) fn execute(
                     }
                 });
         }
-        Effect::FetchHooksList { agent_id, session_id } => {
+        Effect::FetchHooksList {
+            agent_id,
+            session_id,
+            modal_generation,
+        } => {
             let tx = acp_tx.clone();
             tasks
                 .spawn(async move {
@@ -6111,11 +6121,16 @@ pub(crate) fn execute(
                     };
                     TaskResult::HooksListLoaded {
                         agent_id,
+                        modal_generation,
                         result,
                     }
                 });
         }
-        Effect::FetchPluginsList { agent_id, session_id } => {
+        Effect::FetchPluginsList {
+            agent_id,
+            session_id,
+            modal_generation,
+        } => {
             let tx = acp_tx.clone();
             tasks
                 .spawn(async move {
@@ -6148,6 +6163,7 @@ pub(crate) fn execute(
                     };
                     TaskResult::PluginsListLoaded {
                         agent_id,
+                        modal_generation,
                         result,
                     }
                 });
@@ -6236,7 +6252,11 @@ pub(crate) fn execute(
                     }
                 });
         }
-        Effect::FetchMarketplaceList { agent_id, session_id } => {
+        Effect::FetchMarketplaceList {
+            agent_id,
+            session_id,
+            modal_generation,
+        } => {
             let tx = acp_tx.clone();
             tasks
                 .spawn(async move {
@@ -6273,6 +6293,7 @@ pub(crate) fn execute(
                     };
                     TaskResult::MarketplaceListLoaded {
                         agent_id,
+                        modal_generation,
                         result,
                     }
                 });
@@ -7811,7 +7832,13 @@ pub(crate) fn execute(
                     }
                 });
         }
-        Effect::SendBtw { agent_id, session_id, question, minimal_request_id } => {
+        Effect::SendBtw {
+            agent_id,
+            session_id,
+            question,
+            minimal_request_id,
+            fullscreen_request_id,
+        } => {
             let tx = acp_tx.clone();
             tasks
                 .spawn(async move {
@@ -7842,6 +7869,7 @@ pub(crate) fn execute(
                                 agent_id,
                                 result: Ok(answer),
                                 minimal_request_id,
+                                fullscreen_request_id,
                                 skipped_image_numbers: Vec::new(),
                             }
                         }
@@ -7852,6 +7880,7 @@ pub(crate) fn execute(
                                     sanitize_user_error(&format!("side question failed: {e}")),
                                 ),
                                 minimal_request_id,
+                                fullscreen_request_id,
                                 skipped_image_numbers: Vec::new(),
                             }
                         }
@@ -8128,15 +8157,32 @@ pub(crate) fn execute(
                     }
                 });
         }
-        Effect::FetchRewindPoints { agent_id, session_id } => {
+        Effect::FetchRewindPoints {
+            agent_id,
+            session_id,
+            request_id,
+        } => {
             let tx = acp_tx.clone();
-            tasks.spawn(async move { rewind_order::fetch(&tx, agent_id, session_id).await });
+            tasks.spawn(async move {
+                rewind_order::fetch(&tx, agent_id, session_id, request_id).await
+            });
         }
-        Effect::CancelTurnThenFetchRewindPoints { agent_id, session_id } => {
+        Effect::CancelTurnThenFetchRewindPoints {
+            agent_id,
+            session_id,
+            request_id,
+        } => {
             let tx = acp_tx.clone();
-            tasks.spawn(async move { rewind_order::cancel_then_fetch(&tx, agent_id, session_id).await });
+            tasks.spawn(async move {
+                rewind_order::cancel_then_fetch(&tx, agent_id, session_id, request_id).await
+            });
         }
-        Effect::RewindExecute { agent_id, session_id, target_prompt_index } => {
+        Effect::RewindExecute {
+            agent_id,
+            session_id,
+            target_prompt_index,
+            request_id,
+        } => {
             let tx = acp_tx.clone();
             tasks
                 .spawn(async move {
@@ -8167,12 +8213,14 @@ pub(crate) fn execute(
                                 Ok(r) => {
                                     TaskResult::RewindExecuteComplete {
                                         agent_id,
+                                        request_id,
                                         response: r,
                                     }
                                 }
                                 Err(e) => {
                                     TaskResult::RewindExecuteFailed {
                                         agent_id,
+                                        request_id,
                                         error: format!("invalid response: {e}"),
                                     }
                                 }
@@ -8181,6 +8229,7 @@ pub(crate) fn execute(
                         Err(e) => {
                             TaskResult::RewindExecuteFailed {
                                 agent_id,
+                                request_id,
                                 error: sanitize_user_error(&e.to_string()),
                             }
                         }

@@ -637,6 +637,7 @@ fn marketplace_fetch_coalesces_while_inflight() {
     let effects = dispatch(
         Action::TaskComplete(TaskResult::MarketplaceListLoaded {
             agent_id: id,
+            modal_generation: 0,
             result: Ok(empty_marketplace_response()),
         }),
         &mut app,
@@ -647,6 +648,7 @@ fn marketplace_fetch_coalesces_while_inflight() {
     let effects = dispatch(
         Action::TaskComplete(TaskResult::MarketplaceListLoaded {
             agent_id: id,
+            modal_generation: 0,
             result: Ok(empty_marketplace_response()),
         }),
         &mut app,
@@ -670,6 +672,7 @@ fn marketplace_fetch_fires_immediately_when_idle() {
     dispatch(
         Action::TaskComplete(TaskResult::MarketplaceListLoaded {
             agent_id: id,
+            modal_generation: 0,
             result: Ok(empty_marketplace_response()),
         }),
         &mut app,

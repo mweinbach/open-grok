@@ -28,6 +28,7 @@ pub(super) async fn cancel_then_fetch(
     tx: &AcpAgentTx,
     agent_id: AgentId,
     session_id: acp::SessionId,
+    request_id: u64,
 ) -> TaskResult {
     let meta = serde_json::json!({"cancelSubagents": true})
         .as_object()
@@ -36,16 +37,18 @@ pub(super) async fn cancel_then_fetch(
     if let Err(error) = acp_send(request, tx).await {
         return TaskResult::RewindPointsFailed {
             agent_id,
+            request_id,
             error: super::sanitize_user_error(&error.to_string()),
         };
     }
-    fetch(tx, agent_id, session_id).await
+    fetch(tx, agent_id, session_id, request_id).await
 }
 
 pub(super) async fn fetch(
     tx: &AcpAgentTx,
     agent_id: AgentId,
     session_id: acp::SessionId,
+    request_id: u64,
 ) -> TaskResult {
     let request = acp::ExtRequest::new(
         "x.ai/rewind/points",
@@ -68,13 +71,19 @@ pub(super) async fn fetch(
             match result {
                 Ok(points) => TaskResult::RewindPointsLoaded {
                     agent_id,
+                    request_id,
                     points: points.rewind_points,
                 },
-                Err(error) => TaskResult::RewindPointsFailed { agent_id, error },
+                Err(error) => TaskResult::RewindPointsFailed {
+                    agent_id,
+                    request_id,
+                    error,
+                },
             }
         }
         Err(error) => TaskResult::RewindPointsFailed {
             agent_id,
+            request_id,
             error: super::sanitize_user_error(&error.to_string()),
         },
     }
@@ -103,7 +112,7 @@ mod tests {
     async fn rewind_points_wait_for_cancel_acknowledgement() {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let task = tokio::spawn(async move {
-            cancel_then_fetch(&tx, AgentId(0), acp::SessionId::new("sess-1")).await
+            cancel_then_fetch(&tx, AgentId(0), acp::SessionId::new("sess-1"), 7).await
         });
         let Some(AcpAgentMessage::Cancel(cancel)) = rx.recv().await else {
             panic!("cancel must be first")
@@ -133,7 +142,7 @@ mod tests {
     async fn rewind_does_not_fetch_after_cancel_fails() {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let task = tokio::spawn(async move {
-            cancel_then_fetch(&tx, AgentId(0), acp::SessionId::new("sess-1")).await
+            cancel_then_fetch(&tx, AgentId(0), acp::SessionId::new("sess-1"), 7).await
         });
         let Some(AcpAgentMessage::Cancel(cancel)) = rx.recv().await else {
             panic!("expected cancel")

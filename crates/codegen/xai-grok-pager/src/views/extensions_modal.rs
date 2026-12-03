@@ -1745,6 +1745,17 @@ pub struct ExtensionsModalState {
     /// shortcuts, popup area). Replaces the former `last_popup_area`,
     /// `tab_areas`, `close_button_area`, `close_hovered` fields.
     pub window: ModalWindowState,
+    /// Monotonic process-wide modal instance generation (`>= 1`).
+    /// Never resets to `0` across close/reopen so stale async tab loads from a
+    /// previous modal instance are dropped instead of mutating a reopened modal.
+    pub modal_generation: u64,
+    /// Which tab currently has an in-flight mutation RPC (e.g. `McpToggle`,
+    /// `PluginsAction`, `HooksAction`, `MarketplaceAction`). While set,
+    /// parallel tab list loads must not clear `pending_action`.
+    pub active_mutation_tab: Option<ExtensionsTab>,
+    /// True after `McpToggleDone(Ok)` emits a post-toggle `FetchMcpsList` and
+    /// before that refresh lands, so only that refresh clears `pending_action`.
+    pub mcps_awaiting_refresh: bool,
     /// Currently active tab (source of truth).
     ///
     /// `window.active_tab` (a `usize` index) is derived from this in the
@@ -1869,8 +1880,14 @@ impl Default for ExtensionsModalState {
 impl ExtensionsModalState {
     /// Create a new modal state with the given initial tab.
     pub fn new(tab: ExtensionsTab) -> Self {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT_EXTENSIONS_MODAL_GENERATION: AtomicU64 = AtomicU64::new(1);
+        let modal_generation = NEXT_EXTENSIONS_MODAL_GENERATION.fetch_add(1, Ordering::Relaxed);
         Self {
             window: ModalWindowState::with_tabs(ExtensionsTab::ALL.len()),
+            modal_generation,
+            active_mutation_tab: None,
+            mcps_awaiting_refresh: false,
             active_tab: tab,
             session_team_id: None,
             hooks_data: TabDataState::Loading,
@@ -1945,6 +1962,21 @@ impl ExtensionsModalState {
         false
     }
 
+    /// Whether an async response tagged with `modal_generation` belongs to this
+    /// modal instance (`0` is reserved for legacy untagged test fixtures).
+    pub fn matches_generation(&self, modal_generation: u64) -> bool {
+        modal_generation == 0 || modal_generation == self.modal_generation
+    }
+
+    /// Clear `pending_action` / `pending_entry_index` only when the completing
+    /// tab currently owns the modal and no mutation RPC is still in flight.
+    pub fn clear_pending_action_for_tab(&mut self, tab: ExtensionsTab) {
+        if self.active_tab == tab && self.active_mutation_tab.is_none() {
+            self.pending_action = None;
+            self.pending_entry_index = None;
+        }
+    }
+
     /// Switch to a different tab and reset the per-tab transient UI state.
     ///
     /// Anything tied to the previous tab's data indices or modal flow
@@ -1961,6 +1993,8 @@ impl ExtensionsModalState {
         self.modal_message = None;
         self.pending_action = None;
         self.pending_entry_index = None;
+        self.active_mutation_tab = None;
+        self.mcps_awaiting_refresh = false;
         self.result_notice = None;
         // Reset picker selection/scroll/expansion for the new tab.
         // (Note: tabs_focused is *not* cleared here — it is orthogonal focus

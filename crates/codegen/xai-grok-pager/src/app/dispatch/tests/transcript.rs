@@ -265,6 +265,7 @@ fn deliver_plugins_list(app: &mut AppView, id: AgentId) {
     dispatch(
         Action::TaskComplete(TaskResult::PluginsListLoaded {
             agent_id: id,
+            modal_generation: 0,
             result: Ok(plugins_list_response()),
         }),
         app,
@@ -374,4 +375,183 @@ fn open_block_viewer_skips_image_viewer_when_no_graphics() {
         agent.image_viewer.is_none(),
         "image_viewer modal should not open on terminals without a graphics protocol"
     );
+}
+
+#[test]
+fn extensions_modal_parallel_tab_loads_preserve_mcp_pending_action_and_reject_stale_generation() {
+    use crate::views::extensions_modal::{ExtensionsTab, TabDataState};
+
+    let mut app = test_app_with_agent();
+    let id = AgentId(0);
+
+    // 1. Open ExtensionsModal on MCP Servers tab; capture generation 1.
+    let effects1 = dispatch(
+        Action::OpenExtensionsModal {
+            tab: ExtensionsTab::McpServers,
+            trigger: xai_grok_telemetry::events::ExtensionsModalTrigger::SlashCommand,
+        },
+        &mut app,
+    );
+    let gen1 = app.agents[&id]
+        .extensions_modal
+        .as_ref()
+        .unwrap()
+        .modal_generation;
+    assert!(gen1 > 0);
+    assert!(effects1.iter().any(|e| matches!(
+        e,
+        Effect::FetchPluginsList {
+            modal_generation,
+            ..
+        } if *modal_generation == gen1
+    )));
+    assert!(effects1.iter().any(|e| matches!(
+        e,
+        Effect::FetchMarketplaceList {
+            modal_generation,
+            ..
+        } if *modal_generation == gen1
+    )));
+
+    // 2. User starts toggling an MCP server while initial parallel tab fetches are still in flight.
+    {
+        let modal = app
+            .agents
+            .get_mut(&id)
+            .unwrap()
+            .extensions_modal
+            .as_mut()
+            .unwrap();
+        modal.pending_action = Some("toggling...".into());
+        modal.pending_entry_index = Some(0);
+    }
+    dispatch(
+        Action::ToggleMcpServer {
+            server_name: "demo".into(),
+            enabled: false,
+        },
+        &mut app,
+    );
+
+    // 3. Parallel PluginsListLoaded and MarketplaceListLoaded arrive: they must populate
+    // their own tab data WITHOUT clearing the active MCP pending_action lock.
+    dispatch(
+        Action::TaskComplete(TaskResult::PluginsListLoaded {
+            agent_id: id,
+            modal_generation: gen1,
+            result: Ok(plugins_list_response()),
+        }),
+        &mut app,
+    );
+    dispatch(
+        Action::TaskComplete(TaskResult::MarketplaceListLoaded {
+            agent_id: id,
+            modal_generation: gen1,
+            result: Ok(xai_hooks_plugins_types::MarketplaceListResponse { sources: vec![] }),
+        }),
+        &mut app,
+    );
+    // Even an earlier MCP list fetch arriving before McpToggleDone must NOT unlock pending_action.
+    dispatch(
+        Action::TaskComplete(TaskResult::McpsListLoaded {
+            agent_id: id,
+            modal_generation: gen1,
+            result: Ok(vec![]),
+        }),
+        &mut app,
+    );
+    {
+        let modal = app.agents[&id].extensions_modal.as_ref().unwrap();
+        assert!(matches!(modal.plugins_data, TabDataState::Loaded(_)));
+        assert!(matches!(modal.marketplace_data, TabDataState::Loaded(_)));
+        assert_eq!(
+            modal.pending_action.as_deref(),
+            Some("toggling..."),
+            "parallel tab loads must never clear an active MCP mutation lock"
+        );
+        assert_eq!(modal.pending_entry_index, Some(0));
+    }
+
+    // 4. Once McpToggleDone(Ok) completes and its post-toggle McpsListLoaded lands, lock clears.
+    let refresh_effects = dispatch(
+        Action::TaskComplete(TaskResult::McpToggleDone {
+            agent_id: id,
+            result: Ok(()),
+        }),
+        &mut app,
+    );
+    assert!(
+        refresh_effects
+            .iter()
+            .any(|e| matches!(e, Effect::FetchMcpsList { cache: false, .. }))
+    );
+    dispatch(
+        Action::TaskComplete(TaskResult::McpsListLoaded {
+            agent_id: id,
+            modal_generation: gen1,
+            result: Ok(vec![]),
+        }),
+        &mut app,
+    );
+    {
+        let modal = app.agents[&id].extensions_modal.as_ref().unwrap();
+        assert!(modal.pending_action.is_none());
+        assert!(modal.pending_entry_index.is_none());
+    }
+
+    // 5. Close and reopen ExtensionsModal -> monotonic gen2 > gen1; stale gen1 callbacks are dropped.
+    app.agents.get_mut(&id).unwrap().extensions_modal = None;
+    dispatch(
+        Action::OpenExtensionsModal {
+            tab: ExtensionsTab::Plugins,
+            trigger: xai_grok_telemetry::events::ExtensionsModalTrigger::SlashCommand,
+        },
+        &mut app,
+    );
+    let gen2 = app.agents[&id]
+        .extensions_modal
+        .as_ref()
+        .unwrap()
+        .modal_generation;
+    assert!(gen2 > gen1, "modal_generation must never reset on reopen");
+
+    dispatch(
+        Action::TaskComplete(TaskResult::PluginsListLoaded {
+            agent_id: id,
+            modal_generation: gen1,
+            result: Ok(plugins_list_response()),
+        }),
+        &mut app,
+    );
+    dispatch(
+        Action::TaskComplete(TaskResult::McpsListLoaded {
+            agent_id: id,
+            modal_generation: gen1,
+            result: Ok(vec![]),
+        }),
+        &mut app,
+    );
+    dispatch(
+        Action::TaskComplete(TaskResult::MarketplaceListLoaded {
+            agent_id: id,
+            modal_generation: gen1,
+            result: Ok(xai_hooks_plugins_types::MarketplaceListResponse { sources: vec![] }),
+        }),
+        &mut app,
+    );
+    {
+        let modal = app.agents[&id].extensions_modal.as_ref().unwrap();
+        assert!(
+            matches!(modal.plugins_data, TabDataState::Loading),
+            "stale gen1 PluginsListLoaded must be rejected by gen2 modal"
+        );
+        assert!(
+            matches!(modal.mcps_data, TabDataState::Loading),
+            "stale gen1 McpsListLoaded must be rejected by gen2 modal"
+        );
+        assert!(
+            matches!(modal.marketplace_data, TabDataState::Loading),
+            "stale gen1 MarketplaceListLoaded must be rejected by gen2 modal"
+        );
+    }
 }

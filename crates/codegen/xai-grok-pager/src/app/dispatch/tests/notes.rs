@@ -419,6 +419,7 @@ fn minimal_btw_response_after_esc_is_ignored() {
             agent_id: id,
             result: Ok("late".into()),
             minimal_request_id: Some(request_id),
+            fullscreen_request_id: None,
         }),
         &mut app,
     );
@@ -456,6 +457,7 @@ fn minimal_done_dismisses_to_exactly_one_btw_block() {
             agent_id: id,
             result: Ok("original answer".into()),
             minimal_request_id: Some(request_id),
+            fullscreen_request_id: None,
         }),
         &mut app,
     );
@@ -496,6 +498,7 @@ fn minimal_btw_requests_stay_independent_across_two_agents() {
             agent_id: first,
             result: Ok("stale first answer".into()),
             minimal_request_id: Some(first_old),
+            fullscreen_request_id: None,
         }),
         &mut app,
     );
@@ -514,6 +517,7 @@ fn minimal_btw_requests_stay_independent_across_two_agents() {
             agent_id: first,
             result: Ok("current first answer".into()),
             minimal_request_id: Some(first_current),
+            fullscreen_request_id: None,
         }),
         &mut app,
     );
@@ -537,6 +541,7 @@ fn minimal_btw_requests_stay_independent_across_two_agents() {
             agent_id: second,
             result: Ok("late second answer".into()),
             minimal_request_id: Some(second_request),
+            fullscreen_request_id: None,
         }),
         &mut app,
     );
@@ -560,6 +565,7 @@ fn minimal_btw_requests_stay_independent_across_two_agents() {
             agent_id: second,
             result: Ok("second reverse answer".into()),
             minimal_request_id: Some(second_request),
+            fullscreen_request_id: None,
         }),
         &mut app,
     );
@@ -569,6 +575,7 @@ fn minimal_btw_requests_stay_independent_across_two_agents() {
             agent_id: first,
             result: Ok("first reverse answer".into()),
             minimal_request_id: Some(first_request),
+            fullscreen_request_id: None,
         }),
         &mut app,
     );
@@ -585,34 +592,111 @@ fn minimal_btw_requests_stay_independent_across_two_agents() {
 }
 
 #[test]
-fn fullscreen_btw_response_after_dismiss_keeps_existing_behavior() {
+fn fullscreen_btw_response_after_dismiss_does_not_resurrect_overlay() {
     let mut app = test_app_with_agent();
     let id = AgentId(0);
     let effects = dispatch(Action::SendBtw("side question".into()), &mut app);
-    assert!(matches!(
-        effects.as_slice(),
-        [Effect::SendBtw {
-            minimal_request_id: None,
-            ..
-        }]
-    ));
+    let fullscreen_request_id = match effects.as_slice() {
+        [
+            Effect::SendBtw {
+                minimal_request_id: None,
+                fullscreen_request_id: Some(req_id),
+                ..
+            },
+        ] => *req_id,
+        other => panic!("expected fullscreen SendBtw with request token, got {other:?}"),
+    };
     app.agents.get_mut(&id).unwrap().btw_state = None;
+    app.agents.get_mut(&id).unwrap().btw_focused = false;
 
     dispatch(
         Action::TaskComplete(TaskResult::BtwResponse {
-            skipped_image_numbers: Vec::new(),
+            skipped_image_numbers: vec![2],
             agent_id: id,
             result: Ok("late".into()),
             minimal_request_id: None,
+            fullscreen_request_id: Some(fullscreen_request_id),
         }),
         &mut app,
     );
 
+    assert!(
+        app.agents[&id].btw_state.is_none(),
+        "late response after Esc dismiss must not resurrect fullscreen /btw overlay"
+    );
+    assert!(
+        !app.agents[&id].btw_focused,
+        "dismissed /btw must not hijack focus"
+    );
+    assert!(
+        !has_skipped_image_notice(&app, id),
+        "dismissed /btw must not report skipped image notices"
+    );
+}
+
+#[test]
+fn fullscreen_btw_superseded_request_does_not_misattribute_answer_to_newer_question() {
+    let mut app = test_app_with_agent();
+    let id = AgentId(0);
+
+    let req1 = match dispatch(Action::SendBtw("Q1".into()), &mut app).as_slice() {
+        [
+            Effect::SendBtw {
+                fullscreen_request_id: Some(req_id),
+                ..
+            },
+        ] => *req_id,
+        other => panic!("expected fullscreen SendBtw for Q1, got {other:?}"),
+    };
+    let req2 = match dispatch(Action::SendBtw("Q2".into()), &mut app).as_slice() {
+        [
+            Effect::SendBtw {
+                fullscreen_request_id: Some(req_id),
+                ..
+            },
+        ] => *req_id,
+        other => panic!("expected fullscreen SendBtw for Q2, got {other:?}"),
+    };
+    assert_ne!(req1, req2);
+
+    // Late response for Q1 must be dropped without overwriting Q2's Loading state.
+    dispatch(
+        Action::TaskComplete(TaskResult::BtwResponse {
+            skipped_image_numbers: Vec::new(),
+            agent_id: id,
+            result: Ok("ans1".into()),
+            minimal_request_id: None,
+            fullscreen_request_id: Some(req1),
+        }),
+        &mut app,
+    );
     assert!(matches!(
         app.agents[&id].btw_state,
-        Some(crate::views::btw_overlay::BtwOverlayState::Done { ref question, .. })
-            if question.is_empty()
+        Some(crate::views::btw_overlay::BtwOverlayState::Loading { ref question })
+            if question == "Q2"
     ));
+    assert!(!app.agents[&id].btw_focused);
+
+    // Response for Q2 lands cleanly with Q2's question and answer.
+    dispatch(
+        Action::TaskComplete(TaskResult::BtwResponse {
+            skipped_image_numbers: Vec::new(),
+            agent_id: id,
+            result: Ok("ans2".into()),
+            minimal_request_id: None,
+            fullscreen_request_id: Some(req2),
+        }),
+        &mut app,
+    );
+    assert!(matches!(
+        app.agents[&id].btw_state,
+        Some(crate::views::btw_overlay::BtwOverlayState::Done {
+            ref question,
+            ref content,
+            ..
+        }) if question == "Q2" && content.text() == "ans2"
+    ));
+    assert!(app.agents[&id].btw_focused);
 }
 
 /// Attachments the side question could not load arrive as a visible notice when the answer lands.
@@ -629,6 +713,7 @@ fn btw_response_toasts_skipped_image_numbers() {
             agent_id: id,
             result: Ok("answer".into()),
             minimal_request_id: None,
+            fullscreen_request_id: None,
         }),
         &mut app,
     );

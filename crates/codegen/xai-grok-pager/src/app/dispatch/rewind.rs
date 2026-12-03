@@ -9,6 +9,50 @@ use crate::scrollback::state::ScrollbackState;
 use crate::views::prompt_widget::{PromptWidget, StashedPrompt};
 use crate::views::rewind::{RewindPhase, RewindState};
 
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{LazyLock, Mutex};
+
+/// Monotonic rewind request token generator (`>= 1`; `0` is reserved for legacy
+/// untagged synthetic test fixtures).
+static NEXT_REWIND_REQUEST_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Active rewind request token per `AgentView` (`QueuePane::view_instance_id()`).
+///
+/// Keyed by view instance so parallel tests sharing `AgentId(0)` never collide,
+/// and invalidated on dismiss or reopen so stale async callbacks cannot
+/// resurrect dismissed modals or clobber live prompt drafts.
+static ACTIVE_REWIND_REQUEST: LazyLock<Mutex<HashMap<u64, u64>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn mint_rewind_request_id(agent: &crate::app::agent_view::AgentView) -> u64 {
+    let request_id = NEXT_REWIND_REQUEST_ID.fetch_add(1, Ordering::Relaxed);
+    ACTIVE_REWIND_REQUEST
+        .lock()
+        .expect("rewind request registry")
+        .insert(agent.queue.view_instance_id(), request_id);
+    request_id
+}
+
+fn invalidate_rewind_request(agent: &crate::app::agent_view::AgentView) {
+    ACTIVE_REWIND_REQUEST
+        .lock()
+        .expect("rewind request registry")
+        .remove(&agent.queue.view_instance_id());
+}
+
+fn rewind_request_matches(agent: &crate::app::agent_view::AgentView, request_id: u64) -> bool {
+    if request_id == 0 {
+        return true;
+    }
+    ACTIVE_REWIND_REQUEST
+        .lock()
+        .expect("rewind request registry")
+        .get(&agent.queue.view_instance_id())
+        .copied()
+        == Some(request_id)
+}
+
 /// User prompt that participates in the shell's prompt numbering.
 /// Interjections render as user prompts but the shell never numbers them,
 /// so counting them would skew the positional prompt↔entry mapping.
@@ -107,6 +151,7 @@ pub(super) fn dispatch_rewind(app: &mut AppView) -> Vec<Effect> {
         selected_idx.and_then(|idx| shell_prompt_index_at(&agent.scrollback, idx));
 
     if agent.session.state.is_busy() {
+        invalidate_rewind_request(agent);
         let anchor = agent.scrollback.len().saturating_sub(1);
         let draft = stash_prompt(&mut agent.prompt);
         agent.rewind_state = Some(RewindState::new_cancel_offer(
@@ -117,6 +162,7 @@ pub(super) fn dispatch_rewind(app: &mut AppView) -> Vec<Effect> {
         return vec![];
     }
 
+    let request_id = mint_rewind_request_id(agent);
     let draft = stash_prompt(&mut agent.prompt);
     agent.rewind_state = Some(RewindState {
         phase: RewindPhase::Loading,
@@ -128,6 +174,7 @@ pub(super) fn dispatch_rewind(app: &mut AppView) -> Vec<Effect> {
     vec![Effect::FetchRewindPoints {
         agent_id: id,
         session_id,
+        request_id,
     }]
 }
 
@@ -144,12 +191,14 @@ pub(super) fn dispatch_rewind_show_picker(app: &mut AppView) -> Vec<Effect> {
     };
 
     if agent.session.state.is_busy() {
+        invalidate_rewind_request(agent);
         let anchor = agent.scrollback.len().saturating_sub(1);
         let draft = stash_prompt(&mut agent.prompt);
         agent.rewind_state = Some(RewindState::new_cancel_offer(anchor, draft, None));
         return vec![];
     }
 
+    let request_id = mint_rewind_request_id(agent);
     let draft = stash_prompt(&mut agent.prompt);
     agent.rewind_state = Some(RewindState {
         phase: RewindPhase::Loading,
@@ -161,6 +210,7 @@ pub(super) fn dispatch_rewind_show_picker(app: &mut AppView) -> Vec<Effect> {
     vec![Effect::FetchRewindPoints {
         agent_id: id,
         session_id,
+        request_id,
     }]
 }
 
@@ -218,6 +268,7 @@ pub(super) fn dispatch_rewind_cancel_offer(app: &mut AppView) -> Vec<Effect> {
         .as_ref()
         .and_then(|s| s.selected_prompt_index);
     let draft = agent.rewind_state.take().and_then(|s| s.stashed_draft);
+    let request_id = mint_rewind_request_id(agent);
     agent.rewind_state = Some(RewindState {
         phase: RewindPhase::Loading,
         anchor_entry_idx: anchor,
@@ -227,6 +278,7 @@ pub(super) fn dispatch_rewind_cancel_offer(app: &mut AppView) -> Vec<Effect> {
     vec![Effect::CancelTurnThenFetchRewindPoints {
         agent_id: id,
         session_id,
+        request_id,
     }]
 }
 
@@ -271,6 +323,7 @@ pub(super) fn dispatch_rewind_dismiss(app: &mut AppView) -> Vec<Effect> {
     let Some(agent) = app.agents.get_mut(&id) else {
         return vec![];
     };
+    invalidate_rewind_request(agent);
     let draft = agent.rewind_state.take().and_then(|s| s.stashed_draft);
     if let Some(d) = draft {
         agent.prompt.restore(d);
@@ -293,6 +346,7 @@ fn enter_executing(
     draft: Option<StashedPrompt>,
 ) -> Vec<Effect> {
     let Some(session_id) = agent.session.session_id.clone() else {
+        invalidate_rewind_request(agent);
         if let Some(d) = draft {
             agent.prompt.restore(d);
         }
@@ -300,6 +354,7 @@ fn enter_executing(
         agent.rewind_points = None;
         return vec![];
     };
+    let request_id = mint_rewind_request_id(agent);
     agent.rewind_state = Some(RewindState {
         phase: RewindPhase::Executing {
             target_prompt_index: target,
@@ -312,6 +367,7 @@ fn enter_executing(
         agent_id,
         session_id,
         target_prompt_index: target,
+        request_id,
     }]
 }
 
@@ -326,6 +382,7 @@ fn begin_rewind(
     confirm: bool,
 ) -> Vec<Effect> {
     if confirm {
+        invalidate_rewind_request(agent);
         agent.rewind_state = Some(RewindState {
             phase: RewindPhase::Confirm {
                 target_prompt_index: target,
@@ -344,11 +401,24 @@ fn begin_rewind(
 pub(super) fn dispatch_rewind_success(
     app: &mut AppView,
     agent_id: crate::app::agent::AgentId,
+    request_id: u64,
     response: crate::views::rewind::RewindResponse,
 ) -> Vec<Effect> {
     let Some(agent) = app.agents.get_mut(&agent_id) else {
         return vec![];
     };
+
+    let is_executing = matches!(
+        agent.rewind_state.as_ref().map(|s| &s.phase),
+        Some(RewindPhase::Executing { .. })
+    );
+    if !rewind_request_matches(agent, request_id)
+        || (request_id != 0 && !is_executing)
+        || (!response.success && !is_executing)
+    {
+        return vec![];
+    }
+    invalidate_rewind_request(agent);
 
     if !response.success {
         let err = response.error.unwrap_or_else(|| "unknown error".into());
@@ -424,12 +494,23 @@ pub(super) fn dispatch_rewind_success(
 pub(super) fn handle_rewind_points_loaded(
     app: &mut AppView,
     agent_id: AgentId,
+    request_id: u64,
     points: Vec<crate::views::rewind::RewindPointInfo>,
 ) -> Vec<Effect> {
     let confirm = app.current_ui.confirm_before_rewind_enabled();
     let Some(agent) = app.agents.get_mut(&agent_id) else {
         return vec![];
     };
+    // Drop callbacks for dismissed or superseded `/rewind` requests so they
+    // never resurrect the picker or clobber a live prompt draft.
+    if !matches!(
+        agent.rewind_state.as_ref().map(|s| &s.phase),
+        Some(RewindPhase::Loading)
+    ) || !rewind_request_matches(agent, request_id)
+    {
+        return vec![];
+    }
+    invalidate_rewind_request(agent);
     agent.rewind_points = Some(points.clone());
 
     let desired_target = agent
@@ -457,7 +538,7 @@ pub(super) fn handle_rewind_points_loaded(
             let target = point.prompt_index;
             let preview = point.prompt_preview.clone();
             let anchor = find_user_prompt_entry_for_shell_index(&agent.scrollback, target);
-            let draft = stashed.or_else(|| stash_prompt(&mut agent.prompt));
+            let draft = stashed;
             if let Some(entry_idx) = anchor {
                 agent.scrollback.set_selected(Some(entry_idx));
             }
@@ -475,7 +556,7 @@ pub(super) fn handle_rewind_points_loaded(
 
     let mut sorted = points;
     sorted.sort_by(|a, b| b.prompt_index.cmp(&a.prompt_index));
-    let draft = stashed.or_else(|| stash_prompt(&mut agent.prompt));
+    let draft = stashed;
     let initial_anchor = sorted
         .first()
         .map(|p| {
@@ -495,14 +576,48 @@ pub(super) fn handle_rewind_points_loaded(
     vec![]
 }
 
-pub(super) fn handle_rewind_execute_failed(
+pub(super) fn handle_rewind_points_failed(
     app: &mut AppView,
     agent_id: AgentId,
+    request_id: u64,
     error: String,
 ) -> Vec<Effect> {
     let Some(agent) = app.agents.get_mut(&agent_id) else {
         return vec![];
     };
+    if !matches!(
+        agent.rewind_state.as_ref().map(|s| &s.phase),
+        Some(RewindPhase::Loading)
+    ) || !rewind_request_matches(agent, request_id)
+    {
+        return vec![];
+    }
+    invalidate_rewind_request(agent);
+    let draft = agent.rewind_state.take().and_then(|s| s.stashed_draft);
+    if let Some(d) = draft {
+        agent.prompt.restore(d);
+    }
+    app.show_toast(&format!("Undo failed: {error}"));
+    vec![]
+}
+
+pub(super) fn handle_rewind_execute_failed(
+    app: &mut AppView,
+    agent_id: AgentId,
+    request_id: u64,
+    error: String,
+) -> Vec<Effect> {
+    let Some(agent) = app.agents.get_mut(&agent_id) else {
+        return vec![];
+    };
+    if !matches!(
+        agent.rewind_state.as_ref().map(|s| &s.phase),
+        Some(RewindPhase::Executing { .. })
+    ) || !rewind_request_matches(agent, request_id)
+    {
+        return vec![];
+    }
+    invalidate_rewind_request(agent);
     let anchor = agent
         .rewind_state
         .as_ref()

@@ -391,19 +391,55 @@ pub(super) fn dispatch_open_block_viewer(app: &mut AppView) {
 /// open path, the post-CTA-install auth handoff, and the deferred-fetch
 /// session-ready handlers so they can't drift and leave a tab stuck on its
 /// initial `Loading` state.
+/// Latest `ExtensionsModalState::modal_generation` recorded per `(AgentId, session_id)`
+/// so `Effect::FetchMcpsList` (which is also constructed by `acp_handler/mcp.rs`
+/// without a generation field) stamps its `TaskResult::McpsListLoaded` with the
+/// owning modal instance's generation before spawning its async task.
+static ACTIVE_EXTENSIONS_MODAL_GENERATION: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<(AgentId, String), u64>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+pub(crate) fn record_extensions_modal_generation(
+    agent_id: AgentId,
+    session_id: &acp::SessionId,
+    modal_generation: u64,
+) {
+    ACTIVE_EXTENSIONS_MODAL_GENERATION
+        .lock()
+        .expect("extensions modal generation registry")
+        .insert((agent_id, session_id.0.to_string()), modal_generation);
+}
+
+pub(crate) fn active_extensions_modal_generation(
+    agent_id: AgentId,
+    session_id: &acp::SessionId,
+) -> u64 {
+    ACTIVE_EXTENSIONS_MODAL_GENERATION
+        .lock()
+        .expect("extensions modal generation registry")
+        .get(&(agent_id, session_id.0.to_string()))
+        .copied()
+        .unwrap_or(0)
+}
+
+/// Build the initial parallel tab fetches for an open [`ExtensionsModalState`].
 pub(super) fn extensions_modal_tab_fetches(
     modal: &mut crate::views::extensions_modal::ExtensionsModalState,
     agent_id: AgentId,
     session_id: acp::SessionId,
 ) -> Vec<Effect> {
+    let modal_generation = modal.modal_generation;
+    record_extensions_modal_generation(agent_id, &session_id, modal_generation);
     let mut effects = vec![
         Effect::FetchHooksList {
             agent_id,
             session_id: session_id.clone(),
+            modal_generation,
         },
         Effect::FetchPluginsList {
             agent_id,
             session_id: session_id.clone(),
+            modal_generation,
         },
         Effect::FetchMcpsList {
             agent_id,
@@ -444,6 +480,7 @@ pub(super) fn push_marketplace_fetch(
     effects.push(Effect::FetchMarketplaceList {
         agent_id,
         session_id,
+        modal_generation: modal.modal_generation,
     });
 }
 
@@ -684,11 +721,13 @@ pub(super) fn dispatch_dump_input_log(app: &mut AppView) -> Vec<Effect> {
 pub(super) fn handle_hooks_list_loaded(
     app: &mut AppView,
     agent_id: AgentId,
+    modal_generation: u64,
     result: Result<xai_hooks_plugins_types::HooksListResponse, String>,
 ) -> Vec<Effect> {
     use crate::views::extensions_modal::TabDataState;
     if let Some(agent) = app.agents.get_mut(&agent_id)
         && let Some(ref mut modal) = agent.extensions_modal
+        && modal.matches_generation(modal_generation)
     {
         modal.hooks_data = match result {
             Ok(response) => {
@@ -705,11 +744,13 @@ pub(super) fn handle_hooks_list_loaded(
 pub(super) fn handle_plugins_list_loaded(
     app: &mut AppView,
     agent_id: AgentId,
+    modal_generation: u64,
     result: Result<xai_hooks_plugins_types::PluginsListResponse, String>,
 ) -> Vec<Effect> {
-    use crate::views::extensions_modal::TabDataState;
+    use crate::views::extensions_modal::{ExtensionsTab, TabDataState};
     if let Some(agent) = app.agents.get_mut(&agent_id)
         && let Some(ref mut modal) = agent.extensions_modal
+        && modal.matches_generation(modal_generation)
     {
         modal.plugins_data = match result {
             Ok(response) => {
@@ -718,11 +759,10 @@ pub(super) fn handle_plugins_list_loaded(
             }
             Err(e) => TabDataState::Error(e),
         };
-        // Clear pending_action so the UI unblocks as soon as the
-        // plugins list arrives. Marketplace can continue loading
-        // independently via its own TabDataState::Loading.
-        modal.pending_action = None;
-        modal.pending_entry_index = None;
+        // Only clear pending_action if Plugins owns the modal and no mutation
+        // RPC is still in flight — parallel background tab loads must never
+        // unlock an active mutation on another tab (e.g. MCP Servers).
+        modal.clear_pending_action_for_tab(ExtensionsTab::Plugins);
     }
     vec![]
 }
@@ -735,17 +775,27 @@ pub(super) fn handle_mcp_toggle_done(
     let Some(agent) = app.agents.get_mut(&agent_id) else {
         return vec![];
     };
-    if let Some(ref mut modal) = agent.extensions_modal
-        && let Err(e) = result
-    {
-        modal.pending_action = None;
-        modal.pending_entry_index = None;
-        modal.modal_message = Some(crate::views::extensions_modal::ModalMessage::Error(e));
-        return vec![];
+    if let Some(ref mut modal) = agent.extensions_modal {
+        if modal.active_mutation_tab
+            == Some(crate::views::extensions_modal::ExtensionsTab::McpServers)
+        {
+            modal.active_mutation_tab = None;
+        }
+        if let Err(e) = result {
+            modal.mcps_awaiting_refresh = false;
+            modal.pending_action = None;
+            modal.pending_entry_index = None;
+            modal.modal_message = Some(crate::views::extensions_modal::ModalMessage::Error(e));
+            return vec![];
+        }
+        modal.mcps_awaiting_refresh = true;
     }
     let Some(session_id) = agent.session.session_id.clone() else {
         return vec![];
     };
+    if let Some(modal) = agent.extensions_modal.as_ref() {
+        record_extensions_modal_generation(agent_id, &session_id, modal.modal_generation);
+    }
     vec![Effect::FetchMcpsList {
         agent_id,
         session_id,
@@ -784,15 +834,19 @@ pub(super) fn handle_marketplace_updates_available(
 pub(super) fn handle_marketplace_list_loaded(
     app: &mut AppView,
     agent_id: AgentId,
+    modal_generation: u64,
     result: Result<xai_hooks_plugins_types::MarketplaceListResponse, String>,
 ) -> Vec<Effect> {
-    use crate::views::extensions_modal::TabDataState;
+    use crate::views::extensions_modal::{ExtensionsTab, TabDataState};
     let mut effects = Vec::new();
     if let Some(agent) = app.agents.get_mut(&agent_id) {
         let session_id = agent.session.session_id.clone();
         let Some(ref mut modal) = agent.extensions_modal else {
             return effects;
         };
+        if !modal.matches_generation(modal_generation) {
+            return effects;
+        }
         modal.marketplace_fetch_inflight = false;
         if std::mem::take(&mut modal.marketplace_refetch_queued)
             && let Some(session_id) = session_id
@@ -814,8 +868,7 @@ pub(super) fn handle_marketplace_list_loaded(
             }
             Err(e) => TabDataState::Error(e),
         };
-        modal.pending_action = None;
-        modal.pending_entry_index = None;
+        modal.clear_pending_action_for_tab(ExtensionsTab::Marketplace);
     }
     effects
 }

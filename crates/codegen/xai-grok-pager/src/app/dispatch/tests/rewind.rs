@@ -108,6 +108,7 @@ fn rewind_point(prompt_index: usize) -> crate::views::rewind::RewindPointInfo {
 fn points_loaded(id: AgentId) -> Action {
     Action::TaskComplete(TaskResult::RewindPointsLoaded {
         agent_id: id,
+        request_id: 0,
         points: vec![rewind_point(0)],
     })
 }
@@ -209,6 +210,7 @@ fn picker_select_nonzero_target_executes_immediately_when_confirm_off() {
     dispatch(
         Action::TaskComplete(TaskResult::RewindPointsLoaded {
             agent_id: id,
+            request_id: 0,
             points: vec![rewind_point(1), rewind_point(0)],
         }),
         &mut app,
@@ -248,6 +250,7 @@ fn picker_select_nonzero_target_opens_confirm_when_setting_on() {
     dispatch(
         Action::TaskComplete(TaskResult::RewindPointsLoaded {
             agent_id: id,
+            request_id: 0,
             points: vec![rewind_point(1), rewind_point(0)],
         }),
         &mut app,
@@ -278,6 +281,7 @@ fn picker_select_target_zero_opens_confirm() {
     dispatch(
         Action::TaskComplete(TaskResult::RewindPointsLoaded {
             agent_id: id,
+            request_id: 0,
             points: vec![rewind_point(1), rewind_point(0)],
         }),
         &mut app,
@@ -308,6 +312,7 @@ fn confirm_yes_executes_rewind() {
     dispatch(
         Action::TaskComplete(TaskResult::RewindPointsLoaded {
             agent_id: id,
+            request_id: 0,
             points: vec![rewind_point(1), rewind_point(0)],
         }),
         &mut app,
@@ -351,6 +356,7 @@ fn confirm_never_ask_persists_setting_off_and_executes() {
     dispatch(
         Action::TaskComplete(TaskResult::RewindPointsLoaded {
             agent_id: id,
+            request_id: 0,
             points: vec![rewind_point(1), rewind_point(0)],
         }),
         &mut app,
@@ -405,6 +411,7 @@ fn picker_select_target_zero_executes_immediately_when_confirm_off() {
     dispatch(
         Action::TaskComplete(TaskResult::RewindPointsLoaded {
             agent_id: id,
+            request_id: 0,
             points: vec![rewind_point(1), rewind_point(0)],
         }),
         &mut app,
@@ -439,6 +446,7 @@ fn rewind_success_nonzero_target_keeps_prefix_and_toasts() {
     dispatch(
         Action::TaskComplete(TaskResult::RewindExecuteComplete {
             agent_id: id,
+            request_id: 0,
             response: crate::views::rewind::RewindResponse {
                 success: true,
                 target_prompt_index: 1,
@@ -582,6 +590,7 @@ fn rewind_success_truncation_releases_retained_memory() {
     dispatch(
         Action::TaskComplete(TaskResult::RewindExecuteComplete {
             agent_id: id,
+            request_id: 0,
             response,
         }),
         &mut app,
@@ -621,6 +630,7 @@ fn rewind_success_toasts_in_full_tui_and_commits_system_block_in_minimal() {
     dispatch(
         Action::TaskComplete(TaskResult::RewindExecuteComplete {
             agent_id: id,
+            request_id: 0,
             response: response.clone(),
         }),
         &mut app,
@@ -644,6 +654,7 @@ fn rewind_success_toasts_in_full_tui_and_commits_system_block_in_minimal() {
     dispatch(
         Action::TaskComplete(TaskResult::RewindExecuteComplete {
             agent_id: id,
+            request_id: 0,
             response,
         }),
         &mut app,
@@ -823,6 +834,7 @@ fn rewind_grouped_swarm_card_prunes_stale_swarm_refs_and_keeps_future_progress_u
     dispatch(
         Action::TaskComplete(TaskResult::RewindExecuteComplete {
             agent_id: id,
+            request_id: 0,
             response: crate::views::rewind::RewindResponse {
                 success: true,
                 target_prompt_index: 0,
@@ -890,5 +902,106 @@ fn rewind_cancel_offer_orders_cancel_before_fetch() {
     assert!(matches!(
         app.agents[&AgentId(0)].rewind_state.as_ref().unwrap().phase,
         crate::views::rewind::RewindPhase::Loading
+    ));
+}
+
+#[test]
+fn rewind_dismiss_drops_late_points_and_error_without_clobbering_live_draft() {
+    let mut app = app_with_two_turns();
+    let id = AgentId(0);
+
+    // 1. Open /rewind -> Loading with request token `req1`.
+    let effects = dispatch(Action::RewindShowPicker, &mut app);
+    let req1 = match effects.as_slice() {
+        [Effect::FetchRewindPoints { request_id, .. }] if *request_id > 0 => *request_id,
+        other => panic!("expected FetchRewindPoints with positive request_id, got {other:?}"),
+    };
+
+    // 2. User dismisses with Esc and types a new live prompt draft.
+    dispatch(Action::RewindDismiss, &mut app);
+    assert!(app.agents[&id].rewind_state.is_none());
+    app.agents
+        .get_mut(&id)
+        .unwrap()
+        .prompt
+        .set_text("brand new live draft");
+
+    // 3. Stale RewindPointsLoaded arrives: must NOT resurrect modal or yank draft.
+    dispatch(
+        Action::TaskComplete(TaskResult::RewindPointsLoaded {
+            agent_id: id,
+            request_id: req1,
+            points: vec![rewind_point(1), rewind_point(0)],
+        }),
+        &mut app,
+    );
+    assert!(
+        app.agents[&id].rewind_state.is_none(),
+        "stale RewindPointsLoaded must not resurrect dismissed rewind modal"
+    );
+    assert!(
+        app.agents[&id].rewind_points.is_none(),
+        "stale RewindPointsLoaded must not populate dismissed rewind points"
+    );
+    assert_eq!(
+        app.agents[&id].prompt.text(),
+        "brand new live draft",
+        "stale RewindPointsLoaded must never clobber or stash live prompt draft"
+    );
+
+    // 4. Stale RewindPointsFailed and RewindExecuteFailed also drop cleanly.
+    dispatch(
+        Action::TaskComplete(TaskResult::RewindPointsFailed {
+            agent_id: id,
+            request_id: req1,
+            error: "stale failure".into(),
+        }),
+        &mut app,
+    );
+    dispatch(
+        Action::TaskComplete(TaskResult::RewindExecuteFailed {
+            agent_id: id,
+            request_id: req1,
+            error: "stale execute error".into(),
+        }),
+        &mut app,
+    );
+    assert!(app.agents[&id].rewind_state.is_none());
+    assert_eq!(app.agents[&id].prompt.text(), "brand new live draft");
+
+    // 5. Reopen /rewind -> mints req2 > req1; late response carrying req1 is still dropped.
+    let effects2 = dispatch(Action::RewindShowPicker, &mut app);
+    let req2 = match effects2.as_slice() {
+        [Effect::FetchRewindPoints { request_id, .. }] if *request_id > req1 => *request_id,
+        other => panic!("expected newer FetchRewindPoints request_id, got {other:?}"),
+    };
+    dispatch(
+        Action::TaskComplete(TaskResult::RewindPointsLoaded {
+            agent_id: id,
+            request_id: req1,
+            points: vec![rewind_point(0)],
+        }),
+        &mut app,
+    );
+    assert!(
+        matches!(
+            app.agents[&id].rewind_state.as_ref().unwrap().phase,
+            crate::views::rewind::RewindPhase::Loading
+        ),
+        "stale req1 response must not resolve reopened req2 loading state"
+    );
+
+    // 6. Matching req2 resolves cleanly into Picker.
+    dispatch(
+        Action::TaskComplete(TaskResult::RewindPointsLoaded {
+            agent_id: id,
+            request_id: req2,
+            points: vec![rewind_point(1), rewind_point(0)],
+        }),
+        &mut app,
+    );
+    assert!(matches!(
+        app.agents[&id].rewind_state.as_ref().unwrap().phase,
+        crate::views::rewind::RewindPhase::Picker { .. }
     ));
 }
