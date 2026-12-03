@@ -3739,17 +3739,17 @@ fn stale_setting_persist_failure_does_not_roll_back_newer_write() {
     );
 }
 
-#[serial_test::serial(opengrok_home)]
+#[serial_test::serial(OPENGROK_HOME)]
 #[test]
 fn set_web_search_source_deepseek_captures_deepseek_not_kimi_code() {
     use crate::settings::SettingValue;
     use xai_grok_shell::tools::config::{WebSearchSource, WebSearchSourceTarget};
     let tmp = tempfile::tempdir().expect("tempdir");
     // Isolate OPENGROK_HOME with config containing distinct KimiCode vs DeepSeek values.
-    let prev_home = std::env::var_os("OPENGROK_HOME");
-    unsafe {
-        std::env::set_var("OPENGROK_HOME", tmp.path());
-    }
+    let _env_guard = crate::test_util::EnvVarGuard::set(
+        "OPENGROK_HOME",
+        tmp.path().to_str().expect("utf-8 tempdir"),
+    );
     let rt = tokio::runtime::Runtime::new().expect("tokio rt");
     rt.block_on(async {
         xai_grok_shell::util::config::set_web_search_source(
@@ -3782,13 +3782,6 @@ fn set_web_search_source_deepseek_captures_deepseek_not_kimi_code() {
         },
         &mut app,
     );
-
-    unsafe {
-        match prev_home {
-            Some(v) => std::env::set_var("OPENGROK_HOME", v),
-            None => std::env::remove_var("OPENGROK_HOME"),
-        }
-    }
 
     assert!(
         matches!(

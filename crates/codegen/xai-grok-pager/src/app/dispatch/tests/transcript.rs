@@ -664,7 +664,6 @@ fn pure_dispatch_routes_export_transcript_plan_and_clipboard_via_effects() {
     ));
 }
 
-#[serial_test::serial]
 #[test]
 fn clipboard_probe_wrap_host_image_request_is_emitted_as_effect_not_direct_stderr() {
     use crate::app::actions::{
@@ -672,10 +671,8 @@ fn clipboard_probe_wrap_host_image_request_is_emitted_as_effect_not_direct_stder
         ProbedAttachment,
     };
 
-    let prev = std::env::var_os("GROK_OSC52_SINK");
-    unsafe {
-        std::env::set_var("GROK_OSC52_SINK", "1");
-    }
+    let _sink_guard =
+        crate::app::dispatch::task_result::override_wrap_host_image_sink_for_test(true);
     let mut app = test_app_with_agent();
     let id = AgentId(0);
     let effects = dispatch(
@@ -697,12 +694,6 @@ fn clipboard_probe_wrap_host_image_request_is_emitted_as_effect_not_direct_stder
         }),
         &mut app,
     );
-    unsafe {
-        match prev {
-            Some(v) => std::env::set_var("GROK_OSC52_SINK", v),
-            None => std::env::remove_var("GROK_OSC52_SINK"),
-        }
-    }
 
     assert!(
         effects

@@ -37,14 +37,30 @@ use std::sync::atomic::{AtomicBool, Ordering};
 /// the full TUI leaves it off and keeps the bordered popup.
 static EMBEDDED: AtomicBool = AtomicBool::new(false);
 
+#[cfg(test)]
+thread_local! {
+    static TEST_EMBEDDED_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
 /// Enable/disable borderless ("embedded") modal rendering. Set `true` for
 /// minimal mode (called once at terminal init).
 pub fn set_embedded(on: bool) {
-    EMBEDDED.store(on, Ordering::Relaxed);
+    #[cfg(test)]
+    {
+        TEST_EMBEDDED_OVERRIDE.with(|slot| slot.set(Some(on)));
+    }
+    #[cfg(not(test))]
+    {
+        EMBEDDED.store(on, Ordering::Relaxed);
+    }
 }
 
 /// Whether modals should render borderless (minimal mode). See [`set_embedded`].
 pub fn embedded() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_EMBEDDED_OVERRIDE.with(|slot| slot.get()) {
+        return on;
+    }
     EMBEDDED.load(Ordering::Relaxed)
 }
 

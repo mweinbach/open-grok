@@ -1293,13 +1293,15 @@ fn spawn_fake_acp_agent(
     });
     counter
 }
-/// Redirect `OPENGROK_HOME` to a tempdir for test isolation.
-fn setup_grok_home_in_tempdir() -> tempfile::TempDir {
+/// Redirect `OPENGROK_HOME` to a tempdir for test isolation, restoring the
+/// prior value on drop. Callers must be `#[serial_test::serial(OPENGROK_HOME)]`.
+fn setup_grok_home_in_tempdir() -> (tempfile::TempDir, crate::test_util::EnvVarGuard) {
     let tmp = tempfile::tempdir().expect("tempdir creation");
-    unsafe {
-        std::env::set_var("OPENGROK_HOME", tmp.path());
-    }
-    tmp
+    let guard = crate::test_util::EnvVarGuard::set(
+        "OPENGROK_HOME",
+        tmp.path().to_str().expect("utf-8 tempdir path"),
+    );
+    (tmp, guard)
 }
 fn register_session_in(root: &std::path::Path, id: &str) -> acp::SessionId {
     use xai_grok_shell::active_sessions::{ActiveSession, register_in};
@@ -1379,6 +1381,7 @@ fn unregister_best_effort_swallows_io_error() {
 }
 /// BestEffort path fires exactly one ACP notification regardless
 /// of disk outcome.
+#[serial_test::serial(OPENGROK_HOME)]
 #[tokio::test]
 async fn persist_permission_mode_acp_notification_fires_once_on_best_effort() {
     use agent_client_protocol as acp;
@@ -1413,6 +1416,7 @@ async fn persist_permission_mode_acp_notification_fires_once_on_best_effort() {
 }
 /// WithRollback: notification count matches disk outcome
 /// (1 on Ok, 0 on Err).
+#[serial_test::serial(OPENGROK_HOME)]
 #[tokio::test]
 async fn persist_permission_mode_acp_notification_gated_on_disk_for_with_rollback() {
     use agent_client_protocol as acp;
@@ -1450,6 +1454,7 @@ async fn persist_permission_mode_acp_notification_gated_on_disk_for_with_rollbac
     }
 }
 /// `session_id: None` suppresses ACP notification unconditionally.
+#[serial_test::serial(OPENGROK_HOME)]
 #[tokio::test]
 async fn persist_permission_mode_no_session_id_suppresses_acp() {
     let _guard = setup_grok_home_in_tempdir();
@@ -1472,6 +1477,7 @@ async fn persist_permission_mode_no_session_id_suppresses_acp() {
         );
 }
 /// BestEffort + disk failure must NOT return `SettingPersisted`.
+#[serial_test::serial(OPENGROK_HOME)]
 #[tokio::test]
 async fn persist_permission_mode_best_effort_failure_returns_dedicated_variant() {
     let _guard = setup_grok_home_in_tempdir();
@@ -3036,7 +3042,7 @@ async fn persist_setting_ticket_serializes_same_key_fifo_and_tracks_latest_gener
     assert!(entered_second.load(std::sync::atomic::Ordering::SeqCst));
 }
 
-#[serial_test::serial(opengrok_home)]
+#[serial_test::serial(OPENGROK_HOME)]
 #[tokio::test]
 async fn persist_setting_deepseek_web_search_source_round_trips_without_kimi_bleed() {
     let _guard = setup_grok_home_in_tempdir();

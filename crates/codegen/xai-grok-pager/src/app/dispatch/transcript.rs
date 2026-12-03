@@ -493,7 +493,9 @@ pub(super) fn dispatch_open_config_agents_modal(
     app: &mut AppView,
     initial_tab: Option<crate::views::agents_modal::AgentsTab>,
 ) -> Vec<Effect> {
-    use crate::views::agents_modal::{AgentsModalState, cached_agent_toggle};
+    use crate::views::agents_modal::{
+        AgentsModalState, cached_agent_toggle, cached_agent_toggle_hydrated,
+    };
 
     let ActiveView::Agent(id) = app.active_view else {
         toast_session_only_slash(app, config_agents_slash_name(initial_tab));
@@ -508,6 +510,7 @@ pub(super) fn dispatch_open_config_agents_modal(
     agent.extensions_modal = None;
 
     let cwd = agent.session.cwd.clone();
+    let toggle_hydrated = cached_agent_toggle_hydrated();
     let toggle = cached_agent_toggle();
     let model_agent_type = agent
         .session
@@ -525,6 +528,7 @@ pub(super) fn dispatch_open_config_agents_modal(
         model_agent_type.as_deref(),
         active_agent,
     );
+    modal.awaiting_initial_toggle_hydration = !toggle_hydrated;
     if let Some(tab) = initial_tab {
         modal.active_tab = tab;
     }

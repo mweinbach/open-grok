@@ -72,8 +72,8 @@ pub struct AgentsPluginCatalog {
     entries: Vec<AgentListEntry>,
 }
 
-static CACHED_AGENT_TOGGLE: std::sync::LazyLock<std::sync::Mutex<HashMap<String, bool>>> =
-    std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+static CACHED_AGENT_TOGGLE: std::sync::LazyLock<std::sync::Mutex<Option<HashMap<String, bool>>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(None));
 
 /// Pure in-memory view of the last hydrated `[subagents.toggle]` map so
 /// `dispatch_open_config_agents_modal` never reads disk synchronously.
@@ -82,12 +82,21 @@ pub fn cached_agent_toggle() -> HashMap<String, bool> {
         .lock()
         .expect("agent toggle cache")
         .clone()
+        .unwrap_or_default()
+}
+
+/// Whether [`CACHED_AGENT_TOGGLE`] has been populated from disk at least once.
+pub fn cached_agent_toggle_hydrated() -> bool {
+    CACHED_AGENT_TOGGLE
+        .lock()
+        .expect("agent toggle cache")
+        .is_some()
 }
 
 pub fn load_agents_plugin_catalog(cwd: &Path) -> AgentsPluginCatalog {
     let registry = xai_grok_shell::util::config::load_cli_plugin_registry(cwd);
     let toggle = load_agent_toggle();
-    *CACHED_AGENT_TOGGLE.lock().expect("agent toggle cache") = toggle.clone();
+    *CACHED_AGENT_TOGGLE.lock().expect("agent toggle cache") = Some(toggle.clone());
     let entries = build_agent_list(cwd, &toggle, Some(&registry));
     AgentsPluginCatalog { registry, entries }
 }
@@ -291,6 +300,11 @@ pub struct AgentsModalState {
     model_agent_type: Option<String>,
     plugin_registry: Option<xai_grok_agent::plugins::PluginRegistry>,
     plugin_load_request_id: Option<uuid::Uuid>,
+    /// True only when the modal was opened before `[subagents.toggle]` had ever
+    /// been hydrated into `CACHED_AGENT_TOGGLE`, so the first catalog load
+    /// should apply disk toggle states for agents not explicitly toggled locally.
+    pub(crate) awaiting_initial_toggle_hydration: bool,
+    locally_toggled_agents: std::collections::HashSet<String>,
     pub personas: Vec<PersonaDetail>,
     pub persona_selected: usize,
     pub persona_scroll: usize,
@@ -343,6 +357,8 @@ impl AgentsModalState {
             model_agent_type: model_agent_type.map(str::to_owned),
             plugin_registry: None,
             plugin_load_request_id: None,
+            awaiting_initial_toggle_hydration: false,
+            locally_toggled_agents: std::collections::HashSet::new(),
             personas,
             persona_selected: 0,
             persona_scroll: 0,
@@ -382,8 +398,15 @@ impl AgentsModalState {
                 .find(|previous| previous.name == entry.name)
             {
                 entry.expanded = previous.expanded;
+                if !self.awaiting_initial_toggle_hydration
+                    || self.locally_toggled_agents.contains(&entry.name)
+                {
+                    entry.enabled = previous.enabled;
+                }
             }
         }
+        self.awaiting_initial_toggle_hydration = false;
+        self.locally_toggled_agents.clear();
         self.selected = selected_name
             .and_then(|name| catalog.entries.iter().position(|entry| entry.name == name))
             .unwrap_or_else(|| self.selected.min(catalog.entries.len().saturating_sub(1)));
@@ -2341,6 +2364,14 @@ fn handle_agents_tab_key(state: &mut AgentsModalState, key: &KeyEvent) -> Agents
                 let name = entry.name.clone();
                 match toggle_agent(&name, new_enabled) {
                     Ok(()) => {
+                        state.locally_toggled_agents.insert(name.clone());
+                        if let Some(map) = CACHED_AGENT_TOGGLE
+                            .lock()
+                            .expect("agent toggle cache")
+                            .as_mut()
+                        {
+                            map.insert(name.clone(), new_enabled);
+                        }
                         state.rebuild_agents();
                         state.message = Some(AgentsModalMessage::info(format!(
                             "{} '{}' \u{2014} applies to new sessions",
@@ -2919,6 +2950,8 @@ mod tests {
                 model_agent_type: None,
                 plugin_registry: None,
                 plugin_load_request_id: None,
+                awaiting_initial_toggle_hydration: false,
+                locally_toggled_agents: std::collections::HashSet::new(),
                 personas: personas.clone(),
                 persona_selected: 0,
                 persona_scroll: 0,
@@ -2962,6 +2995,8 @@ mod tests {
             model_agent_type: None,
             plugin_registry: None,
             plugin_load_request_id: None,
+            awaiting_initial_toggle_hydration: false,
+            locally_toggled_agents: std::collections::HashSet::new(),
             personas,
             persona_selected: selected,
             persona_scroll: 0,
@@ -3500,14 +3535,15 @@ mod tests {
             "---\nname: reviewer\ndescription: Reviews code\n---\nBody.\n",
         )
         .unwrap();
+        let canonical_root = dunce::canonicalize(plugin_root).unwrap();
         let dp = DiscoveredPlugin {
             manifest: PluginManifest {
                 name: "my-plugin".to_string(),
                 ..Default::default()
             },
-            id: PluginId::new(PluginScope::User, plugin_root, "my-plugin"),
+            id: PluginId::new(PluginScope::User, &canonical_root, "my-plugin"),
             root: plugin_root.to_path_buf(),
-            canonical_root: plugin_root.to_path_buf(),
+            canonical_root,
             scope: PluginScope::User,
             origin: PluginOrigin::UserGrok,
             trusted: true,

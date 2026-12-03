@@ -5192,7 +5192,7 @@ pub(super) fn dispatch_task_result(result: TaskResult, app: &mut AppView) -> Vec
             let completion = apply_clipboard_paste_result(ctx, image, file_urls, app);
             let should_request_wrap_host_image = wrap_host_image_request_eligible(completion)
                 && is_clipboard_key
-                && crate::clipboard::osc52_sink_active()
+                && wrap_host_image_sink_active()
                 && !wrap_text.as_deref().is_some_and(|t| !t.trim().is_empty());
             let mut effects = drain_clipboard_target(&target, app);
             if should_request_wrap_host_image {
@@ -7060,6 +7060,40 @@ pub(super) fn dispatch_task_result(result: TaskResult, app: &mut AppView) -> Vec
             vec![]
         }
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_OSC52_SINK_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(super) struct TestOsc52SinkGuard {
+    prev: Option<bool>,
+}
+
+#[cfg(test)]
+impl Drop for TestOsc52SinkGuard {
+    fn drop(&mut self) {
+        TEST_OSC52_SINK_OVERRIDE.with(|slot| slot.set(self.prev));
+    }
+}
+
+/// Thread-local override for `wrap_host_image_sink_active()` in unit tests so
+/// `clipboard::osc52_sink_active()`'s process-wide `OnceLock` and parallel
+/// env-var mutations never interfere with clipboard dispatch tests.
+#[cfg(test)]
+pub(super) fn override_wrap_host_image_sink_for_test(active: bool) -> TestOsc52SinkGuard {
+    let prev = TEST_OSC52_SINK_OVERRIDE.with(|slot| slot.replace(Some(active)));
+    TestOsc52SinkGuard { prev }
+}
+
+fn wrap_host_image_sink_active() -> bool {
+    #[cfg(test)]
+    if let Some(active) = TEST_OSC52_SINK_OVERRIDE.with(|slot| slot.get()) {
+        return active;
+    }
+    crate::clipboard::osc52_sink_active()
 }
 
 #[cfg(test)]

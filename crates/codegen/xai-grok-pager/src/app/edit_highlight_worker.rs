@@ -478,6 +478,7 @@ mod tests {
 
     #[test]
     fn run_job_succeeds_on_temp_file() {
+        let _theme = crate::theme::cache::pin_theme();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("probe.py");
         let body = "x = 1\ny = 2\n";

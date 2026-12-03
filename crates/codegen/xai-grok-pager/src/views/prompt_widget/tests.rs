@@ -4259,6 +4259,7 @@
 
     #[test]
     fn ghost_text_renders_at_cursor_when_at_end() {
+        let _theme = crate::theme::cache::pin_theme();
         let mut pw = PromptWidget::new();
         pw.textarea.insert_str("hello");
         pw.set_ghost_text(Some(" world".into()));
@@ -4873,6 +4874,7 @@
         // Asserts the full-TUI accent color. The slash highlight now reads the
         // global `embedded` flag (monochrome when set), so pin it off and
         // serialize against the modal_window embedded test that toggles it.
+        let _theme = crate::theme::cache::pin_theme();
         crate::views::modal_window::set_embedded(false);
         let mut pw = PromptWidget::new();
         pw.textarea.insert_str("hello\n/model");
@@ -4936,6 +4938,7 @@
 
     #[test]
     fn title_renders_on_top_border_with_corners_intact() {
+        let _theme = crate::theme::cache::pin_theme();
         let buf = draw_bordered(40, &title_test_style(Some("my session")));
 
         // ` my session ` is 12 cols: label at x 27..=38, corner at 39.
@@ -5033,6 +5036,7 @@
     /// where every palette entry quantizes to `Color::Reset`.
     #[test]
     fn panel_bg_repaints_paste_chip_to_panel_bg() {
+        let _theme = crate::theme::cache::pin_theme();
         let theme = Theme::current();
         let panel = ratatui::style::Color::Rgb(12, 34, 56);
         assert_ne!(theme.paste_bg, panel, "fixture: sentinel must differ");
@@ -5177,6 +5181,7 @@
         use crate::acp::model_state::ModelState;
         use crate::theme::{Theme, ThemeKind};
 
+        let _theme = crate::theme::cache::pin_theme();
         let models = ModelState::default();
         let initial_kind = ThemeKind::GrokNight;
         let other_kind = ThemeKind::available()
