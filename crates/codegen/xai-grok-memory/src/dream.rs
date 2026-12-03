@@ -8,7 +8,7 @@
 use std::path::Path;
 use std::time::SystemTime;
 
-use super::dream_lock::DreamLock;
+use super::dream_lock::{DreamLock, DreamLockGuard};
 use xai_grok_config_types::MemoryDreamConfig;
 
 /// Result of the dream gate check.
@@ -400,10 +400,10 @@ pub fn execute_dream(
     sessions_dir: &Path,
     processed_stems: &[String],
 ) -> DreamResult {
-    let prior = match lock.try_acquire(stale_lock_secs) {
-        Ok(Some(prior)) => {
+    let guard = match lock.acquire_guard(stale_lock_secs) {
+        Ok(Some(guard)) => {
             tracing::info!(target: LOG, "DREAM_EXECUTE: lock acquired");
-            prior
+            guard
         }
         Ok(None) => {
             tracing::info!(target: LOG, "DREAM_EXECUTE: lock held by another process, skipping");
@@ -423,9 +423,38 @@ pub fn execute_dream(
         }
     };
 
+    commit_dream_with_held_lock(
+        guard,
+        storage,
+        response,
+        None,
+        sessions_eligible,
+        sessions_dir,
+        processed_stems,
+    )
+}
+
+/// Commit dream consolidation while already holding a [`DreamLockGuard`] acquired
+/// before reading `MEMORY.md` and running the model call.
+///
+/// When `expected_memory` is `Some(expected)`, verifies via compare-and-swap that
+/// `MEMORY.md` on disk still matches the pre-dream snapshot so stale snapshots
+/// cannot overwrite newer edits or a sibling consolidation. Always releases the
+/// PID claim on completion while keeping `.dream-lock` mtime stamped for the
+/// auto-dream time gate.
+pub fn commit_dream_with_held_lock(
+    guard: DreamLockGuard<'_>,
+    storage: &super::storage::MemoryStorage,
+    response: &str,
+    expected_memory: Option<Option<&str>>,
+    sessions_eligible: usize,
+    sessions_dir: &Path,
+    processed_stems: &[String],
+) -> DreamResult {
     let content = match process_dream_response(response) {
         Some(c) => c,
         None => {
+            let _ = guard.complete();
             tracing::info!(target: LOG, sessions_eligible, "DREAM_EXECUTE: nothing to consolidate");
             return DreamResult {
                 status: DreamStatus::NothingToConsolidate,
@@ -435,9 +464,36 @@ pub fn execute_dream(
         }
     };
 
+    if let Some(expected) = expected_memory {
+        let current = match std::fs::read_to_string(storage.workspace_memory_file()) {
+            Ok(s) => Some(s),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => {
+                let _ = guard.rollback();
+                return DreamResult {
+                    status: DreamStatus::Failed(format!("failed to verify MEMORY.md: {e}")),
+                    sessions_eligible,
+                    cleaned_stems: Vec::new(),
+                };
+            }
+        };
+        if current.as_deref() != expected {
+            let _ = guard.rollback();
+            tracing::warn!(
+                target: LOG,
+                "DREAM_EXECUTE: MEMORY.md changed during consolidation; aborting stale overwrite"
+            );
+            return DreamResult {
+                status: DreamStatus::Skipped("MEMORY.md changed during consolidation".into()),
+                sessions_eligible: 0,
+                cleaned_stems: Vec::new(),
+            };
+        }
+    }
+
     let chars_written = content.chars().count();
     if let Err(e) = storage.write_long_term(super::storage::MemoryScope::Workspace, &content) {
-        let _ = lock.rollback(prior);
+        let _ = guard.rollback();
         tracing::warn!(target: LOG, error = %e, "DREAM_EXECUTE: write failed, lock rolled back");
         return DreamResult {
             status: DreamStatus::Failed(format!("failed to write MEMORY.md: {e}")),
@@ -446,8 +502,10 @@ pub fn execute_dream(
         };
     }
 
-    // Consolidation succeeded — clean up the session files that were read.
+    // Consolidation succeeded — clean up the session files that were read and
+    // release the PID claim while stamping `.dream-lock` mtime.
     let cleaned_stems = clean_processed_sessions(sessions_dir, processed_stems);
+    let _ = guard.complete();
 
     tracing::info!(
         target: LOG,
@@ -1466,6 +1524,54 @@ mod tests {
         assert!(
             build_dream_user_message(&sessions, &stems, Some(existing)).is_none(),
             "should return None when no sessions are readable, even with existing memory"
+        );
+    }
+
+    #[test]
+    fn inv_stor_32_completed_dream_allows_immediate_manual_redream_and_cas_blocks_stale_overwrite()
+    {
+        let dir = TempDir::new().unwrap();
+        let storage = super::super::storage::MemoryStorage::with_paths(
+            dir.path().join("global"),
+            dir.path().to_path_buf(),
+        );
+        let lock = DreamLock::new(dir.path());
+        let sdir = dir.path().join("sessions");
+
+        // First dream completes and must NOT leave a live PID blocking a second
+        // immediate manual /dream within stale_lock_secs.
+        let r1 = execute_dream(&lock, &storage, "## First\n\nFact 1", 1, 3600, &sdir, &[]);
+        assert!(matches!(r1.status, DreamStatus::Completed { .. }));
+        let r2 = execute_dream(&lock, &storage, "## Second\n\nFact 2", 1, 3600, &sdir, &[]);
+        assert!(
+            matches!(r2.status, DreamStatus::Completed { .. }),
+            "second immediate dream must succeed after first completes: {:?}",
+            r2.status
+        );
+
+        // Compare-and-swap: if MEMORY.md changes while holding the guard, commit
+        // must abort instead of overwriting the newer MEMORY.md with stale output.
+        let snapshot = fs::read_to_string(storage.workspace_memory_file()).unwrap();
+        let guard = lock.acquire_guard(3600).unwrap().unwrap();
+        storage
+            .write_long_term(
+                super::super::storage::MemoryScope::Workspace,
+                "## Newer Concurrent Edit\n\nKeep me",
+            )
+            .unwrap();
+        let stale = commit_dream_with_held_lock(
+            guard,
+            &storage,
+            "## Stale Dream Output",
+            Some(Some(&snapshot)),
+            1,
+            &sdir,
+            &[],
+        );
+        assert!(matches!(stale.status, DreamStatus::Skipped(_)));
+        assert_eq!(
+            fs::read_to_string(storage.workspace_memory_file()).unwrap(),
+            "## Newer Concurrent Edit\n\nKeep me"
         );
     }
 }

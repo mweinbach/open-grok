@@ -222,9 +222,29 @@ impl MemoryStorage {
     ) -> std::io::Result<PathBuf> {
         self.require_legacy("daily session logs")?;
         let sessions_dir = self.sessions_dir();
-        let sid8 = &session_id[..session_id.len().min(8)];
+        let sid8: String = session_id.chars().take(8).collect();
+        validate_filename_segment("date", date)?;
+        validate_filename_segment("slug", slug)?;
+        validate_filename_segment("session_id", &sid8)?;
         let filename = format!("{date}-{slug}-{sid8}.md");
+        if Path::new(&filename).components().count() != 1
+            || !matches!(
+                Path::new(&filename).components().next(),
+                Some(std::path::Component::Normal(_))
+            )
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "invalid daily log filename",
+            ));
+        }
         let path = sessions_dir.join(&filename);
+        if path.parent() != Some(sessions_dir.as_path()) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "daily log path escapes sessions directory",
+            ));
+        }
 
         if self.ephemeral {
             tracing::debug!(path = %path.display(), "MEMORY_EPHEMERAL_SKIP: daily log write skipped");
@@ -267,7 +287,7 @@ impl MemoryStorage {
             }
         };
 
-        std::fs::write(&path, content)?;
+        atomic_write_text_file(&path, content)?;
         tracing::debug!(path = %path.display(), scope = ?scope, "wrote long-term memory");
 
         Ok(())
@@ -511,18 +531,17 @@ impl MemoryStorage {
         std::fs::create_dir_all(&self.global_dir)?;
 
         let global_file = self.global_memory_file();
-        if !global_file.exists() {
-            std::fs::write(
-                &global_file,
-                "# Global Memory\n\
-                 \n\
-                 > This file is automatically managed by Grok's memory system.\n\
-                 > You can also edit it manually — changes will be indexed on next session.\n\
-                 \n\
-                 ## Preferences\n\
-                 \n\
-                 <!-- Add any cross-project preferences here -->\n",
-            )?;
+        if write_template_if_absent(
+            &global_file,
+            "# Global Memory\n\
+             \n\
+             > This file is automatically managed by Grok's memory system.\n\
+             > You can also edit it manually — changes will be indexed on next session.\n\
+             \n\
+             ## Preferences\n\
+             \n\
+             <!-- Add any cross-project preferences here -->\n",
+        )? {
             tracing::info!(path = %global_file.display(), "created global MEMORY.md template");
         }
 
@@ -534,16 +553,15 @@ impl MemoryStorage {
         std::fs::create_dir_all(&self.workspace_dir)?;
 
         let workspace_file = self.workspace_memory_file();
-        if !workspace_file.exists() {
-            std::fs::write(
-                &workspace_file,
-                format!(
-                    "# Project Memory — {}\n\
-                     \n\
-                     > Auto-populated by dream consolidation. Edit freely.\n",
-                    self.workspace_path.display()
-                ),
-            )?;
+        if write_template_if_absent(
+            &workspace_file,
+            &format!(
+                "# Project Memory — {}\n\
+                 \n\
+                 > Auto-populated by dream consolidation. Edit freely.\n",
+                self.workspace_path.display()
+            ),
+        )? {
             tracing::info!(
                 path = %workspace_file.display(),
                 workspace = %self.workspace_path.display(),
@@ -683,20 +701,125 @@ impl MemoryStorage {
     }
 }
 
-/// A workspace is empty only when it has neither sessions nor durable index data.
+/// Validate a single filename component segment (no path separators, NULs, or `..`).
+fn validate_filename_segment(field: &str, value: &str) -> std::io::Result<()> {
+    if value.contains('/') || value.contains('\\') || value.contains('\0') || value.contains("..") {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("invalid path segment in {field}"),
+        ));
+    }
+    Ok(())
+}
+
+/// Crash-atomic text file write: refuse symlinks, write sibling temp file,
+/// `sync_all`, and atomically rename into place.
+fn atomic_write_text_file(path: &Path, content: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    if let Ok(meta) = std::fs::symlink_metadata(path)
+        && meta.file_type().is_symlink()
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("refusing to overwrite symlink {}", path.display()),
+        ));
+    }
+    let parent = path.parent().ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "path has no parent")
+    })?;
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("MEMORY.md");
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = parent.join(format!(".{name}.{}.{seq}.tmp", std::process::id()));
+    let write_res = (|| -> std::io::Result<()> {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
+        file.write_all(content.as_bytes())?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    #[cfg(windows)]
+    {
+        // Replace on Windows atomically when possible, falling back cleanly.
+        if let Err(err) = std::fs::rename(&tmp_path, path) {
+            if err.kind() == std::io::ErrorKind::AlreadyExists {
+                let _ = std::fs::remove_file(path);
+                if let Err(err2) = std::fs::rename(&tmp_path, path) {
+                    let _ = std::fs::remove_file(&tmp_path);
+                    return Err(err2);
+                }
+            } else {
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(err);
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        if let Err(err) = std::fs::rename(&tmp_path, path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(err);
+        }
+    }
+    Ok(())
+}
+
+/// Atomically create a template file only if it does not already exist
+/// (`O_CREAT | O_EXCL`), so concurrent startup never clobbers an existing file.
+fn write_template_if_absent(path: &Path, template: &str) -> std::io::Result<bool> {
+    use std::io::Write;
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+    {
+        Ok(mut file) => {
+            file.write_all(template.as_bytes())?;
+            file.sync_all()?;
+            Ok(true)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// A workspace is empty only when it has no `MEMORY.md`, no sessions (and an
+/// inspectable `sessions/` dir if present), and no durable index data.
 /// Zero-byte and initialized-but-empty indexes remain eligible for cleanup;
-/// populated or unreadable nonempty databases fail safe and are preserved.
+/// populated or unreadable nonempty databases, existing `MEMORY.md`, and
+/// unreadable `sessions/` directories fail safe and are preserved.
 fn is_empty_workspace(dir: &Path) -> bool {
+    let memory_file = dir.join("MEMORY.md");
+    match std::fs::symlink_metadata(&memory_file) {
+        Ok(_) => return false,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return false,
+    }
+
     let sessions = dir.join("sessions");
-    if sessions.is_dir() {
-        match std::fs::read_dir(&sessions) {
+    match std::fs::symlink_metadata(&sessions) {
+        Ok(meta) if meta.is_dir() => match std::fs::read_dir(&sessions) {
             Ok(mut entries) => {
                 if entries.next().is_some() {
                     return false;
                 }
             }
-            Err(_) => {}
-        }
+            Err(_) => return false,
+        },
+        Ok(_) => return false,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return false,
     }
 
     let db_path = dir.join("index.sqlite");
@@ -2275,25 +2398,98 @@ mod tests {
     }
 
     #[test]
-    fn test_gc_workspace_with_memory_md_but_no_sessions_is_empty() {
+    fn inv_stor_30_gc_preserves_workspace_with_memory_md_and_unreadable_sessions() {
         let tmp = TempDir::new().unwrap();
         let global_dir = tmp.path().join("memory");
         let workspace_dir = global_dir.join("current-ws");
         let storage = MemoryStorage::with_paths(global_dir.clone(), workspace_dir);
 
-        // A workspace with MEMORY.md and index.sqlite but no sessions/
-        let ws = global_dir.join("orphan-ab123456");
+        // A workspace with curated MEMORY.md and no sessions/ must survive GC!
+        let ws = global_dir.join("curated-ab123456");
         std::fs::create_dir_all(&ws).unwrap();
-        std::fs::write(ws.join("MEMORY.md"), "# Project").unwrap();
+        std::fs::write(ws.join("MEMORY.md"), "# Curated long-term knowledge").unwrap();
         std::fs::write(ws.join("index.sqlite"), "").unwrap();
         set_dir_mtime_days_ago(&ws, 31);
 
         let removed = storage.gc(30).unwrap();
         assert_eq!(
-            removed, 1,
-            "workspace with MEMORY.md but no sessions is empty"
+            removed, 0,
+            "workspace with MEMORY.md must be preserved by GC"
         );
-        assert!(!ws.exists());
+        assert!(ws.exists());
+        assert!(ws.join("MEMORY.md").exists());
+
+        // Unreadable sessions/ directory must also fail closed and survive GC.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let unreadable = global_dir.join("unreadable-cd987654");
+            let sessions = unreadable.join("sessions");
+            std::fs::create_dir_all(&sessions).unwrap();
+            std::fs::set_permissions(&sessions, std::fs::Permissions::from_mode(0o000)).unwrap();
+            set_dir_mtime_days_ago(&unreadable, 31);
+
+            let is_empty = is_empty_workspace(&unreadable);
+            // Restore permissions before asserting so TempDir cleanup always succeeds.
+            std::fs::set_permissions(&sessions, std::fs::Permissions::from_mode(0o700)).unwrap();
+            if unsafe { libc::geteuid() } != 0 {
+                assert!(
+                    !is_empty,
+                    "unreadable sessions/ directory must fail closed (not empty)"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn inv_stor_31_daily_log_utf8_and_traversal_and_atomic_long_term_and_init() {
+        let tmp = TempDir::new().unwrap();
+        let global_dir = tmp.path().join("memory");
+        let workspace_dir = global_dir.join("ws");
+        let storage = MemoryStorage::with_paths(global_dir, workspace_dir);
+
+        // Multi-byte UTF-8 at byte index 8 must NOT panic.
+        let path = storage
+            .write_daily_log("2026-01-01", "topic", "aaaaaaaérest", "body", false)
+            .expect("multi-byte UTF-8 session_id must not panic");
+        assert!(path.starts_with(storage.sessions_dir()));
+        assert!(path.exists());
+
+        // Path traversal in slug/date/session_id must be rejected.
+        assert!(
+            storage
+                .write_daily_log("2026-01-01", "../../evil", "12345678", "body", false)
+                .is_err()
+        );
+        assert!(
+            storage
+                .write_daily_log("../2026", "slug", "12345678", "body", false)
+                .is_err()
+        );
+        assert!(
+            storage
+                .write_daily_log("2026-01-01", "slug", "../evil", "body", false)
+                .is_err()
+        );
+
+        // write_long_term writes atomically without leaving temp files behind.
+        storage
+            .write_long_term(MemoryScope::Workspace, "# Curated v1\n")
+            .unwrap();
+        storage
+            .write_long_term(MemoryScope::Workspace, "# Curated v2\n")
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(storage.workspace_memory_file()).unwrap(),
+            "# Curated v2\n"
+        );
+
+        // ensure_initialized must NEVER clobber existing MEMORY.md.
+        storage.ensure_initialized().unwrap();
+        assert_eq!(
+            std::fs::read_to_string(storage.workspace_memory_file()).unwrap(),
+            "# Curated v2\n"
+        );
     }
 
     #[test]

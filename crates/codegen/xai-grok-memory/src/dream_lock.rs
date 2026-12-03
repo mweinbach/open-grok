@@ -21,6 +21,12 @@ fn is_process_alive(pid: u32) -> bool {
     use nix::sys::signal::kill;
     use nix::unistd::Pid;
 
+    // Reject pid == 0 (signals our own process group) and values > i32::MAX
+    // (would wrap to negative PGIDs on cast).
+    if pid == 0 || pid > i32::MAX as u32 {
+        return false;
+    }
+
     // Signal 0 probes existence; EPERM means alive under a different UID.
     match kill(Pid::from_raw(pid as i32), None) {
         Ok(()) => true,
@@ -31,6 +37,9 @@ fn is_process_alive(pid: u32) -> bool {
 
 #[cfg(windows)]
 fn is_process_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
     use windows::Win32::Foundation::{CloseHandle, WAIT_TIMEOUT};
     use windows::Win32::System::Threading::{
         OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
@@ -146,6 +155,62 @@ impl DreamLock {
             fs::create_dir_all(parent)?;
         }
         fs::write(&self.path, std::process::id().to_string())
+    }
+
+    /// Release the active PID claim after a successful consolidation while
+    /// updating the lock file's mtime to record when consolidation completed.
+    ///
+    /// Writing an empty body preserves `last_consolidated_at()` for the auto-dream
+    /// time gate without leaving a live PID that would block subsequent manual
+    /// `/dream` runs for `stale_secs`.
+    pub fn release_completed(&self) -> io::Result<()> {
+        if let Some(parent) = self.path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(&self.path, "")
+    }
+
+    /// Acquire the dream lock and return an RAII guard that rolls back on drop
+    /// unless [`DreamLockGuard::complete`] or [`DreamLockGuard::rollback`] is called.
+    pub fn acquire_guard(&self, stale_secs: u64) -> io::Result<Option<DreamLockGuard<'_>>> {
+        Ok(self.try_acquire(stale_secs)?.map(|prior| DreamLockGuard {
+            lock: self,
+            prior,
+            finished: false,
+        }))
+    }
+}
+
+/// RAII guard for an in-flight dream consolidation.
+///
+/// Rolls back `.dream-lock` to its pre-acquire state on drop (e.g. cancellation,
+/// timeout, or early return) unless [`Self::complete`] is called on success.
+pub struct DreamLockGuard<'a> {
+    lock: &'a DreamLock,
+    prior: Option<SystemTime>,
+    finished: bool,
+}
+
+impl DreamLockGuard<'_> {
+    /// Mark consolidation complete: updates `.dream-lock` mtime to now and clears
+    /// the PID body so subsequent manual `/dream` runs are not blocked.
+    pub fn complete(mut self) -> io::Result<()> {
+        self.finished = true;
+        self.lock.release_completed()
+    }
+
+    /// Explicitly roll back `.dream-lock` to its pre-acquire state.
+    pub fn rollback(mut self) -> io::Result<()> {
+        self.finished = true;
+        self.lock.rollback(self.prior)
+    }
+}
+
+impl Drop for DreamLockGuard<'_> {
+    fn drop(&mut self) {
+        if !self.finished {
+            let _ = self.lock.rollback(self.prior);
+        }
     }
 }
 
@@ -382,6 +447,41 @@ mod tests {
         assert!(
             lock.try_acquire(300).unwrap().is_some(),
             "empty body should be reclaimable"
+        );
+    }
+
+    #[test]
+    fn inv_stor_32_pid_zero_is_never_alive_and_guard_releases_on_complete_and_drop() {
+        let dir = TempDir::new().unwrap();
+        let lock = DreamLock::new(dir.path());
+
+        // PID 0 must never be treated as alive (would signal own process group on Unix).
+        assert!(!is_process_alive(0));
+        fs::write(&lock.path, "0").unwrap();
+        assert!(
+            lock.try_acquire(3600).unwrap().is_some(),
+            "PID 0 must be immediately reclaimable"
+        );
+
+        // release_completed preserves mtime while allowing immediate subsequent acquire (/dream).
+        lock.release_completed().unwrap();
+        assert!(lock.last_consolidated_at().unwrap().is_some());
+        let guard = lock
+            .acquire_guard(3600)
+            .unwrap()
+            .expect("manual /dream must acquire immediately after release_completed");
+        // While guard is live, a second acquire is blocked.
+        assert!(lock.try_acquire(3600).unwrap().is_none());
+        // Dropping guard without complete rolls back cleanly so next acquire succeeds.
+        drop(guard);
+        let guard2 = lock
+            .acquire_guard(3600)
+            .unwrap()
+            .expect("drop must release dream lock");
+        guard2.complete().unwrap();
+        assert!(
+            lock.acquire_guard(3600).unwrap().is_some(),
+            "completed guard must not leave live PID blocking next dream"
         );
     }
 

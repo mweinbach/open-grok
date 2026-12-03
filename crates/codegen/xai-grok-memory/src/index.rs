@@ -88,6 +88,10 @@ pub struct MemoryIndex {
     /// Whether sqlite-vec loaded successfully (FTS always available).
     vec_available: bool,
     embedding_dimensions: usize,
+    /// Owner token currently held by this connection for `meta['reindex_claim']`,
+    /// used to fence [`Self::release_claim`] so an expired holder never clears a
+    /// successor's live claim.
+    active_claim: std::sync::Mutex<Option<String>>,
 }
 
 impl MemoryIndex {
@@ -173,7 +177,7 @@ impl MemoryIndex {
     }
 
     fn initialize(
-        db: rusqlite::Connection,
+        mut db: rusqlite::Connection,
         storage: MemoryStorage,
         config: MemoryIndexConfig,
         dimensions: usize,
@@ -194,48 +198,52 @@ impl MemoryIndex {
                 }
             };
 
-        // Create schema
-        db.execute_batch(&schema::schema_sql(dimensions, vec_available))?;
+        // Run schema initialization and any embedding-dimension migration
+        // atomically inside a single `BEGIN IMMEDIATE` transaction so no
+        // concurrent reader sees a missing `chunks_vec` table and no failed
+        // `DROP TABLE` can desynchronize `meta['embedding_dimensions']`.
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        tx.execute_batch(&schema::schema_sql(dimensions, vec_available))?;
 
-        // Store/verify embedding dimensions in meta table
-        let stored_dims: Option<String> = db
+        let stored_dims: Option<String> = tx
             .query_row(schema::GET_META_SQL, params!["embedding_dimensions"], |r| {
                 r.get(0)
             })
-            .ok();
+            .optional()?;
 
         match stored_dims {
             Some(ref s) if s.parse::<usize>().ok() == Some(dimensions) => {
                 // Dimensions match — nothing to do
             }
             Some(ref s) => {
-                // Dimension mismatch — recreate vec table
+                // Dimension mismatch — recreate vec table atomically inside tx
                 tracing::warn!(
                     stored = %s,
                     requested = dimensions,
                     "embedding dimension mismatch, recreating chunks_vec"
                 );
                 if vec_available {
-                    let _ = db.execute("DROP TABLE IF EXISTS chunks_vec", []);
-                    db.execute_batch(&format!(
-                        "CREATE VIRTUAL TABLE IF NOT EXISTS chunks_vec USING vec0(\n    \
+                    tx.execute("DROP TABLE IF EXISTS chunks_vec", [])?;
+                    tx.execute_batch(&format!(
+                        "CREATE VIRTUAL TABLE chunks_vec USING vec0(\n    \
                          chunk_id TEXT PRIMARY KEY,\n    \
                          embedding FLOAT[{dimensions}]\n);"
                     ))?;
                 }
-                db.execute(
+                tx.execute(
                     schema::UPSERT_META_SQL,
                     params!["embedding_dimensions", dimensions.to_string()],
                 )?;
             }
             None => {
                 // First time — store dimensions
-                db.execute(
+                tx.execute(
                     schema::UPSERT_META_SQL,
                     params!["embedding_dimensions", dimensions.to_string()],
                 )?;
             }
         }
+        tx.commit()?;
 
         Ok(Self {
             db,
@@ -243,6 +251,7 @@ impl MemoryIndex {
             chunk_config: config,
             vec_available,
             embedding_dimensions: dimensions,
+            active_claim: std::sync::Mutex::new(None),
         })
     }
 
@@ -297,9 +306,6 @@ impl MemoryIndex {
         let new_chunks = chunk_markdown(content, &self.chunk_config);
         let path_str = path.to_string_lossy().to_string();
 
-        // Load existing chunks for this path
-        let existing = self.get_chunks_for_path(&path_str)?;
-
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
@@ -308,9 +314,13 @@ impl MemoryIndex {
         let mut result = ReindexResult::default();
         let mut seen_ids = std::collections::HashSet::new();
 
-        // Wrap all mutations in a transaction so partial failures don't leave
-        // the index inconsistent between chunks, FTS, and vec tables.
-        let tx = self.db.transaction()?;
+        // Acquire the write lock (`BEGIN IMMEDIATE`) BEFORE reading `existing`
+        // so concurrent sessions cannot modify `chunks` between our read and
+        // our contentless FTS5 `'delete'` command (which requires exact old text).
+        let tx = self
+            .db
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let existing = Self::get_chunks_for_path_in(&tx, &path_str)?;
 
         for (i, chunk) in new_chunks.iter().enumerate() {
             let chunk_id = format!("{}:{}", path_str, i);
@@ -646,12 +656,18 @@ impl MemoryIndex {
     /// (older than `stale_threshold_secs`). Returns `true` if claimed.
     /// Under SQLite's serialized writer model, at most one agent wins.
     pub fn try_claim_reindex(&self, stale_threshold_secs: i64) -> bool {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static CLAIM_NONCE: AtomicU64 = AtomicU64::new(1);
+
         let pid = std::process::id();
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs() as i64;
-        let claim_value = format!("{pid}:{now}");
+        let nonce = CLAIM_NONCE.fetch_add(1, Ordering::Relaxed);
+        // Format `{pid}:{now}:{nonce}`: SQLite `CAST(SUBSTR(..., INSTR(..., ':') + 1) AS INTEGER)`
+        // parses the leading `{now}` timestamp cleanly while giving every claim a unique owner token.
+        let claim_value = format!("{pid}:{now}:{nonce}");
         let stale_cutoff = now - stale_threshold_secs;
 
         let rows = self
@@ -666,14 +682,28 @@ impl MemoryIndex {
                 0
             });
 
-        rows == 1
+        if rows == 1 {
+            *self.active_claim.lock().unwrap_or_else(|p| p.into_inner()) = Some(claim_value);
+            true
+        } else {
+            false
+        }
     }
 
-    /// Release the reindex claim. Call after reindex completes.
+    /// Release the reindex claim if and only if this connection still owns it.
     pub fn release_claim(&self) {
-        let _ = self
-            .db
-            .execute("UPDATE meta SET value = '' WHERE key = 'reindex_claim'", []);
+        let Some(owner) = self
+            .active_claim
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take()
+        else {
+            return;
+        };
+        let _ = self.db.execute(
+            "UPDATE meta SET value = '' WHERE key = 'reindex_claim' AND value = ?1",
+            params![owner],
+        );
     }
 
     // -----------------------------------------------------------------------
@@ -686,19 +716,22 @@ impl MemoryIndex {
     /// chunks from deleted memory files remain searchable indefinitely.
     ///
     /// Deletes from all three tables (`chunks`, `chunks_fts`, `chunks_vec`) in
-    /// a single transaction so the index stays consistent even on partial failure.
+    /// a single `BEGIN IMMEDIATE` transaction so the read of `existing` and
+    /// the contentless FTS5 `'delete'` cannot race concurrent writers.
     ///
     /// Returns the number of chunks removed, which is 0 when the path was not
     /// previously indexed (idempotent).
     pub fn delete_path(&mut self, path: &Path) -> Result<usize, rusqlite::Error> {
         let path_str = path.to_string_lossy().to_string();
-        let existing = self.get_chunks_for_path(&path_str)?;
+        let tx = self
+            .db
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let existing = Self::get_chunks_for_path_in(&tx, &path_str)?;
 
         if existing.is_empty() {
             return Ok(0);
         }
 
-        let tx = self.db.transaction()?;
         for (chunk_id, record) in &existing {
             // Contentless FTS5 requires the original text for the 'delete' command.
             tx.execute(
@@ -723,12 +756,12 @@ impl MemoryIndex {
         Ok(existing.len())
     }
 
-    /// Get all existing chunks for a path, keyed by chunk ID.
-    fn get_chunks_for_path(
-        &self,
+    /// Get all existing chunks for a path within an active connection/transaction, keyed by chunk ID.
+    fn get_chunks_for_path_in(
+        conn: &rusqlite::Connection,
         path: &str,
     ) -> Result<HashMap<String, ChunkRecord>, rusqlite::Error> {
-        let mut stmt = self.db.prepare(
+        let mut stmt = conn.prepare(
             "SELECT rowid, id, path, start_line, end_line, text, hash, source, access_count, \
              created_at FROM chunks WHERE path = ?1",
         )?;
@@ -1361,5 +1394,139 @@ mod tests {
             "",
             "release_claim must reset the claim so doctor reports no stale lock"
         );
+    }
+
+    #[test]
+    fn inv_stor_27_concurrent_reindex_and_delete_preserves_fts5_integrity() {
+        let tmp = TempDir::new().unwrap();
+        let db_path = tmp.path().join("index.sqlite");
+        let storage_a = MemoryStorage::with_paths(tmp.path().join("g"), tmp.path().join("w"));
+        let storage_b = MemoryStorage::with_paths(tmp.path().join("g"), tmp.path().join("w"));
+        let mut idx_a =
+            MemoryIndex::open_or_create(&db_path, storage_a, MemoryIndexConfig::default(), 64)
+                .unwrap();
+        let mut idx_b =
+            MemoryIndex::open_or_create(&db_path, storage_b, MemoryIndexConfig::default(), 64)
+                .unwrap();
+        let target = tmp.path().join("MEMORY.md");
+        idx_a
+            .reindex_content(&target, "workspace", "alpha initial text")
+            .unwrap();
+
+        let p1 = db_path.clone();
+        let t1_path = target.clone();
+        let g1 = tmp.path().join("g");
+        let w1 = tmp.path().join("w");
+        let handle = std::thread::spawn(move || {
+            let mut idx = MemoryIndex::open_or_create(
+                &p1,
+                MemoryStorage::with_paths(g1, w1),
+                MemoryIndexConfig::default(),
+                64,
+            )
+            .unwrap();
+            for i in 0..20 {
+                idx.reindex_content(&t1_path, "workspace", &format!("thread_b_token_{i}"))
+                    .unwrap();
+            }
+        });
+        for i in 0..20 {
+            idx_a
+                .reindex_content(&target, "workspace", &format!("thread_a_token_{i}"))
+                .unwrap();
+        }
+        handle.join().unwrap();
+
+        // FTS5 integrity-check must pass with zero ghost postings.
+        idx_b
+            .db()
+            .execute(
+                "INSERT INTO chunks_fts(chunks_fts) VALUES('integrity-check')",
+                [],
+            )
+            .expect("FTS5 integrity-check must succeed after concurrent reindexes");
+
+        idx_b.delete_path(&target).unwrap();
+        idx_b
+            .db()
+            .execute(
+                "INSERT INTO chunks_fts(chunks_fts) VALUES('integrity-check')",
+                [],
+            )
+            .expect("FTS5 integrity-check must succeed after delete_path");
+    }
+
+    #[test]
+    fn inv_stor_28_release_claim_is_fenced_to_owner_token() {
+        let tmp = TempDir::new().unwrap();
+        let db_path = tmp.path().join("index.sqlite");
+        let idx_a = MemoryIndex::open_or_create(
+            &db_path,
+            MemoryStorage::with_paths(tmp.path().join("g"), tmp.path().join("w")),
+            MemoryIndexConfig::default(),
+            64,
+        )
+        .unwrap();
+        let idx_b = MemoryIndex::open_or_create(
+            &db_path,
+            MemoryStorage::with_paths(tmp.path().join("g"), tmp.path().join("w")),
+            MemoryIndexConfig::default(),
+            64,
+        )
+        .unwrap();
+
+        assert!(idx_a.try_claim_reindex(60));
+        // Simulate idx_a's claim expiring so idx_b reclaims it.
+        idx_a
+            .db()
+            .execute(
+                "UPDATE meta SET value = '9999:1:0' WHERE key = 'reindex_claim'",
+                [],
+            )
+            .unwrap();
+        assert!(idx_b.try_claim_reindex(60));
+        let b_claim = idx_b.get_reindex_claim();
+        assert!(!b_claim.is_empty());
+
+        // Stale idx_a calls release_claim: must NOT clear idx_b's live claim!
+        idx_a.release_claim();
+        assert_eq!(
+            idx_b.get_reindex_claim(),
+            b_claim,
+            "stale holder must not clear successor's live reindex_claim"
+        );
+
+        // Actual owner idx_b releasing DOES clear the claim.
+        idx_b.release_claim();
+        assert_eq!(idx_b.get_reindex_claim(), "");
+    }
+
+    #[test]
+    fn inv_stor_29_initialize_dimension_migration_is_atomic() {
+        let tmp = TempDir::new().unwrap();
+        let db_path = tmp.path().join("index.sqlite");
+        let idx_1 = MemoryIndex::open_or_create(
+            &db_path,
+            MemoryStorage::with_paths(tmp.path().join("g"), tmp.path().join("w")),
+            MemoryIndexConfig::default(),
+            64,
+        )
+        .unwrap();
+        drop(idx_1);
+
+        let idx_2 = MemoryIndex::open_or_create(
+            &db_path,
+            MemoryStorage::with_paths(tmp.path().join("g"), tmp.path().join("w")),
+            MemoryIndexConfig::default(),
+            128,
+        )
+        .unwrap();
+        let stored: String = idx_2
+            .db()
+            .query_row(schema::GET_META_SQL, params!["embedding_dimensions"], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(stored, "128");
     }
 }
