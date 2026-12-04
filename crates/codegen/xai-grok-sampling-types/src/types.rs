@@ -2945,8 +2945,41 @@ mod tests {
             assert_eq!(profile.request_metadata, case.request_metadata);
             assert_eq!(profile.session_auth, case.session_auth);
             assert_eq!(profile.xai_services, case.xai_services);
-            assert_eq!(profile.cache_policy, case.provider.profile().cache_policy);
-            assert_eq!(profile.compaction, case.provider.profile().compaction);
+            let affinity = profile.cache_policy.affinity;
+            assert_eq!(
+                affinity,
+                crate::CacheAffinityChannels {
+                    prompt_cache_key: matches!(
+                        case.provider,
+                        ModelProvider::Xai
+                            | ModelProvider::Codex
+                            | ModelProvider::Fireworks
+                            | ModelProvider::Meta
+                            | ModelProvider::OpenRouter
+                    ),
+                    x_grok_conv_id: case.provider == ModelProvider::Xai,
+                    codex_session_headers: case.provider == ModelProvider::Codex,
+                    fireworks_session: case.provider == ModelProvider::Fireworks,
+                    openrouter_session: case.provider == ModelProvider::OpenRouter,
+                    runinfra_session: case.provider == ModelProvider::Runinfra,
+                    opencode_go_session: case.provider == ModelProvider::OpenCodeGo,
+                },
+                "cache affinity for {}",
+                case.id
+            );
+            if case.provider == ModelProvider::Custom {
+                assert_eq!(profile.cache_policy, crate::CachePolicy::NONE);
+            }
+            assert_eq!(
+                profile.compaction,
+                if case.provider == ModelProvider::Codex {
+                    crate::ProviderCompaction::RemoteResponsesV2
+                } else {
+                    crate::ProviderCompaction::LocalSummary
+                },
+                "compaction for {}",
+                case.id
+            );
             assert_eq!(
                 profile.tool_search,
                 match case.provider {

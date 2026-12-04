@@ -258,6 +258,7 @@ mod tests {
 
     #[test]
     fn full_buffer_drops_oldest_chunk() {
+        assert_eq!(NESTED_TOOL_PROGRESS_CAPACITY, 64);
         let (sink, receiver) = nested_tool_progress_channel();
         for index in 0..=NESTED_TOOL_PROGRESS_CAPACITY {
             sink.push(NestedToolProgress::text(format!("chunk-{index}")));

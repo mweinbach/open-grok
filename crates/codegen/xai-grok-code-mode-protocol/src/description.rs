@@ -767,6 +767,41 @@ mod tests {
     }
 
     #[test]
+    fn exec_recognizes_only_the_first_line_and_preserves_the_body_verbatim() {
+        let body = "  text('hello')\r\n// @exec: {}\r\n";
+        assert_eq!(parse_exec_source(body).unwrap().code, body);
+        let source = format!(
+            "  // @exec: {{\"yield_time_ms\":9007199254740991,\"max_output_tokens\":0}}\r\n{body}"
+        );
+        assert_eq!(
+            parse_exec_source(&source).unwrap(),
+            ParsedExecSource {
+                code: body.into(),
+                yield_time_ms: Some(9_007_199_254_740_991),
+                max_output_tokens: Some(0),
+            }
+        );
+    }
+
+    #[test]
+    fn exec_rejects_missing_source_and_unsafe_limits() {
+        for input in [
+            "  ",
+            "// @exec: {}\n\t",
+            "// @exec: []\n1",
+            "// @exec: {\"other\":0}\n1",
+        ] {
+            assert!(parse_exec_source(input).is_err(), "{input}");
+        }
+        for field in ["yield_time_ms", "max_output_tokens"] {
+            for value in ["-1", "1.5", "9007199254740992"] {
+                let input = format!("// @exec: {{\"{field}\":{value}}}\n1");
+                assert!(parse_exec_source(&input).is_err(), "{input}");
+            }
+        }
+    }
+
+    #[test]
     fn normalize_identifier_rewrites_invalid_characters() {
         assert_eq!(
             "mcp__ologs__get_profile",

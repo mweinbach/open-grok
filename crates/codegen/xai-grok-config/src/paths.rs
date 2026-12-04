@@ -295,6 +295,27 @@ fn slugify(input: &str, max_len: usize) -> String {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn existing_upstream_state_never_selects_the_open_grok_home() {
+        let home = tempfile::tempdir().unwrap();
+        let upstream = home.path().join(".grok");
+        std::fs::create_dir(&upstream).unwrap();
+        std::fs::write(upstream.join("config.toml"), "").unwrap();
+
+        let expected = dunce::canonicalize(home.path()).unwrap().join(".opengrok");
+        for value in [None, Some(std::ffi::OsStr::new(""))] {
+            let (path, source) = super::resolve_grok_home_from(value, Some(home.path())).unwrap();
+            assert_eq!(source, super::GrokHomeSource::HomeDefault);
+            assert_eq!(path, expected);
+            assert_eq!(
+                super::grok_application_in(&path),
+                expected
+                    .join("bin")
+                    .join(format!("open-grok{}", std::env::consts::EXE_SUFFIX))
+            );
+        }
+    }
+
+    #[test]
     fn home_override_is_verbatim_and_empty_override_uses_namespaced_default() {
         let home = tempfile::tempdir().unwrap();
         let override_path = home.path().join("unresolved").join("..").join("state");

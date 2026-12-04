@@ -1607,6 +1607,8 @@ fn unix_file_id_ignores_mode_and_ctime() {
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().join("dest.toml");
     std::fs::write(&path, "x").expect("seed");
+    // File creation may already yield 0600 under a restrictive umask.
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o400)).expect("seed mode");
     let meta1 = std::fs::metadata(&path).expect("m1");
     let id1 = file_id_from_unix_meta(&meta1);
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).expect("chmod");
