@@ -26,7 +26,19 @@ case "${1:-}" in
         cargo clippy --locked --no-deps --lib -p xai-grok-code-mode-protocol -p xai-grok-config -p xai-grok-sampling-types
         cargo test --locked --lib -p xai-grok-sampling-types -p xai-grok-config \
             -p xai-grok-code-mode-protocol -p xai-grok-code-mode
-        focused xai-grok-memory experience::evaluation::
+        ;;
+    support)
+        focused xai-grok-memory experience::
+        focused xai-grok-test-support sandbox::tests::
+        focused xai-acp-lib forward_lines_capped completion_drain_preserves_notification_ordering
+        focused xai-grok-workspace default_mode_accept_edits_explicit_deny_takes_priority \
+            denied_mcp_servers_beat_allowlist allow_on_a_deny_only_card_is_a_denial \
+            shell_gate_merges_decisions_so_deny_beats_earlier_ask
+        focused xai-grok-update test_open_grok_release_platform_selects \
+            completion_destinations_keep_open_grok_and_grok_names_separate \
+            legacy_checksum_verification_fails_closed_when_required_or_mismatched
+        ;;
+    provider)
         focused xai-grok-agent test_parse_valid_full_definition test_parse_tools_and_disallowed_together
         focused xai-grok-telemetry closed_session_export_boundary_blocks_current_and_future_xai_telemetry
         focused xai-grok-hooks fail_open_then_deny_lets_deny_win
@@ -63,5 +75,5 @@ case "${1:-}" in
         cargo run --locked -p xai-grok-pager-bin --bin open-grok -- completions bash > "$scratch/completions"
         test -s "$scratch/completions"
         ;;
-    *) echo "usage: $0 {core|shell|pager}" >&2; exit 2 ;;
+    *) echo "usage: $0 {core|support|provider|shell|pager}" >&2; exit 2 ;;
 esac
