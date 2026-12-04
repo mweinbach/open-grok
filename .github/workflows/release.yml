@@ -135,6 +135,33 @@ jobs:
         shell: pwsh
         run: .\scripts\build-windows-release.ps1
 
+      - name: Smoke Windows installer against staged assets
+        shell: pwsh
+        env:
+          OPEN_GROK_NO_PATH_UPDATE: "1"
+        run: |
+          $env:OPENGROK_HOME = Join-Path $env:RUNNER_TEMP ([guid]::NewGuid().ToString())
+          $env:OPEN_GROK_BIN_DIR = Join-Path $env:OPENGROK_HOME 'bin'
+          $env:OPEN_GROK_RELEASE_BASE_URL = 'https://staged.invalid'
+          # Supply the two local assets at the installer's download boundary.
+          function Invoke-WebRequest {
+            param([uri]$Uri, [string]$OutFile, [switch]$UseBasicParsing)
+            if ($Uri.Host -ne 'staged.invalid') { throw "Unexpected host: $Uri" }
+            Copy-Item (Join-Path dist $Uri.Segments[-1]) $OutFile
+          }
+          try {
+            $version = (Get-Content OPEN_GROK_VERSION -TotalCount 1).Trim()
+            ./dist/install.ps1 -Version $version
+            $exe = Join-Path $env:OPEN_GROK_BIN_DIR 'open-grok.exe'
+            $expected = (Get-FileHash dist/open-grok-windows-x86_64.exe).Hash
+            if ((Get-FileHash $exe).Hash -ne $expected) { throw 'Installed bytes differ' }
+            $actual = & $exe --version
+            $commit = git rev-parse --short HEAD
+            if ($actual -notlike "*$version ($commit)*") { throw "Wrong build: $actual" }
+          } finally {
+            Remove-Item $env:OPENGROK_HOME -Recurse -Force -ErrorAction SilentlyContinue
+          }
+
       - name: Record Cargo cache source revision
         if: steps.cargo-cache.outputs.cache-hit != 'true'
         shell: bash
@@ -617,6 +644,23 @@ jobs:
           path: release-assets
           merge-multiple: true
 
+      - name: Verify the complete release before uploading
+        working-directory: release-assets
+        run: |
+          set -euo pipefail
+          binaries=(open-grok-{macos-aarch64,linux-aarch64,linux-x86_64,windows-x86_64.exe})
+          expected=(LICENSE THIRD-PARTY-NOTICES install.sh install.ps1)
+          for binary in "${binaries[@]}"; do
+            expected+=("$binary" "$binary.sha256")
+            test -s "$binary"
+            sha256sum "$binary" | cmp - "$binary.sha256"
+          done
+          diff -u <(printf '%s\n' "${expected[@]}" | sort) <(find . -mindepth 1 -printf '%P\n' | sort)
+          cmp LICENSE ../LICENSE
+          cmp THIRD-PARTY-NOTICES ../THIRD-PARTY-NOTICES
+          cmp install.sh ../install.sh
+          diff --strip-trailing-cr install.ps1 ../crates/codegen/xai-grok-pager/scripts/install.ps1
+
       - name: Publish exact assets
         shell: bash
         run: |
@@ -650,11 +694,32 @@ jobs:
           gh release download '${{ needs.resolve.outputs.tag }}' \
             --repo "$GITHUB_REPOSITORY" \
             --dir public-assets
-          for local_asset in release-assets/*; do
-            name="$(basename "$local_asset")"
-            cmp "$local_asset" "public-assets/$name"
-          done
+          diff -qr release-assets public-assets
           latest_tag="$(
             gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name
           )"
           test "$latest_tag" = '${{ needs.resolve.outputs.tag }}'
+
+      - name: Smoke public versioned and latest Linux installs
+        if: github.repository == 'mweinbach/open-grok'
+        env:
+          GH_TOKEN: ""
+          TAG: ${{ needs.resolve.outputs.tag }}
+          SOURCE: ${{ needs.resolve.outputs.sha }}
+        run: |
+          set -euo pipefail
+          smoke="$(mktemp -d)"
+          trap 'rm -rf "$smoke"' EXIT
+          for channel in versioned latest; do
+            export HOME="$smoke/$channel"
+            export OPENGROK_HOME="$HOME/state"
+            export OPEN_GROK_BIN_DIR="$HOME/bin"
+            mkdir -p "$HOME"
+            if [[ "$channel" == versioned ]]; then
+              bash public-assets/install.sh "$TAG"
+            else
+              bash public-assets/install.sh
+            fi
+            cmp public-assets/open-grok-linux-x86_64 "$OPEN_GROK_BIN_DIR/open-grok"
+            "$OPENGROK_HOME/bin/open-grok" --version | grep -F "${TAG#v} (${SOURCE:0:7}"
+          done
