@@ -69,17 +69,6 @@ The public command is `open-grok`. It can be installed beside the upstream
   GitHub release feed, verify version and SHA-256 before activation, and keep a
   canonical versioned binary under `OPENGROK_HOME`.
 
-The implementation and compatibility contract are documented in
-[`docs/code-mode-port.md`](docs/code-mode-port.md) and
-[`docs/codex-provider-port.md`](docs/codex-provider-port.md). The extension
-contract for adding providers, wire formats, and API-key or OAuth credentials
-is in [`docs/provider-architecture.md`](docs/provider-architecture.md).
-
-For AI coding agents and contributors working in this tree, start with
-[`AGENTS.md`](AGENTS.md) and the deep dives under
-[`docs/agents/`](docs/agents/) (architecture, agent runtime, file edits, TUI
-and config, providers, and development workflow).
-
 ## Install
 
 Prebuilt releases support **Apple Silicon macOS** (`arm64` / `aarch64`),
@@ -223,7 +212,7 @@ Codex carries `exec` as its native freeform custom tool with raw JavaScript;
 xAI carries the same runtime control as an ordinary function whose `source`
 field contains the JavaScript, because xAI Responses does not accept OpenAI's
 native custom-tool type. `wait` resumes or terminates a yielded cell in both
-routes. The V8 runtime persists for the active session, resets on timeline or
+routes. The JavaScript runtime persists for the active session, resets on timeline or
 incompatible provider changes, and is disposed when the session ends. The TUI
 and restored transcripts hide the outer `exec`/`wait` transport and show only
 decoded nested calls and their normal structured results. Hosted search remains
@@ -255,43 +244,13 @@ cargo build --locked -p xai-grok-pager-bin --bin open-grok
 ./target/debug/open-grok --version
 ```
 
-On Apple Silicon macOS, build the complete release asset set with:
+For macOS and Linux release builds, set `GROK_TOOLS_BUNDLE_RG_PATH` to a
+trusted native ripgrep 15.0.0 binary. Run the builder on the target platform.
 
-```sh
-./scripts/build-macos-release.sh
-```
-
-The script reads [`OPEN_GROK_VERSION`](OPEN_GROK_VERSION), injects it through
-`GROK_VERSION`, builds the hardened `release-dist` profile, strips and ad-hoc
-signs the binary, verifies its version and source commit, and writes these
-ignored local artifacts. Release builds require a clean worktree and embed a
-trusted local arm64 `rg` selected through `GROK_TOOLS_BUNDLE_RG_PATH` or `PATH`.
-The required version is ripgrep 15.0.0, matching the embedded-tool metadata.
-
-```text
-dist/open-grok-macos-aarch64
-dist/open-grok-macos-aarch64.sha256
-dist/install.sh
-dist/LICENSE
-dist/THIRD-PARTY-NOTICES
-```
-
-On Linux x86_64, build the verified release asset set with:
-
-```sh
-./scripts/build-linux-release.sh
-```
-
-The Linux builder embeds a trusted local x86_64 ripgrep 15.0.0 the same way,
-strips the ELF binary, and writes:
-
-```text
-dist/open-grok-linux-x86_64
-dist/open-grok-linux-x86_64.sha256
-dist/install.sh
-dist/LICENSE
-dist/THIRD-PARTY-NOTICES
-```
+| Platform | Release builder |
+| --- | --- |
+| Apple Silicon | [build-macos-release.sh](scripts/build-macos-release.sh) |
+| Linux x86_64 and arm64 | [build-linux-release.sh](scripts/build-linux-release.sh) |
 
 On 64-bit Windows, build the verified release asset set with:
 
@@ -302,14 +261,6 @@ On 64-bit Windows, build the verified release asset set with:
 The Windows builder uses `PROTOC` or `protoc.exe` from `PATH` when supplied.
 Otherwise it downloads the pinned official protoc 29.3 archive, verifies its
 SHA-256, and caches it under ignored `target/release-tools/`.
-
-```text
-dist/open-grok-windows-x86_64.exe
-dist/open-grok-windows-x86_64.exe.sha256
-dist/install.ps1
-dist/LICENSE
-dist/THIRD-PARTY-NOTICES
-```
 
 ## Compatibility with Grok Build
 
@@ -332,14 +283,8 @@ an upstream installation.
 | `crates/codegen/xai-grok-shell` | Agent runtime, sessions, provider routing, and headless modes |
 | `crates/codegen/xai-grok-code-mode*` | Codex-compatible Code Mode protocol and runtime |
 | `crates/codegen/xai-grok-tools` | Terminal, file, search, and other tool implementations |
-| `AGENTS.md` | Instructions for coding agents working in this repo |
-| `docs/` | Fork compatibility notes, release notes, and agent developer docs |
-| `docs/agents/` | Architecture, runtime, editing, TUI/config, providers, development |
-| `scripts/` | Release packaging helpers |
-
-> [!IMPORTANT]
-> The root `Cargo.toml` is generated. Treat it as read-only and make dependency
-> changes in the per-crate manifests.
+| `docs/releases/` | Release notes |
+| `scripts/` | Repository checks and release packaging |
 
 ## Upstream provenance and license
 
@@ -355,16 +300,12 @@ unrelated histories. Additional compatible improvements from Grok Build
 `1.0.6` snapshot `19d42e35c07a9c9244f03f6df0c4c353f970d4f9` (2026-08-19)
 were selectively replayed, including unhealthy-repository session recovery,
 keyboard-driven prompt selection, authenticated hook environment expansion,
-and sanitized MCP server/tool icon metadata. Codex behavior is ported from a
-pinned revision of
-[`openai/codex`](https://github.com/openai/codex). The pinned commits and
-deliberate compatibility differences are recorded in the documents linked above.
+and sanitized MCP server/tool icon metadata. The
+[Code Mode notice](crates/codegen/xai-grok-code-mode/NOTICE) identifies the
+source revision of [OpenAI Codex](https://github.com/openai/codex).
 
-The current working-tree migration targets Grok Build `1.0.13`, snapshot
-`bb7f39d5858cbf5e00de639367f59debbdcb0138` (2026-08-31). Integration and
-verification are tracked in the [parity ledger](docs/upstream/1.0.13-parity.md);
-this is not a claim that a new release has been published. Open Grok retains
-its provider boundaries, namespaced state, Code Mode, and release infrastructure.
+The [Grok Build 1.0.13 integration record](https://github.com/mweinbach/open-grok/blob/d8751030efa721a62ef1f8421eda8e2ccb3b8d92/docs/upstream/1.0.13-parity.md)
+covers snapshot `bb7f39d5858cbf5e00de639367f59debbdcb0138` (2026-08-31).
 
 This community fork is not affiliated with, sponsored by, or endorsed by xAI,
 SpaceXAI, or OpenAI. Grok, ChatGPT, Codex, and related marks belong to their
@@ -375,8 +316,3 @@ First-party source is licensed under the **Apache License, Version 2.0**; see
 attribution. See [`THIRD-PARTY-NOTICES`](THIRD-PARTY-NOTICES),
 [`crates/codegen/xai-grok-tools/THIRD_PARTY_NOTICES.md`](crates/codegen/xai-grok-tools/THIRD_PARTY_NOTICES.md),
 and [`third_party/NOTICE`](third_party/NOTICE).
-
-Every binary GitHub Release must upload `LICENSE` and `THIRD-PARTY-NOTICES`
-beside the core binary, checksum, and installer assets. Publish the release as a
-full GitHub Release, not a GitHub prerelease, so the documented
-`/releases/latest/download` installer URL resolves.

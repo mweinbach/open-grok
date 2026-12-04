@@ -2,14 +2,6 @@
 
 Crash handler for SIGBUS/SIGSEGV/SIGABRT (Unix) plus Windows SEH, with best-effort backtrace capture.
 
-## How it works
-
-On crash, `install()` writes a binary blob (`GCRX` format) to `crash_dir/last-crash.bin` and restores the terminal with pre-computed escape sequences. The handler uses only async-signal-safe operations for file I/O, terminal restore, and re-raise.
-
-On next launch, `check_previous_crash()` reads the blob, resolves IPs to symbols with `backtrace`, writes `last-crash-report.txt`, and archives it (keeping the last 5 reports).
-
-Unix `install()` uses `sigaction` for SIGBUS, SIGSEGV, and SIGABRT (`panic = "abort"`). Windows uses `SetUnhandledExceptionFilter`; `abort()` on Windows is not captured.
-
 ## Limitations
 
 ### Frame capture is best-effort
