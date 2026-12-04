@@ -1,0 +1,58 @@
+name: Repository contracts
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  repository:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check pull request changes
+        if: github.event_name == 'pull_request'
+        shell: bash
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          git merge-base "$BASE" "$HEAD_SHA"
+          if [[ -n "$(git rev-list --max-parents=0 "$BASE..$HEAD_SHA")" ]]; then
+            echo "Pull request imports an unrelated Git history" >&2
+            exit 1
+          fi
+          git diff --check "$BASE...$HEAD_SHA"
+          git diff --exit-code "$BASE...$HEAD_SHA" -- Cargo.toml
+          git log --no-merges --format=%s "$BASE..$HEAD_SHA" |
+            awk 'length > 72 { print "Commit subject exceeds 72 characters: " $0; bad=1 } END {exit bad}'
+          git diff --diff-filter=ACMR --name-only -z "$BASE...$HEAD_SHA" -- '*.rs' |
+            xargs -0 -r rustfmt --edition 2024 --config skip_children=true --check --
+      - run: python3 -B -m unittest discover -s scripts
+
+  rust:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [core, shell, pager]
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y protobuf-compiler libssl-dev pkg-config
+          echo "PROTOC=$(command -v protoc)" >> "$GITHUB_ENV"
+      - run: scripts/check-contracts.sh "${{ matrix.suite }}"
