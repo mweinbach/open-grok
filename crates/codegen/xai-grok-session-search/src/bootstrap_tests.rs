@@ -118,6 +118,7 @@ fn read_marker(db_path: &Path) -> Option<String> {
 }
 
 #[tokio::test]
+#[serial_test::serial(search_cache_epoch)]
 async fn test_claimant_reindexes_even_when_marker_exists() {
     let tmp = tempfile::TempDir::new().unwrap();
     let db_path = search_db_path(tmp.path());
@@ -127,7 +128,7 @@ async fn test_claimant_reindexes_even_when_marker_exists() {
     bootstrap_with_lease_inner(
         tmp.path(),
         &source,
-        no_content,
+        Extractor::Plain(no_content),
         index_on,
         &Arc::new(BootstrapProgress::default()),
         &TEST_TIMING,
@@ -185,7 +186,7 @@ async fn test_waiter_adopts_peer_marker_without_reindexing() {
     bootstrap_with_lease_inner(
         tmp.path(),
         &source,
-        no_content,
+        Extractor::Plain(no_content),
         index_on,
         &Arc::new(BootstrapProgress::default()),
         &TEST_TIMING,
@@ -213,7 +214,7 @@ async fn test_try_bootstrap_returns_at_once_when_peer_holds_claim() {
     try_bootstrap_with_lease(
         tmp.path(),
         &source,
-        no_content,
+        Extractor::Plain(no_content),
         index_on,
         &Arc::new(BootstrapProgress::default()),
     )
@@ -239,7 +240,7 @@ async fn test_recheck_adopts_marker_completed_after_its_probe() {
     try_bootstrap_with_lease(
         tmp.path(),
         &source,
-        no_content,
+        Extractor::Plain(no_content),
         index_on,
         &Arc::new(BootstrapProgress::default()),
     )
@@ -269,7 +270,7 @@ async fn test_waiter_gives_up_after_peer_wait() {
     bootstrap_with_lease_inner(
         tmp.path(),
         &source,
-        no_content,
+        Extractor::Plain(no_content),
         index_on,
         &Arc::new(BootstrapProgress::default()),
         &TEST_TIMING,
@@ -282,6 +283,7 @@ async fn test_waiter_gives_up_after_peer_wait() {
 }
 
 #[test]
+#[serial_test::serial(search_cache_epoch)]
 fn test_shared_index_reopens_after_epoch_change() {
     let tmp = tempfile::TempDir::new().unwrap();
     let db_path = search_db_path(tmp.path());
@@ -331,6 +333,7 @@ fn test_clear_last_bootstrap_at() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial(search_cache_epoch)]
 async fn test_concurrent_gates_single_flight() {
     let tmp = tempfile::TempDir::new().unwrap();
     let root = tmp.path().to_path_buf();
@@ -359,7 +362,7 @@ async fn test_concurrent_gates_single_flight() {
             let result = bootstrap_with_lease_inner(
                 &root_a,
                 &source_a,
-                no_content,
+                Extractor::Plain(no_content),
                 index_on,
                 &pa,
                 &CONTENDED_TIMING,
@@ -374,7 +377,7 @@ async fn test_concurrent_gates_single_flight() {
             let result = bootstrap_with_lease_inner(
                 &root_b,
                 &source_b,
-                no_content,
+                Extractor::Plain(no_content),
                 index_on,
                 &pb,
                 &CONTENDED_TIMING,
@@ -435,7 +438,7 @@ async fn test_search_off_mid_bootstrap_withholds_the_marker() {
     reindex_all(
         tmp.path(),
         &source,
-        no_content,
+        Extractor::Plain(no_content),
         index_off,
         &progress,
         &token,
@@ -461,7 +464,7 @@ async fn test_search_off_skips_the_lease_claim() {
     bootstrap_with_lease(
         tmp.path(),
         &source,
-        no_content,
+        Extractor::Plain(no_content),
         index_off,
         &Arc::new(BootstrapProgress::default()),
     )
@@ -476,4 +479,153 @@ async fn test_search_off_skips_the_lease_claim() {
         !crate::db::search_index_exists(tmp.path()),
         "claiming the lease would create the database the switch exists to prevent",
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bootstrap_task_backlog_is_bounded_for_ten_thousand_sessions() {
+    use std::sync::atomic::AtomicUsize;
+    use tokio::sync::{Notify, Semaphore};
+
+    const JOBS: usize = 10_000;
+    let limit = BOOTSTRAP_MAX_CONCURRENT.max(1);
+    let gate = Arc::new(Semaphore::new(0));
+    let started = Arc::new(AtomicUsize::new(0));
+    let active = Arc::new(AtomicUsize::new(0));
+    let max_active = Arc::new(AtomicUsize::new(0));
+    let submitted = Arc::new(AtomicUsize::new(0));
+    let completed = Arc::new(AtomicUsize::new(0));
+    let all_started = Arc::new(Notify::new());
+
+    let producer = tokio::spawn({
+        let gate = Arc::clone(&gate);
+        let started = Arc::clone(&started);
+        let active = Arc::clone(&active);
+        let max_active = Arc::clone(&max_active);
+        let submitted = Arc::clone(&submitted);
+        let completed = Arc::clone(&completed);
+        let all_started = Arc::clone(&all_started);
+        async move {
+            let mut tasks = BoundedIndexTasks::new();
+            let mut max_spawned = 0;
+            for _ in 0..JOBS {
+                let gate = Arc::clone(&gate);
+                let started = Arc::clone(&started);
+                let active = Arc::clone(&active);
+                let max_active = Arc::clone(&max_active);
+                let completed = Arc::clone(&completed);
+                let all_started = Arc::clone(&all_started);
+                tasks
+                    .spawn(async move {
+                        let running = active.fetch_add(1, Ordering::SeqCst) + 1;
+                        max_active.fetch_max(running, Ordering::SeqCst);
+                        if started.fetch_add(1, Ordering::SeqCst) + 1 == limit {
+                            all_started.notify_one();
+                        }
+                        gate.acquire().await.unwrap().forget();
+                        active.fetch_sub(1, Ordering::SeqCst);
+                        completed.fetch_add(1, Ordering::SeqCst);
+                    })
+                    .await;
+                max_spawned = max_spawned.max(tasks.tasks.len());
+                submitted.fetch_add(1, Ordering::SeqCst);
+            }
+            tasks.drain().await;
+            max_spawned
+        }
+    });
+
+    tokio::time::timeout(Duration::from_secs(10), all_started.notified())
+        .await
+        .expect("initial tasks did not start");
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while submitted.load(Ordering::SeqCst) < limit {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("initial tasks were not submitted");
+    assert_eq!(submitted.load(Ordering::SeqCst), limit);
+    assert_eq!(started.load(Ordering::SeqCst), limit);
+    gate.add_permits(JOBS);
+
+    let max_spawned = producer.await.unwrap();
+    assert_eq!(submitted.load(Ordering::SeqCst), JOBS);
+    assert_eq!(completed.load(Ordering::SeqCst), JOBS);
+    assert_eq!(active.load(Ordering::SeqCst), 0);
+    assert!(max_spawned <= limit);
+    assert!(max_active.load(Ordering::SeqCst) <= limit);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial(search_cache_epoch)]
+async fn test_launch_adopts_marker_written_before_first_claim() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let root = tmp.path().to_path_buf();
+    let storage = FakeSource::with_ids(&["s1"], Arc::new(AtomicBool::new(true)));
+    with_search_index(&search_db_path(&root), |_| Ok(())).unwrap();
+
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    *super::TEST_PAUSE_AFTER_MARKER_SNAPSHOT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some((root.clone(), release_rx));
+
+    let progress = Arc::new(BootstrapProgress::default());
+    let late_root = root.clone();
+    let late_storage = FakeSource::with_ids(&["s1"], Arc::new(AtomicBool::new(true)));
+    let late_progress = Arc::clone(&progress);
+    let late = tokio::spawn(async move {
+        bootstrap_with_lease_inner(
+            &late_root,
+            &late_storage,
+            Extractor::Plain(no_content),
+            index_on,
+            &late_progress,
+            &TEST_TIMING,
+            BootstrapRole::Launch,
+        )
+        .await
+    });
+
+    // Wait until the late gate has snapped the empty marker and parked. The
+    // gate reaches the pause after disk I/O, so budget for a busy machine
+    // (a tight poll window flakes under full-suite parallel load) — but the
+    // loop exits as soon as the pause is observed.
+    let pause_deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while super::TEST_PAUSE_AFTER_MARKER_SNAPSHOT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_some()
+    {
+        assert!(
+            std::time::Instant::now() < pause_deadline,
+            "late gate never reached the post-snapshot pause"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    bootstrap_with_lease_inner(
+        &root,
+        &storage,
+        Extractor::Plain(no_content),
+        index_on,
+        &Arc::new(BootstrapProgress::default()),
+        &TEST_TIMING,
+        BootstrapRole::Launch,
+    )
+    .await
+    .unwrap();
+    assert!(
+        has_completed_bootstrap_marker(&root).await == Some(true),
+        "peer must leave a completion marker before the late claim"
+    );
+
+    release_tx.send(()).expect("late gate still waiting");
+    let late = late.await.expect("late task panicked");
+    assert!(late.is_ok(), "late gate: {late:?}");
+    assert_eq!(
+        progress.total.load(Ordering::Relaxed),
+        0,
+        "late first claim must adopt the peer marker, not reindex"
+    );
+    assert!(!has_bootstrap_claim(&search_db_path(&root)).unwrap());
 }

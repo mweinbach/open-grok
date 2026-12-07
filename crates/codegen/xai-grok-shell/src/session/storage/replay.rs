@@ -385,20 +385,14 @@ fn rewind_filtered_live(raw: &str) -> Vec<&str> {
 /// `compaction_checkpoints/*.json`) so legacy unmarked `exec`/`wait` wrappers
 /// are suppressed consistently across all replay paths without guessing by title.
 fn load_known_transport_ids_for_updates(updates_path: &Path) -> HashSet<acp::ToolCallId> {
-    let mut ids = HashSet::new();
     let Some(session_dir) = updates_path.parent() else {
-        return ids;
+        return HashSet::new();
     };
 
+    // Ignore an unreadable history as a whole, including late gzip/UTF-8
+    // failures. Compaction artifacts can still supply IDs independently.
     let chat_path = session_dir.join(super::CHAT_HISTORY_FILE);
-    if let Ok(raw) = xai_file_utils::session_file::read_to_string(&chat_path) {
-        let items: Vec<xai_grok_sampling_types::ConversationItem> = raw
-            .lines()
-            .filter(|l| !l.trim().is_empty())
-            .filter_map(|l| serde_json::from_str(l).ok())
-            .collect();
-        collect_transport_ids_from_history(&items, &mut ids);
-    }
+    let mut ids = chat_history_transport_ids(&chat_path).unwrap_or_default();
 
     #[derive(serde::Deserialize)]
     struct RequestHistory {
@@ -438,57 +432,69 @@ fn load_known_transport_ids_for_updates(updates_path: &Path) -> HashSet<acp::Too
     ids
 }
 
+fn chat_history_transport_ids(path: &Path) -> io::Result<HashSet<acp::ToolCallId>> {
+    use std::io::BufRead;
+
+    let mut reader = io::BufReader::new(xai_file_utils::session_file::open(path)?);
+    let mut line = String::new();
+    let mut ids = HashSet::new();
+    let mut code_mode_turn = false;
+    while reader.read_line(&mut line)? != 0 {
+        if let Ok(item) = serde_json::from_str(&line) {
+            record_transport_ids(&item, &mut code_mode_turn, &mut ids);
+        }
+        line.clear();
+    }
+    Ok(ids)
+}
+
 fn collect_transport_ids_from_history(
     conversation: &[xai_grok_sampling_types::ConversationItem],
     ids: &mut HashSet<acp::ToolCallId>,
 ) {
     let mut code_mode_turn = false;
     for item in conversation {
-        match item {
-            xai_grok_sampling_types::ConversationItem::User(user)
-                if user.synthetic_reason.is_none() =>
-            {
-                code_mode_turn = false;
-            }
-            xai_grok_sampling_types::ConversationItem::Assistant(assistant) => {
-                let is_exec = |call: &xai_grok_sampling_types::ToolCall| {
-                    if call.name != xai_grok_code_mode_protocol::PUBLIC_TOOL_NAME {
-                        return false;
-                    }
-                    if call.is_custom() {
-                        return true;
-                    }
-                    serde_json::from_str::<serde_json::Value>(&call.arguments)
-                        .ok()
-                        .and_then(|v| v.as_object().cloned())
-                        .is_some_and(|obj| {
-                            obj.get("source").is_some_and(serde_json::Value::is_string)
-                                && obj.keys().all(|k| {
-                                    matches!(k.as_str(), "source" | "yield_time_ms" | "max_tokens")
-                                })
-                        })
-                };
-                if assistant.tool_calls.iter().any(is_exec) {
-                    code_mode_turn = true;
-                }
-                for call in &assistant.tool_calls {
-                    let is_wait = code_mode_turn
-                        && !call.is_custom()
-                        && call.name == xai_grok_code_mode_protocol::WAIT_TOOL_NAME
-                        && serde_json::from_str::<serde_json::Value>(&call.arguments)
-                            .ok()
-                            .is_some_and(|v| {
-                                v.get("cell_id").is_some_and(serde_json::Value::is_string)
-                            });
-                    if is_exec(call) || is_wait {
-                        ids.insert(acp::ToolCallId::new(std::sync::Arc::from(
-                            call.call_id().to_string(),
-                        )));
-                    }
-                }
-            }
-            _ => {}
+        record_transport_ids(item, &mut code_mode_turn, ids);
+    }
+}
+
+fn record_transport_ids(
+    item: &xai_grok_sampling_types::ConversationItem,
+    code_mode_turn: &mut bool,
+    ids: &mut HashSet<acp::ToolCallId>,
+) {
+    use xai_grok_sampling_types::ConversationItem;
+    match item {
+        ConversationItem::User(user) if user.synthetic_reason.is_none() => {
+            *code_mode_turn = false;
         }
+        ConversationItem::Assistant(assistant) => {
+            // An exec enables waits anywhere in the same assistant item,
+            // even when a wait precedes it in the tool-call array.
+            for call in &assistant.tool_calls {
+                if call.name == xai_grok_code_mode_protocol::PUBLIC_TOOL_NAME
+                    && (call.is_custom()
+                        || serde_json::from_str(&call.arguments)
+                            .is_ok_and(|v| super::is_legacy_function_envelope_exec_input(&v)))
+                {
+                    *code_mode_turn = true;
+                    ids.insert(acp::ToolCallId::new(call.call_id()));
+                }
+            }
+            if *code_mode_turn {
+                for call in &assistant.tool_calls {
+                    if call.name == xai_grok_code_mode_protocol::WAIT_TOOL_NAME
+                        && !call.is_custom()
+                        && serde_json::from_str::<serde_json::Value>(&call.arguments).is_ok_and(
+                            |v| v.get("cell_id").is_some_and(serde_json::Value::is_string),
+                        )
+                    {
+                        ids.insert(acp::ToolCallId::new(call.call_id()));
+                    }
+                }
+            }
+        }
+        _ => {}
     }
 }
 
@@ -693,6 +699,34 @@ mod gzip_tests {
     use super::*;
     use flate2::{Compression, write::GzEncoder};
     use std::io::Write;
+
+    #[test]
+    fn history_transport_ids_follow_turns_and_discard_partial_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(super::super::CHAT_HISTORY_FILE);
+        let updates = dir.path().join(super::super::UPDATES_FILE);
+        let history = r#"{"type":"assistant","content":"","tool_calls":[{"name":"wait","id":"early","arguments":"{\"cell_id\":\"1\"}"},{"name":"exec","id":"run","arguments":"{\"source\":\"code\"}"}]}
+malformed line
+{"type":"user","content":[],"synthetic_reason":"auto_continue"}
+{"type":"assistant","content":"","tool_calls":[{"name":"wait","id":"later","arguments":"{\"cell_id\":\"2\"}"}]}
+{"type":"user","content":[]}
+{"type":"assistant","content":"","tool_calls":[{"name":"wait","id":"plugin","arguments":"{\"cell_id\":\"3\"}"}]}"#;
+        let expected = HashSet::from(["early", "run", "later"].map(acp::ToolCallId::new));
+        std::fs::write(&path, history).unwrap();
+        assert_eq!(load_known_transport_ids_for_updates(&updates), expected);
+
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
+        encoder.write_all(history.as_bytes()).unwrap();
+        let mut gzip = encoder.finish().unwrap();
+        std::fs::write(&path, &gzip).unwrap();
+        assert_eq!(load_known_transport_ids_for_updates(&updates), expected);
+
+        gzip.pop();
+        std::fs::write(&path, gzip).unwrap();
+        assert!(load_known_transport_ids_for_updates(&updates).is_empty());
+        std::fs::write(&path, [history.as_bytes(), b"\n\xff"].concat()).unwrap();
+        assert!(load_known_transport_ids_for_updates(&updates).is_empty());
+    }
 
     #[test]
     fn gzip_typed_replay_matches_plain_and_rejects_corruption() {

@@ -802,7 +802,7 @@ pub enum ToolCallKind {
 
 const CUSTOM_TOOL_CALL_ID_PREFIX: &str = "__xai_custom_tool_call__";
 
-pub use xai_grok_tools::implementations::codex::multi_agent_wire::{
+pub use xai_tool_types::multi_agent_wire::{
     decode_function_call_id as decode_codex_function_call_id,
     encode_function_call as encode_codex_function_call,
     private_function_arguments as codex_private_function_arguments,
@@ -1854,11 +1854,15 @@ impl ConversationRequest {
             {
                 let flattened = conversation_item_to_input_items(item);
                 for (offset, call) in assistant.tool_calls.iter().enumerate() {
-                    if let Some(value) = xai_grok_tools::implementations::codex::multi_agent_wire::restore_function_call(
-                        &call.id, &call.name, &call.arguments,
+                    if let Some(value) = xai_tool_types::multi_agent_wire::restore_function_call(
+                        &call.id,
+                        &call.name,
+                        &call.arguments,
                     ) {
                         replacements.push(RawInputItemReplacement {
-                            input_item_index: input_item_index + flattened.len() - assistant.tool_calls.len() + offset,
+                            input_item_index: input_item_index + flattened.len()
+                                - assistant.tool_calls.len()
+                                + offset,
                             value,
                         });
                     }

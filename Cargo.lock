@@ -14548,7 +14548,6 @@ dependencies = [
  "xai-dirs",
  "xai-fast-worktree",
  "xai-file-utils",
- "xai-grok-active-sessions",
  "xai-grok-agent",
  "xai-grok-announcements",
  "xai-grok-config",
@@ -14560,6 +14559,8 @@ dependencies = [
  "xai-grok-mermaid",
  "xai-grok-pager-pty-harness",
  "xai-grok-pager-render",
+ "xai-grok-pager-search",
+ "xai-grok-pager-widgets",
  "xai-grok-plugin-marketplace",
  "xai-grok-sandbox",
  "xai-grok-shell",
@@ -14641,9 +14642,7 @@ dependencies = [
  "unicode-width 0.2.0",
  "uuid",
  "xai-grok-pager",
- "xai-grok-pager-diff",
  "xai-grok-shell",
- "xai-grok-status-line",
  "xai-grok-version",
  "xai-ratatui-inline",
  "xai-token-estimation",
@@ -14731,6 +14730,39 @@ dependencies = [
 ]
 
 [[package]]
+name = "xai-grok-pager-search"
+version = "0.1.0"
+dependencies = [
+ "nucleo",
+ "regex",
+ "serde_json",
+ "tracing",
+ "xai-grok-config",
+]
+
+[[package]]
+name = "xai-grok-pager-widgets"
+version = "0.1.0"
+dependencies = [
+ "ansi-to-tui",
+ "chrono",
+ "crossterm",
+ "ratatui",
+ "regex",
+ "serde",
+ "serde_json",
+ "serial_test",
+ "tempfile",
+ "textwrap",
+ "tracing",
+ "unicode-width 0.2.0",
+ "xai-grok-config",
+ "xai-grok-pager-render",
+ "xai-grok-pager-search",
+ "xai-ratatui-textarea",
+]
+
+[[package]]
 name = "xai-grok-paths"
 version = "0.1.0"
 dependencies = [
@@ -14807,7 +14839,7 @@ dependencies = [
  "tracing",
  "xai-circuit-breaker",
  "xai-grok-compaction",
- "xai-grok-tools",
+ "xai-tool-types",
 ]
 
 [[package]]
@@ -14862,23 +14894,42 @@ dependencies = [
 ]
 
 [[package]]
+name = "xai-grok-session-metrics"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "ctor",
+ "libc",
+ "serde",
+ "serde_json",
+ "tdigests",
+ "tokio",
+ "tracing",
+ "xai-grok-sampler",
+ "xai-grok-sampling-types",
+ "xai-grok-telemetry",
+]
+
+[[package]]
 name = "xai-grok-session-search"
 version = "0.1.0"
 dependencies = [
  "async-trait",
  "blake3",
  "chrono",
+ "ctor",
  "fs2",
  "parking_lot",
  "rusqlite",
  "serde",
  "serde_json",
+ "serial_test",
  "tempfile",
  "tokio",
  "tracing",
  "uuid",
  "xai-grok-config",
- "xai-grok-telemetry",
+ "xai-grok-unified-log",
  "xai-sqlite-journal",
 ]
 
@@ -14927,13 +14978,11 @@ dependencies = [
  "backon",
  "base64 0.22.1",
  "blake3",
- "bm25",
  "bytes",
  "chrono",
  "clap",
  "criterion",
  "ctor",
- "dashmap",
  "dhat",
  "dirs 6.0.0",
  "dunce",
@@ -14942,7 +14991,6 @@ dependencies = [
  "fs2",
  "futures",
  "futures-util",
- "gcloud-storage",
  "gethostname",
  "git2",
  "glob",
@@ -14974,7 +15022,6 @@ dependencies = [
  "reqwest-middleware 0.4.2",
  "ring",
  "rsa",
- "rusqlite",
  "rustls",
  "rustls-native-certs",
  "semver",
@@ -14988,7 +15035,6 @@ dependencies = [
  "siphasher",
  "strum 0.27.2",
  "tar",
- "tdigests",
  "tempfile",
  "thiserror 2.0.18",
  "tokio",
@@ -15043,6 +15089,7 @@ dependencies = [
  "xai-grok-sampling-types",
  "xai-grok-sandbox",
  "xai-grok-session-events",
+ "xai-grok-session-metrics",
  "xai-grok-session-search",
  "xai-grok-shared",
  "xai-grok-shell-base",
@@ -15051,6 +15098,7 @@ dependencies = [
  "xai-grok-subagent-resolution",
  "xai-grok-telemetry",
  "xai-grok-test-support",
+ "xai-grok-tool-search",
  "xai-grok-tools",
  "xai-grok-version",
  "xai-grok-workspace",
@@ -15058,7 +15106,6 @@ dependencies = [
  "xai-hunk-tracker",
  "xai-interjection-core",
  "xai-prompt-queue",
- "xai-sqlite-journal",
  "xai-system-power",
  "xai-test-utils",
  "xai-token-estimation",
@@ -15068,7 +15115,6 @@ dependencies = [
  "xai-tracing-macros",
  "xai-tty-utils",
  "xai-workflow",
- "zstd",
 ]
 
 [[package]]
@@ -15194,6 +15240,7 @@ dependencies = [
  "xai-grok-secrets",
  "xai-grok-session-events",
  "xai-grok-test-support",
+ "xai-grok-unified-log",
  "xai-grok-version",
  "xai-mixpanel",
  "xai-token-estimation",
@@ -15226,6 +15273,16 @@ dependencies = [
  "url",
  "xai-acp-lib",
  "xai-tty-utils",
+]
+
+[[package]]
+name = "xai-grok-tool-search"
+version = "0.1.0"
+dependencies = [
+ "bm25",
+ "serde_json",
+ "xai-grok-workspace-types",
+ "xai-tool-types",
 ]
 
 [[package]]
@@ -15300,8 +15357,6 @@ dependencies = [
  "xai-computer-hub-sdk",
  "xai-file-utils",
  "xai-grok-auth",
- "xai-grok-code-mode",
- "xai-grok-code-mode-protocol",
  "xai-grok-config",
  "xai-grok-env",
  "xai-grok-extra-ca",
@@ -15310,7 +15365,6 @@ dependencies = [
  "xai-grok-test-support",
  "xai-grok-tools-api",
  "xai-grok-version",
- "xai-grok-workspace-types",
  "xai-interjection-core",
  "xai-test-utils",
  "xai-token-estimation",
@@ -15333,6 +15387,20 @@ dependencies = [
  "tonic-prost",
  "xai-proto-build",
  "xai-tool-protocol",
+]
+
+[[package]]
+name = "xai-grok-unified-log"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "ctor",
+ "serde",
+ "serde_json",
+ "strum 0.27.2",
+ "tempfile",
+ "tracing",
+ "xai-grok-config",
 ]
 
 [[package]]

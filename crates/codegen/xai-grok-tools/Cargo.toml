@@ -17,13 +17,10 @@ fs2 = { workspace = true }
 educe = { workspace = true, features = ["Debug"] }
 async-openai = { workspace = true }
 xai-tty-utils = { workspace = true }
-xai-grok-code-mode = { path = "../xai-grok-code-mode" }
-xai-grok-code-mode-protocol = { path = "../xai-grok-code-mode-protocol" }
 xai-grok-auth = { workspace = true }
 xai-grok-config = { path = "../xai-grok-config" }
 xai-grok-extra-ca = { workspace = true }
 xai-grok-tools-api = { path = "../xai-grok-tools-api" }
-xai-grok-workspace-types = { path = "../xai-grok-workspace-types" }
 xai-grok-version = { workspace = true }
 xai-interjection-core = { workspace = true }
 xai-token-estimation = { workspace = true }
@@ -122,7 +119,9 @@ xai-test-utils = { workspace = true }
 
 [build-dependencies]
 zstd = { workspace = true }
-reqwest = { workspace = true, features = ["blocking", "rustls-tls"] }
+# Cargo builds a separate host client for asset downloads. Avoid compiling the
+# runtime client's JSON, multipart, streaming and HTTP/2 features a second time.
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls", "socks"] }
 flate2 = { workspace = true }
 sha2 = { workspace = true }
 tar = { workspace = true }

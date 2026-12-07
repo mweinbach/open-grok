@@ -112,6 +112,11 @@ impl Reducer for AcpReducer {
     fn reduce(&mut self, event: StreamEvent) -> Vec<Value> {
         let line = match event {
             StreamEvent::AgentMessage(data) => AcpLine::Text { data },
+            StreamEvent::AgentDraft(data) => {
+                let mut line = to_line(&AcpLine::Text { data });
+                line["provisional"] = true.into();
+                return vec![line];
+            }
             StreamEvent::AgentThought(data) => AcpLine::Thought { data },
             StreamEvent::ToolCall(tc) => AcpLine::ToolCall {
                 tool_call_id: tc.tool_call_id,

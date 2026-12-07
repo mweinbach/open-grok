@@ -29,7 +29,7 @@ mod codebase_index;
 pub use codebase_index::{CodebaseIndexManager, get_index_cache_path};
 
 mod fs;
-pub use fs::{AsyncFileSystem, AsyncFsWrapper, FsError, bytes_to_string};
+pub use fs::{AsyncFileSystem, AsyncFsWrapper, FileRevision, FsError, bytes_to_string};
 
 mod local_fs;
 pub use local_fs::LocalFs;

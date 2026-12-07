@@ -298,6 +298,8 @@ async fn spawn(mut ctx: ToolCallContext, input: SpawnAgentInput) -> Result<ToolO
         .run(
             ctx,
             xai_tool_types::TaskToolInput {
+                structured_report: false,
+
                 task_id: None,
                 description: task_name,
                 prompt: "Complete the task in the agent message supplied with this turn."

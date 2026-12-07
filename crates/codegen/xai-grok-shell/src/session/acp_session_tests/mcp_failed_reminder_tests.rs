@@ -34,7 +34,7 @@ async fn failed_reminders(actor: &SessionActor) -> Vec<String> {
 /// The server appears in the tool metadata snapshot (which feeds `connected_server_summaries`) with its failure state cleared.
 async fn connect_server(actor: &SessionActor, name: &str) {
     {
-        let mut snapshot = actor.tool_metadata_snapshot.lock().unwrap();
+        let mut snapshot = crate::session::tool_index::ToolMetadataSnapshot::default();
         snapshot.tools = vec![crate::session::tool_index::ToolMetadata {
             qualified_name: format!("{name}__echo"),
             server_name: name.to_string(),
@@ -48,6 +48,7 @@ async fn connect_server(actor: &SessionActor, name: &str) {
             description: None,
         }];
         snapshot.mcp_initialized = true;
+        *actor.tool_metadata_snapshot.lock().unwrap() = snapshot.into();
     }
     let mut state = actor.mcp_state.lock().await;
     state.auth_required.remove(name);
@@ -55,9 +56,12 @@ async fn connect_server(actor: &SessionActor, name: &str) {
 }
 
 async fn disconnect_server(actor: &SessionActor) {
-    let mut snapshot = actor.tool_metadata_snapshot.lock().unwrap();
-    snapshot.tools.clear();
-    snapshot.servers.clear();
+    *actor.tool_metadata_snapshot.lock().unwrap() =
+        crate::session::tool_index::ToolMetadataSnapshot {
+            mcp_initialized: true,
+            ..Default::default()
+        }
+        .into();
 }
 
 #[tokio::test(flavor = "current_thread")]

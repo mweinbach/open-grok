@@ -114,7 +114,7 @@ impl SessionSearchIndex {
     /// Open (or create) the FTS index at `db_path`.
     ///
     /// Creates the schema and triggers on first use. When the stored schema
-    /// version is OLDER than [`SCHEMA_VERSION`], drops and recreates all
+    /// version is older than the current schema, drops and recreates all
     /// tables (simple migration strategy for an index that can be rebuilt)
     /// and deletes the `last_bootstrap_at` completed-bootstrap marker so the
     /// wipe is observable to bootstrap/staleness checks.
@@ -1049,6 +1049,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(search_cache_epoch)]
     fn test_malformed_db_file_is_quarantined_and_recreated() {
         let tmp = TempDir::new().unwrap();
         let path = tmp.path().join("session_search.sqlite");
@@ -1079,6 +1080,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(search_cache_epoch)]
     fn test_with_index_retries_op_once_after_heal() {
         let tmp = TempDir::new().unwrap();
         let path = tmp.path().join("session_search.sqlite");

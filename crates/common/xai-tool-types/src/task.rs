@@ -150,6 +150,11 @@ pub struct TaskToolInput {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<String>,
 
+    /// Request a validated child report with status, summary, changed_paths,
+    /// check_ids and unresolved issues. The parent must verify the artifacts.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub structured_report: bool,
+
     /// Server-injected before execution. Becomes the subagent's session ID.
     #[schemars(skip)]
     #[serde(default)]
@@ -191,6 +196,8 @@ struct TaskToolInputDe {
     #[serde(default)]
     reasoning_effort: Option<String>,
     #[serde(default)]
+    structured_report: bool,
+    #[serde(default)]
     task_id: Option<String>,
 }
 
@@ -215,6 +222,7 @@ impl Serialize for TaskToolInput {
             workspace: self.workspace.as_deref(),
             context: self.context.as_ref(),
             reasoning_effort: self.reasoning_effort.as_deref(),
+            structured_report: self.structured_report,
             task_id: self.task_id.as_deref(),
         }
         .serialize(serializer)
@@ -244,6 +252,8 @@ struct TaskToolInputSer<'a> {
     context: Option<&'a SubagentContextMode>,
     #[serde(skip_serializing_if = "Option::is_none")]
     reasoning_effort: Option<&'a str>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    structured_report: bool,
     task_id: Option<&'a str>,
 }
 
@@ -277,6 +287,7 @@ impl From<TaskToolInputDe> for TaskToolInput {
             workspace: raw.workspace,
             context: raw.context,
             reasoning_effort: raw.reasoning_effort,
+            structured_report: raw.structured_report,
             task_id: raw.task_id,
         }
     }
@@ -1822,6 +1833,29 @@ mod tests {
     }
 
     #[test]
+    fn structured_report_is_an_opt_in_wire_field() {
+        for enabled in [false, true] {
+            let mut args = serde_json::json!({"prompt": "work", "description": "Check file"});
+            if enabled {
+                args["structured_report"] = true.into();
+            }
+            let parsed: TaskToolInput = serde_json::from_value(args).unwrap();
+            assert_eq!(parsed.structured_report, enabled);
+            let out = serde_json::to_value(&parsed).unwrap();
+            assert_eq!(
+                out.get("structured_report").and_then(|v| v.as_bool()),
+                enabled.then_some(true)
+            );
+            assert_eq!(
+                serde_json::from_value::<TaskToolInput>(out)
+                    .unwrap()
+                    .structured_report,
+                enabled
+            );
+        }
+    }
+
+    #[test]
     fn task_tool_input_defaults_background_true() {
         let input: TaskToolInput =
             serde_json::from_str(r#"{"description": "test", "prompt": "do it"}"#).unwrap();
@@ -1872,6 +1906,7 @@ mod tests {
             workspace: None,
             context: None,
             reasoning_effort: None,
+            structured_report: false,
             task_id: None,
         };
         assert_eq!(input.subagent_type, "explore");

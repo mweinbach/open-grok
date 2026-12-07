@@ -60,7 +60,7 @@ struct AssistantTurn {
     #[allow(dead_code)] // present for fixture clarity; the gate does not consult it
     tool_calls_emitted: Vec<serde_json::Value>,
     todo_state_after_turn: Vec<TodoSnapshot>,
-    backing_task_count: usize,
+    live_task_ids: std::collections::HashSet<String>,
     expected_gate_decision: ExpectedGateDecision,
     #[serde(default)]
     expected_reason: Option<ExpectedReason>,
@@ -70,8 +70,9 @@ struct AssistantTurn {
 
 #[derive(Debug, Deserialize)]
 struct TodoSnapshot {
-    #[allow(dead_code)] // id is preserved for fixture readability
     id: String,
+    #[serde(default)]
+    task_id: Option<String>,
     status: TodoStatus,
     content: String,
 }
@@ -140,20 +141,18 @@ fn load_fixture(path: &Path) -> Fixture {
 
 /// Consume a fixture's assistant-turn snapshot into a
 /// `CollectedTodoGateInput`. Moves todo `content` strings out of the
-/// snapshot — no clones. Calling `as_input()` on the result also
-/// re-exercises the production "first N in_progress are backed"
-/// partition heuristic.
+/// snapshot. The replay uses the same live ID lookup as the actor.
 fn collected_from(
     snapshots: Vec<TodoSnapshot>,
-    backing_task_count: usize,
+    live_task_ids: std::collections::HashSet<String>,
 ) -> CollectedTodoGateInput {
     let todos = snapshots
         .into_iter()
-        .map(|t| (t.id, t.content, t.status))
+        .map(|t| (t.id, t.content, t.status, t.task_id))
         .collect();
     CollectedTodoGateInput {
         todos,
-        backing_task_count,
+        live_task_ids,
     }
 }
 
@@ -164,13 +163,13 @@ fn check_assistant_turn(fixture_name: &str, turn: AssistantTurn) {
         turn_index,
         tool_calls_emitted: _,
         todo_state_after_turn,
-        backing_task_count,
+        live_task_ids,
         expected_gate_decision,
         expected_reason,
         expected_reminder_contains,
     } = turn;
 
-    let collected = collected_from(todo_state_after_turn, backing_task_count);
+    let collected = collected_from(todo_state_after_turn, live_task_ids);
     let input = collected.as_input();
     let decision = evaluate_todo_gate(&input);
 

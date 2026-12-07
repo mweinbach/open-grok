@@ -20,11 +20,25 @@ focused() {
     done
 }
 
+# The pager lane already built the full CLI. Reuse it for the offline
+# replays instead of compiling a second copy in a separate CI job.
+harness() {
+    local binary
+    binary="$(cd "${CARGO_TARGET_DIR:-target}/debug" && pwd)/open-grok"
+    GROK_BINARY="$binary" cargo run --locked -p xai-grok-test-support --example harness_quality
+    GROK_BINARY="$binary" cargo run --locked -p xai-grok-test-support --example verify_final_state
+}
+
 case "${1:-}" in
+    harness)
+        cargo build --locked -p xai-grok-pager-bin --bin open-grok
+        harness
+        ;;
     core)
         cargo check --locked -p xai-grok-sampling-types -p xai-grok-code-mode
         cargo clippy --locked --no-deps --lib -p xai-grok-code-mode-protocol -p xai-grok-config -p xai-grok-sampling-types
-        cargo test --locked --lib -p xai-grok-sampling-types -p xai-grok-config \
+        cargo test --locked --lib -p xai-grok-sampling-types -p xai-tool-types \
+            -p xai-grok-tool-search -p xai-grok-config \
             -p xai-grok-code-mode-protocol -p xai-grok-code-mode
         ;;
     support)
@@ -48,7 +62,8 @@ case "${1:-}" in
         cargo test --locked -p xai-grok-sampler --test test_actor
         ;;
     shell)
-        focused xai-grok-shell sampling_config_uses_model_api_key_over_fallback \
+        focused xai-grok-shell verification::tests:: turn_end_guard_tests:: \
+            sampling_config_uses_model_api_key_over_fallback \
             native_agent_message_keeps_opaque_content_provider_local subagents_max_depth_defaults_to_one \
             inv_stor_09_write_compaction_segment_redacts_codex_private_tools \
             isolated_profile_preserves_existing_configuration \
@@ -62,18 +77,21 @@ case "${1:-}" in
             session_bus::protocol:: gzip_history_resumes gzip_checkpoint_and_rewind_replay \
             copy_session_data_copies_referenced_compaction_checkpoints test_subagent_spawned_resumed_roundtrip \
             stream_replay_hides_code_mode_transport code_mode::tests:: auxiliary_sampler_reuses_live_resolver
-        cargo test --locked -p xai-grok-shell --test codex_auth_contract --test auxiliary_provider_routing
+        cargo test --locked -p xai-grok-shell --test codex_auth_contract --test auxiliary_provider_routing --test trace_replay
         ;;
     pager)
         export GROK_VERSION
         GROK_VERSION="$(cat OPEN_GROK_VERSION)"
-        focused xai-grok-pager protected_parent_agent_message_rows_are_immutable \
+        focused xai-grok-pager provisional_scrollback provisional_answers_publish_only_the_accepted_plain_text \
+            accepted_json_keeps_earlier_wakes streaming_drafts_keep_progress terminal_errors_never_become_accepted_answers \
+            protected_parent_agent_message_rows_are_immutable \
             late_kimi_session_load_rebinds failed_kimi_endpoint_persistence_rolls_back \
             kimi_rebind pending_perplexity_reload code_mode_exec_delta_renders_nested_tool \
             code_mode_concurrent_transport_state_is_bounded subagent_resume_finished_then_open
         cargo run --locked -p xai-grok-pager-bin --bin open-grok -- --version | grep -F "$(cat OPEN_GROK_VERSION)"
         cargo run --locked -p xai-grok-pager-bin --bin open-grok -- completions bash > "$scratch/completions"
         test -s "$scratch/completions"
+        harness
         ;;
-    *) echo "usage: $0 {core|support|provider|shell|pager}" >&2; exit 2 ;;
+    *) echo "usage: $0 {core|support|provider|shell|pager|harness}" >&2; exit 2 ;;
 esac

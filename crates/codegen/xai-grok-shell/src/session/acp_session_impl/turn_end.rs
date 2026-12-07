@@ -392,11 +392,9 @@ impl SessionActor {
 
     /// Emit the durable, replayable `TurnCompleted` terminal — the single
     /// chokepoint shared by the completion (`handle_completion`) and cancel
-    /// (`cancel_running_task`) sites. Derives `(stop_reason, agent_result)`
-    /// from the SAME source as the fire-and-forget `prompt_complete`
-    /// (`prompt_complete_fields`), so the two signals never disagree, then
-    /// persists + forwards via `send_xai_notification`. Retiring
-    /// `prompt_complete` later is then a one-line change at the call sites.
+    /// (`cancel_running_task`) sites. Shares stop reasons and errors with
+    /// `prompt_complete`. Only this durable event carries an accepted answer
+    /// after a gated turn and the host's verification summary.
     ///
     /// `cancel_trigger` (when `Some`) rides the `_meta` as `cancelTrigger`;
     /// `"send_now"` marks a cancel-and-send end (marker suppressed).
@@ -413,9 +411,17 @@ impl SessionActor {
         cancellation_context: Option<serde_json::Value>,
         elapsed_ms: Option<u64>,
     ) {
-        let (stop_reason, agent_result, error_kind) =
+        let (stop_reason, mut agent_result, error_kind) =
             crate::sampling::error::prompt_complete_fields(mapped);
         let mut extra = serde_json::Map::new();
+        if matches!(mapped, Ok(acp::StopReason::EndTurn)) && cancellation_category.is_none() {
+            if let Some(answer) = self.accepted_answer().await {
+                agent_result = serde_json::Value::String(answer);
+            }
+            if let Some(verification) = self.turn_report.verification.borrow().summary() {
+                extra.insert("verification".into(), verification);
+            }
+        }
         if let Some(trigger) = cancel_trigger {
             extra.insert("cancelTrigger".to_owned(), serde_json::json!(trigger));
         }

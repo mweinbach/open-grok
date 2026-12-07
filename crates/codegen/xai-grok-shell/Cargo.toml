@@ -37,7 +37,6 @@ xai-grok-version = { workspace = true }
 async-openai = { workspace = true }
 async-trait = { workspace = true }
 blake3 = { workspace = true }
-bm25 = "2.3"
 bytes = { workspace = true }
 chrono = { workspace = true }
 indexmap = { workspace = true, features = ["serde"] }
@@ -56,10 +55,6 @@ regex = { workspace = true }
 xai-grok-mcp = { workspace = true }
 reqwest = { workspace = true, features = ["stream", "blocking"] }
 reqwest-middleware = { workspace = true }
-# rusqlite 0.37 + bundled = self-contained SQLite (>= 3.50.2) with FTS5.
-# Bumped from 0.32 to resolve CVE-2025-29087, CVE-2025-3277, CVE-2025-6965.
-# sqlite-vec is C ABI, not Rust-version dependent — any rusqlite with `bundled` works.
-rusqlite = { version = "0.37", features = ["bundled"] }
 serde = { workspace = true }
 serde_ignored = "0.1"
 serde_json = { workspace = true, features = ["preserve_order"] }
@@ -111,7 +106,6 @@ rustls-native-certs = "0.8"
 futures-util = { workspace = true }
 urlencoding = { workspace = true }
 gethostname = { workspace = true }
-gcloud-storage = { workspace = true }
 git2 = { version = "0.20", default-features = false, features = [
     "vendored-libgit2",
 ] }
@@ -154,10 +148,11 @@ xai-grok-extra-ca = { workspace = true }
 xai-grok-file-lock = { workspace = true }
 xai-grok-sampler = { path = "../xai-grok-sampler" }
 xai-grok-session-search = { workspace = true }
-xai-sqlite-journal = { workspace = true }
+xai-grok-session-metrics = { path = "../xai-grok-session-metrics" }
 xai-token-estimation = { workspace = true }
 xai-grok-sampling-types = { path = "../xai-grok-sampling-types" }
 xai-grok-tools = { path = "../xai-grok-tools" }
+xai-grok-tool-search = { path = "../xai-grok-tool-search" }
 xai-tty-utils = { workspace = true }
 xai-workflow = { path = "../xai-workflow" }
 xai-system-power = { workspace = true }
@@ -184,16 +179,13 @@ xai-grok-models = { workspace = true }
 prod-mc-cli-chat-proxy-types = { path = "../../../prod/mc/cli-chat-proxy-types" }
 flate2 = { workspace = true }
 fs2 = { workspace = true }
-zstd = { workspace = true }
 tar = { workspace = true }
 url = { workspace = true }
 walkdir = { workspace = true }
-tdigests = "1.0"
 semver = { workspace = true }
 process-wrap = { version = "9.0.0", features = ["tokio1", "job-object", "creation-flags"] }
 portable-pty = "0.9"
 parking_lot.workspace = true
-dashmap.workspace = true
 
 # Used by acp_session.rs and mcp_servers.rs for the unified
 # xai_tool_runtime::Tool dispatch model and the computer-hub MCP adapter.
@@ -289,12 +281,7 @@ required-features = ["test-support"]
 
 [lints]
 workspace = true
-[build-dependencies]
-# build.rs only downloads ripgrep — no rmcp involvement. Workspace reqwest
-# (0.12) is plenty.
-reqwest = { workspace = true, features = ["blocking"] }
-flate2 = { workspace = true }
-tar = { workspace = true }
+
 [[bin]]
 name = "chat-history-downgrade"
 path = "src/bin/chat-history-downgrade.rs"

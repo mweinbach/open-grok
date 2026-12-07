@@ -96,6 +96,9 @@ pub(crate) enum ExtEvent {
     },
     TurnCompleted {
         prompt_id: String,
+        session_id: Option<String>,
+        accepted_answer: Option<String>,
+        verification: Option<serde_json::Value>,
     },
     SubagentSpawned {
         subagent_id: String,
@@ -345,6 +348,10 @@ fn decode_session_notification(method: &str, params: &str) -> ExtEvent {
     enum XaiUpdate {
         TurnCompleted {
             prompt_id: String,
+            #[serde(default)]
+            stop_reason: Option<String>,
+            #[serde(default)]
+            agent_result: Option<String>,
         },
         AutoCompactStarted {
             percentage: u8,
@@ -422,6 +429,8 @@ fn decode_session_notification(method: &str, params: &str) -> ExtEvent {
     #[derive(serde::Deserialize)]
     struct XaiNotif {
         update: XaiUpdate,
+        #[serde(default, rename = "sessionId")]
+        session_id: Option<String>,
         #[serde(default, rename = "_meta")]
         meta: Option<serde_json::Value>,
     }
@@ -451,7 +460,22 @@ fn decode_session_notification(method: &str, params: &str) -> ExtEvent {
         .and_then(serde_json::Value::as_str)
         .map(str::to_owned);
     match xai_notif.update {
-        XaiUpdate::TurnCompleted { prompt_id } => ExtEvent::TurnCompleted { prompt_id },
+        XaiUpdate::TurnCompleted {
+            prompt_id,
+            stop_reason,
+            agent_result,
+        } => {
+            let completed = stop_reason.as_deref() == Some("end_turn");
+            ExtEvent::TurnCompleted {
+                prompt_id,
+                session_id: xai_notif.session_id,
+                accepted_answer: agent_result.filter(|_| completed),
+                verification: xai_notif
+                    .meta
+                    .and_then(|mut m| m.get_mut("verification").map(serde_json::Value::take))
+                    .filter(|_| completed),
+            }
+        }
         XaiUpdate::WorkflowUpdated {
             run_id,
             revision,

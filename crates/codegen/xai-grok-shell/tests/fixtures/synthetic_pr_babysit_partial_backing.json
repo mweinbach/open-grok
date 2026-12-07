@@ -1,6 +1,6 @@
 {
   "name": "pr_babysit_partial_backing",
-  "description": "Three /pr-babysit todos are in_progress but only one polling subagent is alive — the gate's tightened heuristic (PR2 partition) must classify the two unbacked items and fire with the in-flight reason. Backed items are intentionally NOT listed in the reminder body (the gate already decided not to nudge on them); negative coverage lives in the inline turn_end_guard_tests in acp_session.rs.",
+  "description": "Only pr-1 is linked to a live poller. The unrelated monitor cannot cover either remaining todo.",
   "turns": [
     {
       "turn_index": 0,
@@ -14,6 +14,7 @@
       "todo_state_after_turn": [
         {
           "id": "pr-1",
+          "task_id": "poller-1",
           "status": "in_progress",
           "content": "pr-1:ci-green"
         },
@@ -28,7 +29,7 @@
           "content": "pr-3:ci-green"
         }
       ],
-      "backing_task_count": 1,
+      "live_task_ids": ["poller-1", "unrelated-monitor"],
       "expected_gate_decision": "nudge",
       "expected_reason": "in_flight",
       "expected_reminder_contains": [

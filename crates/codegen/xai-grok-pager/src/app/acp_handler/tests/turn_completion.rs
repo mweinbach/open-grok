@@ -153,6 +153,54 @@
     }
 
     #[test]
+    fn provisional_scrollback_routes_terminal_replacement_on_live_and_resumed_turns() {
+        for replay in [false, true] {
+            let mut app = make_app_with_agent("sess-view");
+            let agent = app.agents.get_mut(&AgentId(0)).unwrap();
+            agent.attached_as_viewer = true;
+            agent.session.loading_replay = replay;
+            let mut chunk = make_agent_chunk_message_with_prompt(
+                "sess-view", "The test passed.", "pid", replay,
+            );
+            let AcpClientMessage::SessionNotification(args) = &mut chunk else {
+                panic!("expected an ACP chunk")
+            };
+            args.request.meta.as_mut().unwrap().insert("provisional".into(), true.into());
+            let _ = handle(chunk, &mut app);
+
+            let payload = SessionNotification {
+                session_id: acp::SessionId::new("sess-view"),
+                update: XaiSessionUpdate::TurnCompleted {
+                    prompt_id: "pid".into(),
+                    stop_reason: "end_turn".into(),
+                    agent_result: Some("Verification remains incomplete.".into()),
+                    error_kind: None,
+                    usage: None,
+                    elapsed_ms: None,
+                },
+                meta: Some(serde_json::json!({ "isReplay": replay })),
+            };
+            let notif = acp::ExtNotification::new(
+                "x.ai/session/update",
+                std::sync::Arc::from(serde_json::value::to_raw_value(&payload).unwrap()),
+            );
+            let _ = handle_ext_notification(&notif, &mut app);
+            let _ = handle_ext_notification(&notif, &mut app);
+            let sb = &test_agent(&app, AgentId(0)).scrollback;
+            let replies: Vec<_> = (0..sb.len()).filter_map(|index| {
+                let RenderBlock::AgentMessage(message) = &sb.get(index)?.block else {
+                    return None;
+                };
+                Some((message.provisional, message.text()))
+            }).collect();
+            assert_eq!(replies, vec![
+                (true, "The test passed.".to_string()),
+                (false, "Verification remains incomplete.".to_string()),
+            ], "replay={replay}");
+        }
+    }
+
+    #[test]
     fn live_turn_completed_finalizes_viewer_turn_and_duplicate_is_noop() {
         // The durable `TurnCompleted` is the viewer's non-interactive exit from
         // TurnRunning on the replayed rail (parallel to the fire-and-forget

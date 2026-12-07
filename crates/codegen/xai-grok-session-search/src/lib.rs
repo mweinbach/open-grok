@@ -22,10 +22,18 @@ mod manager;
 mod recovery;
 mod source;
 
+pub use doc::build_session_doc;
 pub use manager::{
     SearchIndexManager, SearchIndexStatus, SessionSearchRequest, SessionSearchResponse,
     evict_session, execute_search,
 };
 pub use source::{
-    ContentExtractor, IndexEnabled, IndexableSession, SessionSource, SessionSourceFactory,
+    BoundedContentExtractor, ContentExtractor, IndexEnabled, IndexableSession, SessionSource,
+    SessionSourceFactory,
 };
+
+#[cfg(test)]
+#[ctor::ctor]
+fn redirect_unified_log_for_tests() {
+    xai_grok_unified_log::redirect_to_temp_for_tests();
+}

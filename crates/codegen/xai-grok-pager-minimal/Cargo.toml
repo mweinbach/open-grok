@@ -14,7 +14,6 @@ authors = ["xAI"]
 ignored = ["xai-ratatui-inline"]
 
 [dependencies]
-xai-grok-status-line = { path = "../xai-grok-status-line" }
 # The pager crate whose view-model (AppView / views / scrollback) this render
 # mode reads. NOTE: the dependency only points this way — `xai-grok-pager` must
 # NOT depend on this crate (that would be a cargo cycle). The pager invokes this
@@ -33,12 +32,6 @@ tracing = { workspace = true }
 # Used only via the pager's re-exported `PagerTerminal`; see the
 # `[package.metadata.cargo-shear]` note above.
 xai-ratatui-inline = { workspace = true }
-
-# `DiffLine` hunk fixtures for the committed-edit render tests. A normal (not
-# dev) dependency because gazelle lists `src/commit_tests.rs` in the library
-# `srcs` and so attributes its imports to the library target; a
-# `[dev-dependencies]` entry here would fail `just gazelle --check`.
-xai-grok-pager-diff = { path = "../xai-grok-pager-diff" }
 
 # Misc used by the commit/live/full-view paths.
 chrono = { workspace = true }

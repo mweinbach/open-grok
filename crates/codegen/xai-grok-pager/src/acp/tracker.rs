@@ -370,6 +370,9 @@ pub struct AcpUpdateTracker {
     /// Entry currently receiving AgentMessageChunk deltas.
     /// None between turns or before first message chunk.
     current_agent_msg: Option<EntryId>,
+    /// The prompt RPC may finish before its durable terminal arrives. Keep
+    /// only the latest draft's identity, never a second copy of the text.
+    latest_draft: Option<(String, EntryId)>,
     /// Entry currently receiving AgentThoughtChunk deltas.
     /// None when agent isn't thinking.
     current_thinking: Option<EntryId>,
@@ -1186,6 +1189,45 @@ impl AcpUpdateTracker {
         }
         changed
     }
+    /// Only the matching durable terminal may accept a streamed answer.
+    /// Earlier attempts and cancelled replies remain visibly marked drafts.
+    pub(crate) fn settle_draft(
+        &mut self,
+        scrollback: &mut ScrollbackState,
+        prompt_id: &str,
+        stop: &str,
+        answer: Option<&str>,
+    ) -> bool {
+        let Some((_, id)) = self
+            .latest_draft
+            .take_if(|(owner, _)| owner.as_str() == prompt_id)
+        else {
+            return false;
+        };
+        let Some(answer) = answer.filter(|s| stop == "end_turn" && !s.trim().is_empty()) else {
+            return false;
+        };
+        let Some(entry) = scrollback.get_by_id_mut(id) else {
+            return false;
+        };
+        let RenderBlock::AgentMessage(message) = &mut entry.block else {
+            return false;
+        };
+        if message.content().matches_source(answer) {
+            message.provisional = false;
+            entry.invalidate_cache();
+            scrollback.mark_structurally_dirty(id);
+        } else {
+            // The host may replace an unsupported claim or join salvaged
+            // segments. Preserve draft rows and append the accepted text once.
+            if self.current_agent_msg == Some(id) {
+                self.current_agent_msg = None;
+                scrollback.finish_running(id);
+            }
+            scrollback.push_block(RenderBlock::agent_message(answer));
+        }
+        true
+    }
     /// Called when PromptResponse is received (turn complete).
     pub fn finish_turn(&mut self, scrollback: &mut ScrollbackState) {
         self.epoch_at_last_finish = self.agent_output_epoch;
@@ -1301,6 +1343,17 @@ impl AcpUpdateTracker {
             scrollback.set_last_running(true);
             entry_id
         });
+        if is_new && !async_message {
+            self.latest_draft = None;
+            if meta.provisional
+                && let Some(pid) = meta.prompt_id.as_ref().filter(|s| !s.is_empty())
+                && let Some(entry) = scrollback.get_by_id_mut(id)
+                && let RenderBlock::AgentMessage(message) = &mut entry.block
+            {
+                message.provisional = true;
+                self.latest_draft = Some((pid.clone(), id));
+            }
+        }
         if is_new
             && let Some(ts_ms) = meta.agent_timestamp_ms
             && let Some(entry) = scrollback.get_by_id_mut(id)
@@ -1631,6 +1684,9 @@ impl AcpUpdateTracker {
         meta: &NotificationMeta,
         scrollback: &mut ScrollbackState,
     ) -> bool {
+        if let Some(pid) = &meta.prompt_id {
+            self.latest_draft.take_if(|(owner, _)| owner != pid);
+        }
         let text = extract_text_from_content(&chunk.content);
         if self.skip_next_user_echo
             && chunk

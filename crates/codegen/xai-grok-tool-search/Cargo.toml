@@ -1,0 +1,14 @@
+[package]
+name = "xai-grok-tool-search"
+version = "0.1.0"
+edition.workspace = true
+license = "Apache-2.0"
+
+[dependencies]
+bm25 = "2.3"
+serde_json = { workspace = true }
+xai-grok-workspace-types = { workspace = true }
+xai-tool-types = { workspace = true }
+
+[lints]
+workspace = true

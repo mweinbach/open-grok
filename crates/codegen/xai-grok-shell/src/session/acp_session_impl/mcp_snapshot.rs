@@ -62,7 +62,7 @@ pub(super) async fn refresh_mcp_snapshot_and_schedule_reminder_with(
     tool_bridge: Arc<crate::tools::bridge::ToolBridge>,
     mcp_state: Arc<TokioMutex<McpState>>,
     managed_mcp_handle: crate::session::managed_mcp::ManagedMcpStateHandle,
-    tool_metadata_snapshot: Arc<std::sync::Mutex<crate::session::tool_index::ToolMetadataSnapshot>>,
+    tool_metadata_snapshot: Arc<std::sync::Mutex<crate::session::tool_index::ToolCatalog>>,
     mcp_reminder_dirty: Arc<std::sync::atomic::AtomicBool>,
     mcp_initialized: bool,
     disabled_gateway_tools: &std::collections::HashMap<String, std::collections::HashSet<String>>,
@@ -165,15 +165,16 @@ pub(super) async fn refresh_mcp_snapshot_and_schedule_reminder_with(
         metadata
     };
 
-    // Scope the synchronous snapshot guard so it is released before the
-    // descriptor-materialization await below (a std `Mutex` guard must not
-    // cross an await point).
-    {
-        let mut snapshot = tool_metadata_snapshot.lock().unwrap();
-        snapshot.tools = mcp_tools;
-        snapshot.servers = server_metadata;
-        snapshot.mcp_initialized = mcp_initialized;
+    // Publish readiness, schemas and ranking data as a unit. Drop the old
+    // index outside the lock so a large catalog cannot stall other readers.
+    let catalog = crate::session::tool_index::ToolMetadataSnapshot {
+        tools: mcp_tools,
+        servers: server_metadata,
+        mcp_initialized,
     }
+    .into();
+    let previous = std::mem::replace(&mut *tool_metadata_snapshot.lock().unwrap(), catalog);
+    drop(previous);
 
     tool_bridge
         .update_resource(xai_grok_tools::types::resources::ManagedGatewayToolCatalog(
@@ -227,7 +228,7 @@ pub(crate) async fn refresh_mcp_snapshot_for_test(
     tool_bridge: Arc<crate::tools::bridge::ToolBridge>,
     mcp_state: Arc<TokioMutex<McpState>>,
     managed_mcp_handle: crate::session::managed_mcp::ManagedMcpStateHandle,
-    tool_metadata_snapshot: Arc<std::sync::Mutex<crate::session::tool_index::ToolMetadataSnapshot>>,
+    tool_metadata_snapshot: Arc<std::sync::Mutex<crate::session::tool_index::ToolCatalog>>,
 ) {
     refresh_mcp_snapshot_for_test_with_disabled(
         tool_bridge,
@@ -244,7 +245,7 @@ pub(crate) async fn refresh_mcp_snapshot_for_test_with_disabled(
     tool_bridge: Arc<crate::tools::bridge::ToolBridge>,
     mcp_state: Arc<TokioMutex<McpState>>,
     managed_mcp_handle: crate::session::managed_mcp::ManagedMcpStateHandle,
-    tool_metadata_snapshot: Arc<std::sync::Mutex<crate::session::tool_index::ToolMetadataSnapshot>>,
+    tool_metadata_snapshot: Arc<std::sync::Mutex<crate::session::tool_index::ToolCatalog>>,
     disabled_gateway_tools: &std::collections::HashMap<String, std::collections::HashSet<String>>,
 ) {
     refresh_mcp_snapshot_and_schedule_reminder_with(

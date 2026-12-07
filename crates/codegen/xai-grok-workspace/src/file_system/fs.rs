@@ -20,6 +20,13 @@ pub trait AsyncFileSystem: Send + Sync {
     fn root(&self) -> &Path;
 
     fn remount_root(&self, _root: PathBuf) {}
+
+    /// A cheap change detector for previously edited files. None means the
+    /// backend cannot attest to a revision. Never fall back to host disk for
+    /// a client-owned workspace.
+    async fn file_revision(&self, _path: &Path) -> Option<FileRevision> {
+        None
+    }
     async fn exists(&self, path: &Path) -> Result<bool, FsError>;
 
     async fn read_file(&self, path: &Path) -> Result<Vec<u8>, FsError>;
@@ -41,6 +48,15 @@ pub trait AsyncFileSystem: Send + Sync {
 
     /// Delete a file (for rewind functionality)
     async fn delete_file(&self, path: &Path) -> Result<(), FsError>;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileRevision {
+    Missing,
+    Regular {
+        bytes: u64,
+        modified: std::time::SystemTime,
+    },
 }
 
 pub fn bytes_to_string(file_bytes: Vec<u8>) -> Result<String, FsError> {

@@ -15,13 +15,14 @@ fn mcp_tool(server: &str, tool: &str) -> ToolMetadata {
     }
 }
 fn install_mcp_servers(actor: &SessionActor) {
-    let mut snapshot = actor.tool_metadata_snapshot.lock().unwrap();
+    let mut snapshot = crate::session::tool_index::ToolMetadataSnapshot::default();
     snapshot.tools = vec![mcp_tool("demo", "echo"), mcp_tool("demo", "add")];
     snapshot.servers = vec![ServerMetadata {
         name: "demo".to_string(),
         description: Some("A demo server.".to_string()),
     }];
     snapshot.mcp_initialized = true;
+    *actor.tool_metadata_snapshot.lock().unwrap() = snapshot.into();
 }
 async fn seed_skills(actor: &SessionActor, names: &[&str]) {
     let skills = names

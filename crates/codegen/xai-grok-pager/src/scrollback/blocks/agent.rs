@@ -18,6 +18,8 @@ use super::mermaid_content::{self, MermaidContent};
 #[derive(Debug, Clone)]
 pub struct AgentMessageBlock {
     content: MarkdownContent,
+    /// Presentation only. A draft marker is never part of copied markdown.
+    pub(crate) provisional: bool,
     /// Cached image references extracted from the markdown source.
     image_refs: Vec<crate::prompt_images::ScrollbackImageRef>,
     /// Cached video references extracted from the markdown source.
@@ -37,6 +39,7 @@ impl AgentMessageBlock {
         let mermaid = content.mermaid_content();
         Self {
             content,
+            provisional: false,
             image_refs,
             video_refs,
             mermaid,
@@ -47,6 +50,7 @@ impl AgentMessageBlock {
     pub fn streaming() -> Self {
         Self {
             content: MarkdownContent::streaming(),
+            provisional: false,
             image_refs: Vec::new(),
             video_refs: Vec::new(),
             mermaid: MermaidContent::default(),
@@ -166,10 +170,19 @@ impl BlockContent for AgentMessageBlock {
     fn output(&self, ctx: &BlockContext) -> BlockOutput {
         // Common path: no diagrams (or raw mode) → plain markdown, no affordance
         // machinery and no extra output rebuild.
-        if ctx.raw || self.mermaid.is_empty() {
-            return self.content.output(ctx.width as usize);
+        let mut out = if ctx.raw || self.mermaid.is_empty() {
+            self.content.output(ctx.width as usize)
+        } else {
+            self.rendered_output(ctx).0
+        };
+        if self.provisional {
+            // A footer leaves diagram anchors and text-selection offsets intact.
+            out.lines
+                .push(crate::scrollback::types::BlockLine::separator(
+                    ratatui::text::Line::styled("Draft", crate::theme::Theme::current().muted()),
+                ));
         }
-        self.rendered_output(ctx).0
+        out
     }
 
     fn diagram_affordances(&self, ctx: &BlockContext) -> Vec<mermaid_content::DiagramAffordance> {
@@ -195,9 +208,9 @@ impl BlockContent for AgentMessageBlock {
             || self.content.is_raw()
             || self.mermaid_display_mode() == mermaid_content::MermaidDisplay::SourceOnly
         {
-            return 0;
+            return u16::from(self.provisional);
         }
-        self.mermaid.len() as u16
+        (self.mermaid.len() as u16).saturating_add(u16::from(self.provisional))
     }
 
     fn accent(&self, _ctx: &BlockContext) -> Option<AccentStyle> {
@@ -242,6 +255,23 @@ mod tests {
             is_selected: false,
             cwd: None,
         }
+    }
+
+    #[test]
+    fn provisional_scrollback_labels_drafts_without_changing_copy_or_selection() {
+        let mut block = AgentMessageBlock::new("candidate");
+        block.provisional = true;
+        for raw in [true, false] {
+            let out = block.output(&ctx(40, raw));
+            let footer = out.lines.last().unwrap();
+            assert_eq!(footer.content.to_string(), "Draft");
+            assert!(matches!(footer.selectable, Selectable::None));
+            assert_eq!(block.copy_text(raw).trim(), "candidate");
+            assert_eq!(block.estimate_extra_rows(), 1);
+        }
+        block.provisional = false;
+        assert_eq!(block.estimate_extra_rows(), 0);
+        assert_eq!(block.output(&ctx(40, false)).lines.len(), 1);
     }
 
     #[test]

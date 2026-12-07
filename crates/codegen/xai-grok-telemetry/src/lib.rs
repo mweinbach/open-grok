@@ -36,7 +36,13 @@ pub mod session_metrics;
 pub mod span_profile;
 pub mod startup;
 pub mod subagent_spawn;
-pub mod unified_log;
+pub use xai_grok_unified_log as unified_log;
+
+#[cfg(test)]
+#[ctor::ctor]
+fn redirect_unified_log_for_tests() {
+    unified_log::redirect_to_temp_for_tests();
+}
 
 pub use client::{
     Metadata, TelemetryClient, UserContext, init, init_if_needed, is_enabled,

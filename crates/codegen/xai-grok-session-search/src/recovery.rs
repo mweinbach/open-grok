@@ -212,6 +212,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(search_cache_epoch)]
     fn heal_quarantines_only_on_confirmed_corruption() {
         assert!(!quarantined_after(|_| Ok(true)), "healthy: no quarantine");
         assert!(

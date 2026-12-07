@@ -30,7 +30,8 @@ use crate::fts::{META_KEY_BOOTSTRAP_CLAIM, META_KEY_LAST_BOOTSTRAP, SessionSearc
 use crate::fts::{META_KEY_SCHEMA_VERSION, SessionSearchIndex};
 use crate::recovery;
 use crate::source::{
-    ContentExtractor, IndexEnabled, IndexableSession, SessionSource, SessionSourceFactory,
+    BoundedContentExtractor, ContentExtractor, Extractor, IndexEnabled, IndexableSession,
+    SessionSource, SessionSourceFactory,
 };
 
 const SEARCH_INDEX_DEBOUNCE_MS: u64 = 500;
@@ -60,7 +61,7 @@ pub struct SessionSearchResponse {
 }
 
 impl SessionSearchResponse {
-    fn empty() -> Self {
+    pub fn empty() -> Self {
         Self {
             results: Vec::new(),
             next_offset: None,
@@ -106,7 +107,7 @@ struct WorkerContext {
     tx: mpsc::UnboundedSender<SearchManagerCmd>,
     progress: Arc<BootstrapProgress>,
     source_factory: SessionSourceFactory,
-    extract: ContentExtractor,
+    extract: Extractor,
     enabled: IndexEnabled,
 }
 
@@ -149,6 +150,23 @@ impl SearchIndexManager {
     pub fn start(
         source_factory: SessionSourceFactory,
         extract: ContentExtractor,
+        enabled: IndexEnabled,
+    ) -> Self {
+        Self::start_worker(source_factory, Extractor::Plain(extract), enabled)
+    }
+
+    /// As [`Self::start`], with a streaming limit on decoded transcripts during bootstrap.
+    pub fn start_bounded(
+        source_factory: SessionSourceFactory,
+        extract: BoundedContentExtractor,
+        enabled: IndexEnabled,
+    ) -> Self {
+        Self::start_worker(source_factory, Extractor::Bounded(extract), enabled)
+    }
+
+    fn start_worker(
+        source_factory: SessionSourceFactory,
+        extract: Extractor,
         enabled: IndexEnabled,
     ) -> Self {
         let progress = Arc::new(BootstrapProgress::default());
@@ -258,8 +276,8 @@ impl SearchIndexManager {
     }
 }
 
-/// Execute a session search query, waiting up to [`BOOTSTRAP_WAIT_TIMEOUT`]
-/// for a first-call bootstrap so the query runs against a populated index.
+/// Query the index after a bounded wait for the initial bootstrap. Check
+/// [`SessionSearchResponse::bootstrapping`] before treating the results as complete.
 pub async fn execute_search(
     manager: &SearchIndexManager,
     root_dir: &Path,
@@ -498,13 +516,18 @@ async fn upsert_by_key(
 async fn upsert_session(
     root_dir: &Path,
     session: &IndexableSession,
-    extract: ContentExtractor,
+    extract: Extractor,
     enabled: IndexEnabled,
 ) -> io::Result<UpsertOutcome> {
     let (content, bytes_read) = if let Some(updates_path) = session.updates_path.clone() {
-        tokio::task::spawn_blocking(move || extract(&updates_path))
-            .await
-            .map_err(io::Error::other)??
+        let Some(content) =
+            tokio::task::spawn_blocking(move || extract.read(&updates_path, u64::MAX))
+                .await
+                .map_err(io::Error::other)??
+        else {
+            return Ok(UpsertOutcome::TooLarge);
+        };
+        content
     } else {
         return Ok(UpsertOutcome::NoContent);
     };
@@ -702,7 +725,10 @@ mod tests {
 
     /// End-to-end recheck healing: `RecheckBootstrap` on a marker-less index
     /// re-runs the full bootstrap, which rewrites the marker on completion.
+    // A concurrent recovery bumps the process-wide epoch and intentionally
+    // withholds the marker that this test needs to observe.
     #[tokio::test]
+    #[serial_test::serial(search_cache_epoch)]
     async fn test_recheck_bootstrap_reruns_reindex_when_marker_missing() {
         let tmp = tempfile::TempDir::new().unwrap();
         let root = tmp.path();
@@ -712,7 +738,7 @@ mod tests {
             tx,
             progress: Arc::new(BootstrapProgress::default()),
             source_factory: |_root| -> Box<dyn SessionSource> { Box::new(EmptySource) },
-            extract: no_content,
+            extract: Extractor::Plain(no_content),
             enabled: index_on,
         };
         let mut pending: HashMap<SessionSearchKey, Instant> = HashMap::new();
@@ -808,7 +834,7 @@ mod tests {
             tx,
             progress: Arc::new(BootstrapProgress::default()),
             source_factory: |_root| -> Box<dyn SessionSource> { Box::new(EmptySource) },
-            extract: no_content,
+            extract: Extractor::Plain(no_content),
             enabled: index_off,
         };
         let mut pending = HashMap::new();
@@ -847,9 +873,14 @@ mod tests {
         let mut session = test_session("s1", "/ws", "title");
         session.updates_path = Some(tmp.path().join("updates.jsonl"));
 
-        let outcome = upsert_session(tmp.path(), &session, close_while_reading, switchable)
-            .await
-            .unwrap();
+        let outcome = upsert_session(
+            tmp.path(),
+            &session,
+            Extractor::Plain(close_while_reading),
+            switchable,
+        )
+        .await
+        .unwrap();
 
         assert!(matches!(outcome, UpsertOutcome::Declined));
         assert!(!search_index_exists(tmp.path()), "nothing may be written");
@@ -863,7 +894,7 @@ mod tests {
             tx,
             progress: Arc::new(BootstrapProgress::default()),
             source_factory: |_root| -> Box<dyn SessionSource> { Box::new(EmptySource) },
-            extract: no_content,
+            extract: Extractor::Plain(no_content),
             enabled: index_off,
         };
         let mut pending = HashMap::from([(

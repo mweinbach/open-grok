@@ -692,6 +692,12 @@ async fn handle_replacement(
         };
         let hint = if is_legacy {
             String::new()
+        } else if !input.new_string.trim().is_empty()
+            && match_text
+                .find(&input.new_string)
+                .is_some_and(|start| match_text.rfind(&input.new_string) == Some(start))
+        {
+            " The replacement occurs exactly once. This edit may already be applied. Read the surrounding lines before retrying.".to_owned()
         } else {
             build_nearest_match_hint(&match_text, &input.old_string)
         };
@@ -2160,6 +2166,32 @@ gamma delta";
             hint.contains("oCollCustomRhoMode_set"),
             "should match on longest token, got: {hint}"
         );
+    }
+    #[tokio::test]
+    async fn already_applied_hint_requires_one_unambiguous_replacement_and_never_edits() {
+        for (content, replacement, hint) in [
+            ("workers = 4\n", "workers = 4", true),
+            ("workers = 4\nworkers = 4\n", "workers = 4", false),
+            ("aaa", "aa", false),
+            ("workers = 4\n", "", false),
+            ("workers = 4\n", "workers = 3", false),
+        ] {
+            let tmp = TempDir::new().unwrap();
+            let path = tmp.path().join("worker.cfg");
+            std::fs::write(&path, content).unwrap();
+            let result = xai_tool_runtime::Tool::run(
+                &SearchReplaceTool,
+                test_ctx(test_resources(tmp.path()).into_shared()),
+                make_input("worker.cfg", "workers = 1", replacement),
+            )
+            .await
+            .unwrap();
+            let SearchReplaceOutput::NoMatchesFound(error) = result else {
+                panic!("a missing target must still be an error");
+            };
+            assert_eq!(error.message.contains("already be applied"), hint);
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), content);
+        }
     }
     /// Integration: NoMatchesFound message includes the nearest-match hint.
     #[tokio::test]
