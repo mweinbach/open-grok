@@ -23,6 +23,8 @@ pub(crate) enum UpsertOutcome {
     },
     /// Nothing to write: the store exposes no updates file.
     NoContent,
+    /// Decoded transcript exceeded the bootstrap budget.
+    TooLarge,
     /// The switch closed while the transcript was being read, so nothing was written.
     Declined,
 }
@@ -44,7 +46,7 @@ pub(crate) fn upsert_unless_unchanged(
 
 /// The title is hashed alongside the content so a rename is not deduped away
 /// by an unchanged transcript.
-pub(crate) fn build_session_doc(session: &IndexableSession, content: String) -> SessionDoc {
+pub fn build_session_doc(session: &IndexableSession, content: String) -> SessionDoc {
     let title = session.title.clone();
 
     let mut hasher = blake3::Hasher::new();

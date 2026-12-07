@@ -8,6 +8,8 @@
 //! empty results.
 
 use std::{
+    cmp::Reverse,
+    collections::BinaryHeap,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
@@ -20,8 +22,8 @@ use std::{
 
 use ignore::{DirEntry, WalkBuilder, WalkState, overrides::OverrideBuilder};
 use nucleo::{
-    Match, Matcher, Nucleo, Snapshot, Utf32String,
-    pattern::{CaseMatching, MultiPattern, Normalization, Pattern},
+    Matcher, Nucleo, Utf32String,
+    pattern::{CaseMatching, MultiPattern, Normalization},
 };
 use serde::Serialize;
 
@@ -455,16 +457,8 @@ impl FuzzyFileMatcher {
 
     /// Get top `k` items from the snapshot and sort them by score, path length and path.
     pub fn get_top_k(&mut self, k: usize) -> Vec<FuzzyMatchResult> {
-        // note: &mut only because we access self.matcher which has internal allocations
-
-        // A HRTB helper so we can sort by a borrowed key without cloning.
-        fn sort_by_key_hrtb<T, F, K, Q>(slice: &mut [T], f: F)
-        where
-            F: for<'a> Fn(&'a T) -> (Q, &'a K),
-            K: Ord,
-            Q: Ord,
-        {
-            slice.sort_by(|a, b| f(a).cmp(&f(b)))
+        if k == 0 {
+            return Vec::new();
         }
 
         if self.query.is_empty() {
@@ -486,81 +480,53 @@ impl FuzzyFileMatcher {
             return Vec::new();
         };
 
-        let mut items = Vec::with_capacity(k);
         let pattern = nucleo.pattern.column_pattern(0);
         let snapshot = nucleo.snapshot();
-        let mut iter = snapshot.matches().iter().peekable();
+        let matches = snapshot.matches();
+        let mut candidates = matches
+            .iter()
+            .zip(snapshot.matched_items(..))
+            .take_while(|(m, _)| m.score >= min_score)
+            .filter(|(_, item)| !self.dirs || item.data.is_dir)
+            .map(|(m, item)| {
+                let path = &item.matcher_columns[0];
+                (Reverse(m.score), path.len(), path, item.data.is_dir)
+            });
 
-        while items.len() < k
-            && let Some(m) = iter.next()
-            && m.score >= min_score
+        // Nucleo returns descending scores, but the last score can tie across
+        // thousands of paths. Keep only the best k borrowed keys, with the
+        // worst at the root. Clone paths and compute highlights only for winners.
+        let mut best: BinaryHeap<_> = candidates.by_ref().take(k).collect();
+        if !pattern.atoms.is_empty()
+            && let Some(&(Reverse(cutoff), ..)) = best.peek()
         {
-            fn extract_match(
-                m: &Match,
-                snapshot: &Snapshot<MatchEntry>,
-                pattern: &Pattern,
-                matcher: &mut Matcher,
-                dirs_only: bool,
-            ) -> Option<FuzzyMatchResult> {
-                // SAFETY: `m.idx` comes from this snapshot's own match list, so
-                // it is a valid index into the snapshot.
-                let item = unsafe { snapshot.get_item_unchecked(m.idx) };
-                if dirs_only && !item.data.is_dir {
-                    return None;
+            for key in candidates.take_while(|&(Reverse(score), ..)| score == cutoff) {
+                if key < *best.peek().unwrap() {
+                    *best.peek_mut().unwrap() = key;
                 }
-                let path = item.matcher_columns[0].clone();
-                let mut indices = Vec::new();
-                if !pattern.atoms.is_empty() {
-                    pattern.indices(path.slice(..), matcher, &mut indices);
-                }
-                Some(FuzzyMatchResult {
-                    path,
-                    score: m.score,
-                    indices,
-                    is_dir: item.data.is_dir,
-                })
-            }
-
-            if !pattern.atoms.is_empty() {
-                let start = items.len();
-                items.extend(extract_match(
-                    m,
-                    snapshot,
-                    pattern,
-                    &mut self.matcher,
-                    self.dirs,
-                ));
-                while iter.peek().is_some_and(|p| p.score == m.score) {
-                    let m = iter.next().unwrap();
-                    items.extend(extract_match(
-                        m,
-                        snapshot,
-                        pattern,
-                        &mut self.matcher,
-                        self.dirs,
-                    ));
-                }
-                sort_by_key_hrtb(&mut items[start..], |m| (m.path.len(), &m.path));
-            } else {
-                items.extend(extract_match(
-                    m,
-                    snapshot,
-                    pattern,
-                    &mut self.matcher,
-                    self.dirs,
-                ));
             }
         }
 
-        if items.len() > k {
-            items.truncate(k);
-        }
-
+        let mut winners = best.into_vec();
         if pattern.atoms.is_empty() {
-            sort_by_key_hrtb(&mut items, |m| (true, &m.path));
+            // Preserve the first k eligible entries in alphabetical order.
+            winners.sort_unstable_by_key(|&(_, _, path, _)| path);
+        } else {
+            winners.sort_unstable();
         }
-
-        items
+        winners
+            .into_iter()
+            .map(|(Reverse(score), _, path, is_dir)| {
+                let mut indices = Vec::new();
+                pattern.indices(path.slice(..), &mut self.matcher, &mut indices);
+                FuzzyMatchResult {
+                    path: path.clone(),
+                    score,
+                    indices,
+                    is_dir,
+                }
+            })
+            .collect()
     }
 }
 
@@ -751,6 +717,35 @@ mod tests {
                 break;
             }
             std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn top_k_breaks_large_score_ties_before_highlighting_and_filters_directories() {
+        let mut matcher = FuzzyFileMatcher::new_inner(Path::new("."), true);
+        let injector = matcher.nucleo.as_ref().unwrap().injector();
+        // Equal-length paths score identically. Inject the winners last.
+        for i in (0..500).rev() {
+            let path = format!("src/{i:03}/index.rs");
+            injector.push(MatchEntry { is_dir: i % 2 == 1 }, |_, columns| {
+                columns[0] = path.as_str().into();
+            });
+        }
+        drop(injector);
+        matcher.set_query("index", false);
+        drain_until_done(&mut matcher);
+        assert!(matcher.get_top_k(0).is_empty());
+        assert_eq!(matcher.get_top_k(usize::MAX).len(), 500);
+        for (dirs, expected) in [(false, [0, 1, 2]), (true, [1, 3, 5])] {
+            matcher.set_query("index", dirs);
+            let hits = matcher.get_top_k(3);
+            assert_eq!(hits.len(), expected.len());
+            for (hit, i) in hits.iter().zip(expected) {
+                assert_eq!(hit.path.to_string(), format!("src/{i:03}/index.rs"));
+                assert_eq!(hit.score, hits[0].score);
+                assert_eq!(hit.is_dir, i % 2 == 1);
+                assert_eq!(hit.indices, [8, 9, 10, 11, 12]);
+            }
         }
     }
 

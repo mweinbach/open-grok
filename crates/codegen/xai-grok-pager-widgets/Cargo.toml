@@ -1,0 +1,29 @@
+[package]
+name = "xai-grok-pager-widgets"
+version = "0.1.0"
+edition.workspace = true
+license = "Apache-2.0"
+
+[dependencies]
+ansi-to-tui = { workspace = true }
+chrono = { workspace = true }
+crossterm = { workspace = true }
+ratatui = { workspace = true }
+regex = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+textwrap = { workspace = true }
+tracing = { workspace = true }
+unicode-width = { workspace = true }
+xai-grok-config = { workspace = true }
+xai-grok-pager-render = { path = "../xai-grok-pager-render" }
+xai-grok-pager-search = { path = "../xai-grok-pager-search" }
+xai-ratatui-textarea = { workspace = true }
+
+[dev-dependencies]
+serial_test = { workspace = true }
+tempfile = { workspace = true }
+xai-grok-pager-render = { path = "../xai-grok-pager-render", features = ["test-support"] }
+
+[lints]
+workspace = true

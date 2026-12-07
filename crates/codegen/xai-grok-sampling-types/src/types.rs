@@ -463,10 +463,8 @@ pub enum ToolType {
     Function,
 }
 
-// Re-export ToolDefinition and FunctionTool from xai-grok-tools.
-// The canonical definitions now live there; this re-export keeps
-// all existing `crate::sampling::types::ToolDefinition` imports working.
-pub use xai_grok_tools::types::definition::{FunctionTool, ToolDefinition};
+// Share wire types with tool dispatch without pulling the runtime into sampling.
+pub use xai_tool_types::grok_definition::{FunctionTool, ToolDefinition};
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 #[serde(untagged)]

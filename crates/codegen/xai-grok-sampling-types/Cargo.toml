@@ -18,7 +18,7 @@ thiserror = { workspace = true }
 tracing = { workspace = true }
 xai-circuit-breaker = { workspace = true }
 xai-grok-compaction = { path = "../../common/xai-grok-compaction" }
-xai-grok-tools = { path = "../xai-grok-tools" }
+xai-tool-types = { workspace = true }
 
 [dev-dependencies]
 assert_matches = { workspace = true }

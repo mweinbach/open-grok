@@ -1438,6 +1438,7 @@ mod tests {
             cwd: None,
             model: None,
             workspace: None,
+            structured_report: false,
             task_id: None,
             context: None,
             reasoning_effort: None,

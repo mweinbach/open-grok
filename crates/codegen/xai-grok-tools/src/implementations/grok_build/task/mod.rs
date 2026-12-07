@@ -267,6 +267,25 @@ impl crate::types::tool_metadata::ToolMetadata for TaskTool {
     }
 }
 
+/// Opt-in result contract for ordinary task spawns. The child uses the
+/// existing structured-output validator. The actor checks claimed paths and
+/// check IDs against this turn's own tool observations before accepting it.
+pub fn report_schema() -> serde_json::Value {
+    serde_json::json!({
+        "type": "object",
+        "title": "OpenGrokTaskReport",
+        "additionalProperties": false,
+        "required": ["status", "summary", "changed_paths", "check_ids", "unresolved"],
+        "properties": {
+            "status": {"type": "string", "enum": ["completed", "partial", "blocked"]},
+            "summary": {"type": "string"},
+            "changed_paths": {"type": "array", "items": {"type": "string"}},
+            "check_ids": {"type": "array", "items": {"type": "string"}},
+            "unresolved": {"type": "array", "items": {"type": "string"}}
+        }
+    })
+}
+
 impl xai_tool_runtime::Tool for TaskTool {
     type Args = TaskToolInput;
     type Output = ToolOutput;
@@ -534,7 +553,14 @@ impl xai_tool_runtime::Tool for TaskTool {
 
         let request = SubagentRequest {
             id: id.clone(),
-            prompt: input.prompt.clone(),
+            prompt: if input.structured_report {
+                format!(
+                    "{}\n\nReturn a structured task report. List workspace-relative paths changed by your edit tools and the tool-call IDs of successful checks on the final revision. Use empty arrays when none apply. Report any remaining issues as partial or blocked.",
+                    input.prompt
+                )
+            } else {
+                input.prompt.clone()
+            },
             description: input.description.clone(),
             subagent_type: subagent_type.clone(),
             parent_session_id,
@@ -561,7 +587,7 @@ impl xai_tool_runtime::Tool for TaskTool {
                 completion_output_cap: None,
                 spawn_depth: None,
                 output_token_budget: None,
-                output_schema: None,
+                output_schema: input.structured_report.then(report_schema),
                 loop_task_id: None,
             },
             run_in_background: input.run_in_background,
@@ -964,6 +990,7 @@ mod tests {
                 workspace: None,
                 reasoning_effort: None,
                 context: None,
+                structured_report: false,
                 task_id: None,
             },
         )
@@ -1001,6 +1028,7 @@ mod tests {
                 workspace: None,
                 reasoning_effort: None,
                 context: None,
+                structured_report: false,
                 task_id: None,
             },
         )
@@ -1039,6 +1067,7 @@ mod tests {
                 workspace: None,
                 reasoning_effort: None,
                 context: None,
+                structured_report: false,
                 task_id: None,
             },
         )
@@ -1074,6 +1103,7 @@ mod tests {
                 workspace: None,
                 reasoning_effort: None,
                 context: None,
+                structured_report: false,
                 task_id: None,
             },
         )
@@ -1085,6 +1115,41 @@ mod tests {
             err.contains("SubagentBackendResource"),
             "error should mention missing resource: {err}"
         );
+    }
+
+    #[tokio::test]
+    async fn structured_task_forwards_report_schema_and_instructions() {
+        let (backend, mut rx) = make_backend();
+        let mut resources = Resources::new();
+        resources.insert(backend);
+        resources.insert(SubagentDepthCounter(0));
+        resources.insert(SessionIdResource("parent".to_string()));
+        let handle = tokio::spawn(async move {
+            let request = unwrap_spawn(rx.recv().await.unwrap());
+            assert_eq!(
+                request.runtime_overrides.output_schema,
+                Some(super::report_schema())
+            );
+            assert!(request.prompt.starts_with("Update the file."));
+            assert!(request.prompt.contains("workspace-relative paths"));
+            request
+                .respond_with(|request| SubagentResult {
+                    success: true,
+                    subagent_id: request.id.clone(),
+                    child_session_id: request.id.clone(),
+                    ..Default::default()
+                })
+                .unwrap();
+        });
+        let input = serde_json::from_value(serde_json::json!({
+            "prompt":"Update the file.", "description":"Update file", "run_in_background":false,
+            "structured_report":true
+        }))
+        .unwrap();
+        xai_tool_runtime::Tool::run(&TaskTool, test_ctx(resources.into_shared()), input)
+            .await
+            .unwrap();
+        handle.await.unwrap();
     }
 
     #[tokio::test]
@@ -1105,6 +1170,7 @@ mod tests {
             assert_eq!(request.subagent_type, "explore");
             assert_eq!(request.parent_session_id, "parent-session");
             assert_eq!(request.parent_prompt_id.as_deref(), Some("prompt-123"));
+            assert!(request.runtime_overrides.output_schema.is_none());
             request
                 .respond_with(|request| SubagentResult {
                     success: true,
@@ -1136,6 +1202,7 @@ mod tests {
                 workspace: None,
                 reasoning_effort: None,
                 context: None,
+                structured_report: false,
                 task_id: None,
             },
         )
@@ -1196,6 +1263,7 @@ mod tests {
                 workspace: None,
                 reasoning_effort: None,
                 context: None,
+                structured_report: false,
                 task_id: None,
             },
         )
@@ -1260,6 +1328,7 @@ mod tests {
                 workspace: None,
                 reasoning_effort: None,
                 context: None,
+                structured_report: false,
                 task_id: None,
             },
         )
@@ -1327,6 +1396,7 @@ mod tests {
                 workspace: None,
                 reasoning_effort: None,
                 context: None,
+                structured_report: false,
                 task_id: None,
             },
         )
@@ -1375,6 +1445,7 @@ mod tests {
                 workspace: None,
                 reasoning_effort: None,
                 context: None,
+                structured_report: false,
                 task_id: None,
             },
         )
@@ -1487,6 +1558,7 @@ mod tests {
             workspace: None,
             reasoning_effort: None,
             context: None,
+            structured_report: false,
             task_id: None,
         }
     }
@@ -2408,6 +2480,7 @@ mod tests {
             workspace: None,
             reasoning_effort: Some("high".into()),
             context: None,
+            structured_report: false,
             task_id: Some("task-123".into()),
         };
         assert_eq!(input.subagent_type, "explore");
@@ -2687,6 +2760,7 @@ mod tests {
             workspace: None,
             reasoning_effort: None,
             context: None,
+            structured_report: false,
             task_id: None,
         })
         .unwrap();
@@ -2741,6 +2815,7 @@ mod tests {
                 workspace: None,
                 reasoning_effort: None,
                 context: None,
+                structured_report: false,
                 task_id: None,
             },
         )
@@ -2821,6 +2896,7 @@ mod tests {
                 workspace: None,
                 reasoning_effort: None,
                 context: Some(xai_tool_types::SubagentContextMode::Fork),
+                structured_report: false,
                 task_id: None,
             },
         )
@@ -2861,6 +2937,7 @@ mod tests {
             workspace: None,
             reasoning_effort: None,
             context: None,
+            structured_report: false,
             task_id: None,
         };
         let json = serde_json::to_string(&input).unwrap();
@@ -2911,6 +2988,7 @@ mod tests {
                 workspace: None,
                 reasoning_effort: None,
                 context: None,
+                structured_report: false,
                 task_id: None,
             },
         )
@@ -2981,6 +3059,7 @@ mod tests {
                     workspace: None,
                     reasoning_effort: None,
                     context: None,
+                    structured_report: false,
                     task_id: None,
                 },
             )
@@ -3031,6 +3110,7 @@ mod tests {
             workspace: None,
             reasoning_effort: None,
             context: None,
+            structured_report: false,
             task_id: None,
         };
         let json = serde_json::to_string(&input).unwrap();
@@ -3063,6 +3143,7 @@ mod tests {
                 workspace: None,
                 reasoning_effort: None,
                 context: None,
+                structured_report: false,
                 task_id: None,
             },
         )
@@ -3121,6 +3202,7 @@ mod tests {
                 workspace: None,
                 reasoning_effort: None,
                 context: None,
+                structured_report: false,
                 task_id: None,
             },
         )
@@ -3175,6 +3257,7 @@ mod tests {
                 workspace: None,
                 reasoning_effort: None,
                 context: None,
+                structured_report: false,
                 task_id: None,
             },
         )
@@ -3229,6 +3312,7 @@ mod tests {
                 workspace: None,
                 reasoning_effort: None,
                 context: None,
+                structured_report: false,
                 task_id: None,
             },
         )
@@ -3286,6 +3370,7 @@ mod tests {
                 workspace: None,
                 reasoning_effort: None,
                 context: None,
+                structured_report: false,
                 task_id: None,
             },
         )
@@ -3324,6 +3409,7 @@ mod tests {
                 workspace: None,
                 reasoning_effort: None,
                 context: None,
+                structured_report: false,
                 task_id: None,
             },
         )
@@ -3383,6 +3469,7 @@ mod tests {
                     workspace: None,
                     reasoning_effort: None,
                     context: None,
+                    structured_report: false,
                     task_id: None,
                 },
             )
@@ -3440,6 +3527,7 @@ mod tests {
                 workspace: None,
                 reasoning_effort: None,
                 context: None,
+                structured_report: false,
                 task_id: None,
             },
         )
@@ -3501,6 +3589,7 @@ mod tests {
                 workspace: None,
                 reasoning_effort: None,
                 context: None,
+                structured_report: false,
                 task_id: None,
             },
         )
@@ -3557,6 +3646,7 @@ mod tests {
                 workspace: None,
                 reasoning_effort: None,
                 context: None,
+                structured_report: false,
                 task_id: None,
             },
         )
@@ -3609,6 +3699,7 @@ mod tests {
                 workspace: None,
                 reasoning_effort: None,
                 context: None,
+                structured_report: false,
                 task_id: None,
             },
         )

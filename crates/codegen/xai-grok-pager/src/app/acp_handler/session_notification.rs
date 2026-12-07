@@ -406,6 +406,7 @@ pub(super) fn handle_session_notification_with_origin(
     let mut plugins_changed_needs_skills_refetch = false;
     let mut status_snapshot_applied = false;
     let mut terminal_outcome: Option<super::super::turn_completion::TerminalApply> = None;
+    let mut settled_draft = false;
     let mut queue_wake_turn_complete = false;
     let mut deferred_subagent_finish: Option<SessionNotification> = None;
     let mut cancel_pending_provider_rebind = None;
@@ -456,6 +457,12 @@ pub(super) fn handle_session_notification_with_origin(
             ..
         } => {
             let error_kind = crate::app::error_display::wire_error_kind(error_kind.as_deref());
+            settled_draft = agent.session.tracker.settle_draft(
+                &mut agent.scrollback,
+                &prompt_id,
+                &stop_reason,
+                agent_result.as_deref(),
+            );
             if agent.session.loading_replay {
                 let first = agent.replayed_terminal_prompts.insert(prompt_id.clone());
                 if first
@@ -1770,9 +1777,9 @@ pub(super) fn handle_session_notification_with_origin(
     if let Some(outcome) = terminal_outcome {
         return super::super::turn_completion::apply_terminal_outcome(
             outcome, app, parent_id, is_active,
-        );
+        ) || (settled_draft && is_active && !suppress_replay_redraw);
     }
-    changed && is_active && !suppress_replay_redraw
+    (changed || settled_draft) && is_active && !suppress_replay_redraw
 }
 fn queue_wake_turn_complete_notification(app: &mut AppView, agent_id: AgentId) {
     let (session_name, session_id, model) = {
@@ -1931,6 +1938,12 @@ pub(super) fn handle_child_session_notification(
                 let Some(child_view) = agent.child_view_for_live_update_mut(child_sid) else {
                     return false;
                 };
+                let settled = child_view.session.tracker.settle_draft(
+                    &mut child_view.scrollback,
+                    &prompt_id,
+                    &stop_reason,
+                    agent_result.as_deref(),
+                );
                 let finished = super::super::turn_completion::finalize_child_view_turn(
                     child_view,
                     super::super::turn_completion::TerminalSignal {
@@ -1955,7 +1968,7 @@ pub(super) fn handle_child_session_notification(
                     elapsed_ms,
                 );
                 let label = finished.then(|| subagent_activity_label(child_view));
-                (finished, label)
+                (finished || settled, label)
             };
             if let Some(label) = label {
                 sync_subagent_activity(agent, child_sid, label);
@@ -1973,6 +1986,20 @@ pub(crate) fn apply_child_view_session_event(
     update: &XaiSessionUpdate,
     is_api_key_auth: bool,
 ) -> bool {
+    if let XaiSessionUpdate::TurnCompleted {
+        prompt_id,
+        stop_reason,
+        agent_result,
+        ..
+    } = update
+    {
+        return child_view.session.tracker.settle_draft(
+            &mut child_view.scrollback,
+            prompt_id,
+            stop_reason,
+            agent_result.as_deref(),
+        );
+    }
     if let XaiSessionUpdate::HookAnnotation { message } = update {
         if child_view.scrollback.appearance().disable_plugins {
             return false;

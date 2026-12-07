@@ -541,6 +541,12 @@ impl SessionActor {
             }
             acc
         });
+        {
+            let mut state = self.turn_report.verification.borrow_mut();
+            state.repair_blocked = super::verification::skip_repairs(&original_prompt_text);
+            state.observe_only = json_schema.is_some()
+                || std::env::var("OPENGROK_VERIFICATION").is_ok_and(|s| s == "observe");
+        }
         let loop_fire_mode = if self.rebuild_spec.scheduler_background_loops {
             xai_grok_tools::implementations::grok_build::scheduler::create::LoopFireMode::Detached
         } else {
@@ -1307,7 +1313,7 @@ impl SessionActor {
                         == Some(crate::session::goal_tracker::GoalStatus::Active);
                     self.set_goal_loop_active_resource(goal_loop_active).await;
                 }
-                let round = self
+                let mut round = self
                     .process_conversation_turn_with_recovery_tracking(
                         prompt_id,
                         round_trace.take(),
@@ -1352,6 +1358,22 @@ impl SessionActor {
                 }
                 if !matches!(round, Ok(TurnOutcome::Completed { .. })) {
                     break round;
+                }
+                if self.startup_hints.is_subagent
+                    && json_schema.as_ref().is_some_and(|schema| {
+                        schema["title"] == "OpenGrokTaskReport"
+                            && *schema
+                                == xai_grok_tools::implementations::grok_build::task::report_schema(
+                                )
+                    })
+                    && let Ok(TurnOutcome::Completed {
+                        structured_output: Some(report),
+                        ..
+                    }) = &mut round
+                    && let Ok(value) = report
+                    && let Err(reason) = self.validate_child_report(value).await
+                {
+                    *report = Err(reason);
                 }
                 if matches!(
                     round,
@@ -1410,6 +1432,7 @@ impl SessionActor {
                                 break round;
                             }
                             salvage.round_boundary();
+                            self.turn_report.verification.borrow_mut().revised = true;
                             self.inject_goal_continuation_message(directive).await;
                             goal_continuation_round = true;
                             continue;
@@ -1420,8 +1443,18 @@ impl SessionActor {
                     .run_stop_gate(prompt_id, stop_continuations_this_turn)
                     .await
                 {
-                    StopGateDecision::AllowStop => break round,
+                    StopGateDecision::AllowStop => {
+                        self.turn_report.verification.borrow_mut().accepted = matches!(
+                            &round,
+                            Ok(TurnOutcome::Completed {
+                                stop: CompletedStop::EndTurn,
+                                ..
+                            })
+                        );
+                        break round;
+                    }
                     StopGateDecision::KeepWorking { feedback } => {
+                        self.turn_report.verification.borrow_mut().revised = true;
                         stop_continuations_this_turn += 1;
                         goal_continuation_round = false;
                         salvage.round_boundary();
@@ -3430,6 +3463,7 @@ impl SessionActor {
             );
             let requested_model =
                 crate::session::telemetry::requested_model_snapshot(request.model.as_deref());
+            self.mark_answer_mode();
             let model_timer = std::time::Instant::now();
             let (response, latency) = match self
                 .run_turn_via_sampler_bounded(
@@ -4122,6 +4156,7 @@ impl SessionActor {
                     if let TodoGateDecision::Nudge { reminder, reason } = evaluate_todo_gate(&input)
                     {
                         if todo_gate_fires < gate_cfg.max_fires_per_prompt {
+                            self.turn_report.verification.borrow_mut().revised = true;
                             todo_gate_fires += 1;
                             tracing::info!(
                                 prompt_id = %req_id,
@@ -4172,6 +4207,22 @@ impl SessionActor {
                     salvage.round_boundary();
                     tracing::info!("Drained interjection(s) before turn completion; continuing");
                     continue;
+                }
+                // Keep this inside the sampling loop so a correction shares
+                // the original prompt's step limit, cancellation and policies.
+                if !turn_refused
+                    && !salvage.is_truncated()
+                    && json_schema.is_none()
+                    && stop_reason != Some(xai_grok_sampling_types::StopReason::Length)
+                {
+                    let allowed = !self.goal_loop_active()
+                        && !self.plan_mode.lock().is_active()
+                        && self.max_turns.is_none_or(|limit| tool_turn_count < limit);
+                    if let Some(feedback) = self.verification_feedback(allowed).await {
+                        self.push_system_reminder(&feedback);
+                        salvage.step_boundary();
+                        continue;
+                    }
                 }
                 let snapshot = self
                     .finalize_turn_bookkeeping(

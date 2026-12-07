@@ -37,6 +37,9 @@ pub(super) enum CommitOutcome {
 #[derive(Debug, Default)]
 pub(crate) struct TurnReportSlot {
     inner: RefCell<Inner>,
+    /// Evidence and the repair budget have exactly the same lifetime as the
+    /// report. Late tool completions must present this slot's original epoch.
+    pub(super) verification: RefCell<super::verification::TurnVerification>,
 }
 
 #[derive(Debug, Default)]
@@ -126,6 +129,7 @@ impl TurnReportSlot {
         }
         inner.epoch.0 += 1;
         inner.state = TurnReportState::Free;
+        self.verification.replace(Default::default());
     }
 
     #[cfg(test)]

@@ -1,57 +1,15 @@
-//! Extracting searchable text from session update files and turning it
-//! into index documents.
+//! Streaming extraction of searchable text from session update files.
 
 use std::io::{self, BufRead, Read};
 use std::path::Path;
 
-use super::search_fts::{SessionDoc, SessionSearchIndex};
 use super::{
     ContentPeek, PromptAccumulator, PromptExtractEvent, RawLinePeek, RawParamsPeek,
     XAI_SESSION_UPDATE_METHOD,
 };
-use crate::session::persistence::Summary;
 use crate::session::wire_tags::{REWIND_MARKER, USER_MESSAGE_CHUNK};
 
 const SEARCH_CONTENT_CHAR_LIMIT: usize = 200_000;
-
-pub(super) fn should_skip_session(updates_path: &Path, max_size: u64) -> bool {
-    // Cheap optimistic guard. The blocking collector also limits decoded
-    // bytes, because a gzip file can be much smaller than its transcript.
-    match std::fs::metadata(updates_path) {
-        Ok(meta) => meta.len() > max_size,
-        Err(_) => false,
-    }
-}
-
-#[derive(Debug)]
-pub(super) enum UpsertOutcome {
-    Indexed {
-        bytes_read: u64,
-    },
-    /// Content hash matched the existing index entry.
-    Unchanged {
-        bytes_read: u64,
-    },
-    /// Decoded content exceeded the bootstrap budget; retained a title-only row.
-    TooLarge,
-    /// Storage backend doesn't expose an updates file path.
-    NoContent,
-}
-
-/// Upsert `doc` unless the stored content hash already matches.
-pub(super) fn upsert_unless_unchanged(
-    index: &SessionSearchIndex,
-    doc: &SessionDoc,
-    bytes_read: u64,
-) -> Result<UpsertOutcome, rusqlite::Error> {
-    if let Ok(Some(existing_hash)) = index.get_content_hash(&doc.session_id)
-        && existing_hash == doc.content_hash
-    {
-        return Ok(UpsertOutcome::Unchanged { bytes_read });
-    }
-    index.upsert_doc(doc)?;
-    Ok(UpsertOutcome::Indexed { bytes_read })
-}
 
 // Zero-copy peek structs. Text-bearing fields are `Cow`, not `&str`: serde
 // cannot borrow `&str` from JSON strings containing escapes, so borrowing
@@ -117,9 +75,8 @@ struct ToolLocationPeek<'a> {
 
 /// Collect all indexable content from a session's `updates.jsonl` in one
 /// pass, without materializing full `acp::SessionNotification` objects.
-pub(super) fn collect_all_indexable_content_single_pass(
-    updates_path: &Path,
-) -> io::Result<(String, u64)> {
+#[cfg(test)]
+fn collect_all_indexable_content_single_pass(updates_path: &Path) -> io::Result<(String, u64)> {
     Ok(collect_all_indexable_content_bounded(updates_path, u64::MAX)?.unwrap_or_default())
 }
 
@@ -359,82 +316,6 @@ pub(super) fn collect_all_indexable_content_bounded(
     }
 
     Ok(Some((joined, bytes_read)))
-}
-
-pub(super) fn build_session_doc(summary: &Summary, content: String) -> SessionDoc {
-    let title = summary.display_title().to_owned();
-
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(title.as_bytes());
-    hasher.update(b"\0");
-    hasher.update(content.as_bytes());
-    let content_hash = hasher.finalize().to_hex().to_string();
-
-    SessionDoc {
-        session_id: summary.info.id.to_string(),
-        cwd: summary.info.cwd.clone(),
-        updated_at_unix: summary.updated_at.timestamp(),
-        title,
-        content,
-        content_hash,
-    }
-}
-
-/// Summary fixture shared by this module's tests and `search.rs`.
-#[cfg(test)]
-pub(super) fn test_summary(session_id: &str, cwd: &str, title: &str) -> Summary {
-    use crate::session::info::Info;
-    use agent_client_protocol as acp;
-
-    Summary {
-        info: Info {
-            id: acp::SessionId::new(session_id),
-            cwd: cwd.to_string(),
-        },
-        cwd_generation: 0,
-        previous_cwd: None,
-        pending_cwd_switch_reminder: None,
-        cwd_switch_bookkeeping_generation: 0,
-        session_summary: title.to_string(),
-        created_at: chrono::Utc::now(),
-        updated_at: chrono::Utc::now(),
-        num_messages: 0,
-        num_chat_messages: 0,
-        current_model_id: acp::ModelId::new("test"),
-        resolved_tool_policy: None,
-        previous_turn_model: None,
-        ever_used_codex: false,
-        parent_session_id: None,
-        forked_at: None,
-        collection_id: None,
-        next_trace_turn: 0,
-        chat_format_version: 1,
-        prompt_display_cwd: None,
-        session_kind: None,
-        fork_context_source: None,
-        fork_parent_prompt_id: None,
-        inherited_prefix_len: None,
-        hidden: None,
-        source_workspace_dir: None,
-        git_root_dir: None,
-        git_remotes: Vec::new(),
-        head_commit: None,
-        head_branch: None,
-        request_id: None,
-        grok_home: None,
-        last_active_at: None,
-        generated_title: None,
-        title_is_manual: false,
-        worktree_label: None,
-        agent: Default::default(),
-        sandbox_profile: None,
-        reasoning_effort: None,
-        context_window_selection: None,
-        last_turn_summary: None,
-        last_turn_summary_prompt_id: None,
-        last_recap: None,
-        cache_affinity_id: None,
-    }
 }
 
 #[cfg(test)]

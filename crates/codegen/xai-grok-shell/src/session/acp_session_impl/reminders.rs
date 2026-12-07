@@ -23,52 +23,44 @@ impl HookNoteKind {
     }
 }
 
-/// Owned snapshot returned by [`SessionActor::collect_todo_gate_input`].
-///
-/// The borrowed `TodoGateInput<'_>` consumed by [`evaluate_todo_gate`]
-/// is built from this owned data via [`Self::as_input`], which performs
-/// the "first N in_progress are backed" insertion-order partition.
-///
-/// Exposed as `pub` solely so the replay-trace integration test in
-/// `tests/trace_replay.rs` can drive the gate against synthetic JSON
-/// fixtures. Not part of the public API.
+/// Host observations for this prompt. Only a todo linked to a live job
+/// can be treated as backed. An unrelated monitor never covers an edit.
 #[doc(hidden)]
 pub struct CollectedTodoGateInput {
-    /// Pairs of `(id, content, status)` in `TodoState.todo_items_with_ids()`
-    /// (insertion) order — `IndexMap` preserves this so the partition
-    /// between backed and unbacked in-progress items is deterministic.
-    pub todos: Vec<(String, String, crate::tools::todo::TodoStatus)>,
-    /// `|outstanding subagents| + |incomplete bash/monitor tasks|` at
-    /// the moment of gate evaluation.
-    pub backing_task_count: usize,
+    /// (id, content, status, linked background job or child ID).
+    pub todos: Vec<(
+        String,
+        String,
+        crate::tools::todo::TodoStatus,
+        Option<String>,
+    )>,
+    pub live_task_ids: std::collections::HashSet<String>,
 }
 impl CollectedTodoGateInput {
-    /// Borrowed view used by [`evaluate_todo_gate`]. Pure transformation —
-    /// no I/O, no clones (besides the borrow into `&str`).
-    ///
-    /// Allocates exactly two `Vec<&str>`s: one for pending, one for
-    /// in-progress (which is then split in place via `split_off` —
-    /// the leading slice is reused as `in_progress_backed`, no extra
-    /// allocation).
     pub fn as_input(&self) -> TodoGateInput<'_> {
         use crate::tools::todo::TodoStatus;
         let mut pending = Vec::new();
-        let mut in_progress: Vec<&str> = Vec::new();
-        for (_, content, status) in &self.todos {
+        let mut in_progress_backed = Vec::new();
+        let mut in_progress_unbacked = Vec::new();
+        for (_, content, status, task_id) in &self.todos {
             match status {
                 TodoStatus::Pending => pending.push(content.as_str()),
-                TodoStatus::InProgress => in_progress.push(content.as_str()),
+                TodoStatus::InProgress
+                    if task_id
+                        .as_ref()
+                        .is_some_and(|id| self.live_task_ids.contains(id)) =>
+                {
+                    in_progress_backed.push(content.as_str());
+                }
+                TodoStatus::InProgress => in_progress_unbacked.push(content.as_str()),
                 TodoStatus::Completed | TodoStatus::Cancelled => {}
             }
         }
-        let backed_count = in_progress.len().min(self.backing_task_count);
-        let in_progress_unbacked = in_progress.split_off(backed_count);
-        let in_progress_backed = in_progress;
         TodoGateInput {
             pending,
             in_progress_unbacked,
             in_progress_backed,
-            backing_task_count: self.backing_task_count,
+            backing_task_count: self.live_task_ids.len(),
         }
     }
 }
@@ -922,35 +914,45 @@ impl SessionActor {
     /// from `tool_bridge_handle()` — no `RefCell::Ref<Agent>` guard is
     /// held across a suspension point.
     pub(super) async fn collect_todo_gate_input(&self, prompt_id: &str) -> CollectedTodoGateInput {
-        use crate::tools::todo::{TodoState, TodoStatus};
+        use crate::tools::todo::TodoState;
         use xai_grok_tools::types::resources::State;
         let bridge = self.tool_bridge_handle();
-        let todos: Vec<(String, String, TodoStatus)> = bridge
+        let todos = bridge
             .read_resource::<State<TodoState>>()
             .await
             .map(|state| {
                 state
                     .0
                     .todo_items_with_ids()
-                    .map(|(id, item)| (id.clone(), item.content.clone(), item.status))
+                    .map(|(id, item)| {
+                        (
+                            id.clone(),
+                            item.content.clone(),
+                            item.status,
+                            state.0.task_id_for(id).map(str::to_owned),
+                        )
+                    })
                     .collect()
             })
             .unwrap_or_default();
-        let outstanding_live = self
+        let mut live_task_ids: std::collections::HashSet<_> = self
             .outstanding_reply_for_prompt(prompt_id)
             .await
-            .map(|r| r.live_ids.len())
-            .unwrap_or(0);
-        let incomplete_terminal_tasks = bridge
-            .list_background_tasks()
-            .await
+            .unwrap_or_default()
+            .live_ids
             .into_iter()
-            .filter(xai_grok_tools::computer::types::TaskSnapshot::is_outstanding)
-            .count();
-        let backing_task_count = outstanding_live + incomplete_terminal_tasks;
+            .collect();
+        live_task_ids.extend(
+            bridge
+                .list_background_tasks()
+                .await
+                .into_iter()
+                .filter(xai_grok_tools::computer::types::TaskSnapshot::is_outstanding)
+                .map(|task| task.task_id),
+        );
         CollectedTodoGateInput {
             todos,
-            backing_task_count,
+            live_task_ids,
         }
     }
 }

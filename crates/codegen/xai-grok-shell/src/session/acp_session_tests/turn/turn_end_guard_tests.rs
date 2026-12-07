@@ -182,112 +182,63 @@ fn todo_gate_reminder_omits_empty_sections() {
     assert!(!r.contains("backed by a live background task"));
 }
 
-// ── `CollectedTodoGateInput::as_input` partition heuristic ───────
-//
-// The "first N in_progress are backed (insertion order); pending is
-// never backed" rule is the design's primary fix for the
-// `/pr-babysit` false-positive. Earlier tests constructed the
-// partition by hand —
-// these tests exercise the real `as_input` against owned input.
-
-fn collected(
-    items: &[(&str, &str, TodoStatus)],
-    backing_task_count: usize,
-) -> CollectedTodoGateInput {
+// Exercise the same join as the live session and synthetic replays.
+fn collected(items: &[(&str, TodoStatus, Option<&str>)], live: &[&str]) -> CollectedTodoGateInput {
     CollectedTodoGateInput {
         todos: items
             .iter()
-            .map(|(id, content, status)| ((*id).to_string(), (*content).to_string(), *status))
+            .map(|(id, status, job)| {
+                (
+                    id.to_string(),
+                    format!("work-{id}"),
+                    *status,
+                    job.map(str::to_owned),
+                )
+            })
             .collect(),
-        backing_task_count,
+        live_task_ids: live.iter().map(|s| s.to_string()).collect(),
     }
 }
 
 #[test]
-fn as_input_marks_everything_unbacked_when_no_backing_tasks() {
-    // (a) backing_count = 0 with one in_progress → all unbacked.
-    let c = collected(&[("ip", "do work", TodoStatus::InProgress)], 0);
-    let input = c.as_input();
-    assert_eq!(input.in_progress_backed, Vec::<&str>::new());
-    assert_eq!(input.in_progress_unbacked, vec!["do work"]);
-    assert!(input.pending.is_empty());
+fn unrelated_monitor_does_not_cover_an_unlinked_edit() {
+    let c = collected(&[("edit", TodoStatus::InProgress, None)], &["monitor"]);
+    assert_eq!(c.as_input().in_progress_unbacked, ["work-edit"]);
 }
 
 #[test]
-fn as_input_marks_all_backed_when_backing_count_ge_in_progress() {
-    // (b) backing_count >= |in_progress| → all backed, none unbacked.
+fn only_live_links_back_in_progress_items_regardless_of_order() {
     let c = collected(
         &[
-            ("a", "alpha", TodoStatus::InProgress),
-            ("b", "bravo", TodoStatus::InProgress),
+            ("first", TodoStatus::InProgress, Some("finished")),
+            ("second", TodoStatus::InProgress, Some("live")),
+            ("third", TodoStatus::InProgress, None),
+            ("pending", TodoStatus::Pending, Some("live")),
+            ("done", TodoStatus::Completed, None),
+            ("cancel", TodoStatus::Cancelled, None),
         ],
-        5,
+        &["live", "unrelated"],
     );
     let input = c.as_input();
-    // Insertion order preserved: alpha before bravo.
-    assert_eq!(input.in_progress_backed, vec!["alpha", "bravo"]);
-    assert!(input.in_progress_unbacked.is_empty());
+    assert_eq!(input.in_progress_backed, ["work-second"]);
+    assert_eq!(input.in_progress_unbacked, ["work-first", "work-third"]);
+    assert_eq!(input.pending, ["work-pending"]);
 }
 
 #[test]
-fn as_input_partitions_first_n_as_backed() {
-    // (c) backing_count = 1, |in_progress| = 3 → 1 backed + 2 unbacked.
-    // This is the `/pr-babysit` regression: 3 PR todos, 1 poller.
-    let c = collected(
-        &[
-            ("pr-1", "pr-1:ci-green", TodoStatus::InProgress),
-            ("pr-2", "pr-2:ci-green", TodoStatus::InProgress),
-            ("pr-3", "pr-3:ci-green", TodoStatus::InProgress),
-        ],
-        1,
-    );
-    let input = c.as_input();
-    // Insertion order: pr-1 is backed; pr-2 / pr-3 are unbacked.
-    assert_eq!(input.in_progress_backed, vec!["pr-1:ci-green"]);
-    assert_eq!(
-        input.in_progress_unbacked,
-        vec!["pr-2:ci-green", "pr-3:ci-green"]
-    );
-}
-
-#[test]
-fn as_input_pending_never_backed_even_with_high_backing_count() {
-    // (d) pending items never count as backed, regardless of count.
-    let c = collected(
-        &[
-            ("p", "pending-task", TodoStatus::Pending),
-            ("ip", "in-progress-task", TodoStatus::InProgress),
-        ],
-        100,
-    );
-    let input = c.as_input();
-    // Pending bucket carries the pending item.
-    assert_eq!(input.pending, vec!["pending-task"]);
-    // The single in-progress item is backed (count >= 1) but the
-    // pending item does NOT appear in either in_progress bucket.
-    assert_eq!(input.in_progress_backed, vec!["in-progress-task"]);
-    assert!(input.in_progress_unbacked.is_empty());
-}
-
-#[test]
-fn as_input_completed_and_cancelled_are_dropped() {
-    // Completed/cancelled items aren't actionable for the gate and
-    // must not appear in any output bucket. They also must not
-    // shift the insertion-order partition for in_progress items.
-    let c = collected(
-        &[
-            ("done", "done-task", TodoStatus::Completed),
-            ("ip-1", "first-ip", TodoStatus::InProgress),
-            ("cancel", "cancelled-task", TodoStatus::Cancelled),
-            ("ip-2", "second-ip", TodoStatus::InProgress),
-        ],
-        1,
-    );
-    let input = c.as_input();
-    assert!(input.pending.is_empty());
-    // Insertion-order partition is computed AFTER completed /
-    // cancelled are filtered out: `first-ip` (which appears
-    // before `second-ip` in `todos`) is the one backed slot.
-    assert_eq!(input.in_progress_backed, vec!["first-ip"]);
-    assert_eq!(input.in_progress_unbacked, vec!["second-ip"]);
+fn finishing_one_child_only_exposes_its_own_todo() {
+    let items = [
+        ("a", TodoStatus::InProgress, Some("1")),
+        ("b", TodoStatus::InProgress, Some("2")),
+    ];
+    for (live, expected) in [
+        (vec!["1", "2"], vec![]),
+        (vec!["1"], vec!["work-b"]),
+        (vec![], vec!["work-a", "work-b"]),
+    ] {
+        assert_eq!(
+            collected(&items, &live).as_input().in_progress_unbacked,
+            expected
+        );
+    }
 }

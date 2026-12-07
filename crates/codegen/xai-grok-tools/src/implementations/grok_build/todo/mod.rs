@@ -58,6 +58,7 @@ pub(crate) fn apply_replace(
                 meta: None,
             },
         );
+        state.link_task(u);
     }
     Ok(())
 }
@@ -72,7 +73,7 @@ pub(crate) fn apply_replace(
 pub(crate) fn apply_merge(state: &mut TodoState, updates: &[TodoUpdate]) -> Result<(), TodoError> {
     for u in updates {
         if state.update(&u.id, u.content.as_deref(), u.status) {
-            // Existing item – partial update succeeded, content was optional.
+            state.link_task(u);
             continue;
         }
         let content = if u.has_no_content() {
@@ -90,6 +91,7 @@ pub(crate) fn apply_merge(state: &mut TodoState, updates: &[TodoUpdate]) -> Resu
                 meta: None,
             },
         );
+        state.link_task(u);
     }
     Ok(())
 }
@@ -156,17 +158,52 @@ pub struct TodoItem {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct TodoState {
     todos: IndexMap<TodoId, TodoItem>,
+    #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
+    task_links: IndexMap<TodoId, String>,
 }
 
 crate::register_resource!("grok_build", "Todo", TodoState);
 
 impl TodoState {
     pub fn push(&mut self, id: TodoId, todo: TodoItem) {
+        self.task_links.shift_remove(&id);
         self.todos.insert(id, todo);
     }
 
     pub fn clear(&mut self) {
         self.todos.clear();
+        self.task_links.clear();
+    }
+
+    fn link_task(&mut self, update: &TodoUpdate) {
+        let Some(id) = update.task_id.as_deref().map(str::trim) else {
+            return;
+        };
+        if id.is_empty() {
+            self.task_links.shift_remove(&update.id);
+        } else if self
+            .todos
+            .get(&update.id)
+            .is_some_and(|t| t.status == TodoStatus::InProgress)
+        {
+            self.task_links.insert(update.id.clone(), id.to_owned());
+        }
+    }
+
+    pub fn task_id_for(&self, id: &str) -> Option<&str> {
+        self.task_links.get(id).map(String::as_str)
+    }
+
+    /// Keep a checkpoint of unfinished work without retaining closed jobs.
+    pub fn into_active(mut self) -> Self {
+        self.todos
+            .retain(|_, todo| matches!(todo.status, TodoStatus::Pending | TodoStatus::InProgress));
+        self.task_links.retain(|id, _| {
+            self.todos
+                .get(id)
+                .is_some_and(|t| t.status == TodoStatus::InProgress)
+        });
+        self
     }
 
     pub fn update(
@@ -181,9 +218,15 @@ impl TodoState {
         if let Some(content) = content
             && !content.is_empty()
         {
-            todo.content = content.into();
+            if todo.content != content {
+                self.task_links.shift_remove(id);
+                todo.content = content.into();
+            }
         }
         if let Some(status) = status {
+            if status != TodoStatus::InProgress {
+                self.task_links.shift_remove(id);
+            }
             todo.status = status;
         }
         true
@@ -219,6 +262,11 @@ pub struct TodoUpdate {
         description = "The status of the todo item: pending, in_progress, completed, or cancelled"
     )]
     pub status: Option<TodoStatus>,
+
+    /// Exact ID returned by the background job or subagent doing this work.
+    /// Set on an in_progress item. Pass an empty string to unlink it.
+    #[serde(default, alias = "task_id", skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<String>,
 }
 
 impl TodoUpdate {
@@ -375,6 +423,7 @@ mod tests {
             id: id.to_owned(),
             content: content.map(str::to_owned),
             status,
+            task_id: None,
         }
     }
 
@@ -387,6 +436,55 @@ mod tests {
     }
 
     // -- Tests --
+
+    #[test]
+    fn checkpoint_keeps_only_open_work_and_the_matching_job_links() {
+        let mut state = TodoState::default();
+        let updates = serde_json::from_value::<Vec<TodoUpdate>>(serde_json::json!([
+            {"id":"done", "status":"completed"},
+            {"id":"stopped", "status":"cancelled"},
+            {"id":"next", "status":"pending", "taskId":"unrelated"},
+            {"id":"build", "status":"in_progress", "task_id":"job-2"}
+        ]))
+        .unwrap();
+        apply_replace(&mut state, &updates).unwrap();
+        let active = state.into_active();
+        assert_eq!(active.todo_items().count(), 2);
+        assert!(active.has_id("next"));
+        assert_eq!(active.task_id_for("next"), None);
+        assert_eq!(active.task_id_for("build"), Some("job-2"));
+    }
+
+    #[test]
+    fn link_is_tied_to_in_progress_work_and_survives_resume() {
+        let mut state = TodoState::default();
+        let linked: TodoUpdate = serde_json::from_value(serde_json::json!({
+            "id":"build", "content":"Build", "status":"in_progress", "taskId":"job-2"
+        }))
+        .unwrap();
+        apply_replace(&mut state, std::slice::from_ref(&linked)).unwrap();
+        let encoded = serde_json::to_value(state).unwrap();
+        let mut state: TodoState = serde_json::from_value(encoded).unwrap();
+        apply_merge(
+            &mut state,
+            &[make_update("build", None, Some(TodoStatus::InProgress))],
+        )
+        .unwrap();
+        assert_eq!(state.task_id_for("build"), Some("job-2"));
+        apply_merge(
+            &mut state,
+            &[make_update("build", None, Some(TodoStatus::Completed))],
+        )
+        .unwrap();
+        assert_eq!(state.task_id_for("build"), None);
+        apply_merge(&mut state, &[linked]).unwrap();
+        apply_merge(
+            &mut state,
+            &[make_update("build", Some("Different work"), None)],
+        )
+        .unwrap();
+        assert_eq!(state.task_id_for("build"), None);
+    }
 
     #[test]
     fn name_and_description() {

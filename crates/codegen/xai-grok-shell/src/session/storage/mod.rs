@@ -21,12 +21,9 @@ mod replay;
 #[cfg(test)]
 mod replay_tests;
 pub mod search;
-mod search_bootstrap;
 mod search_content;
-mod search_db;
-pub mod search_fts;
 pub(crate) mod search_gate;
-mod search_recovery;
+pub use xai_grok_session_search::fts as search_fts;
 pub(crate) mod summary_write;
 
 /// On-disk file names, relative to a session directory. Single source of truth for
@@ -1893,6 +1890,16 @@ fn raw_cell_id(value: Option<&serde_json::Value>) -> Option<&str> {
         .filter(|cell_id| !cell_id.is_empty())
 }
 
+fn is_legacy_function_envelope_exec_input(value: &serde_json::Value) -> bool {
+    let Some(obj) = value.as_object() else {
+        return false;
+    };
+    obj.get("source").is_some_and(serde_json::Value::is_string)
+        && obj
+            .keys()
+            .all(|key| matches!(key.as_str(), "source" | "yield_time_ms" | "max_tokens"))
+}
+
 /// Find Code Mode transport call ids across the complete surviving timeline.
 ///
 /// New updates carry an explicit marker and current sessions contribute exact
@@ -1907,113 +1914,66 @@ fn code_mode_transport_call_ids<'a>(
     lines: impl IntoIterator<Item = &'a str>,
     known_transport_ids: &std::collections::HashSet<acp::ToolCallId>,
 ) -> std::collections::HashSet<acp::ToolCallId> {
-    let persisted = lines
-        .into_iter()
-        .filter_map(persisted_acp_tool_update)
-        .collect::<Vec<_>>();
-    let mut transport_ids = known_transport_ids.clone();
+    use std::collections::HashSet;
 
-    for persisted in &persisted {
-        if !crate::session::code_mode::is_code_mode_transport_meta(persisted.meta.as_ref()) {
-            continue;
-        }
-        match &persisted.update {
-            acp::SessionUpdate::ToolCall(call)
-                if crate::session::code_mode::is_code_mode_transport_tool(&call.title) =>
-            {
-                transport_ids.insert(call.tool_call_id.clone());
+    // A later update can mark an earlier call, or supply its cell ID. Keep
+    // just that evidence across lines, never the full tool inputs and outputs.
+    let mut transport_ids = known_transport_ids.clone();
+    let mut exec_ids = HashSet::new();
+    let mut legacy_candidates = HashSet::new();
+    let mut output_cells = Vec::new();
+    let mut waits = Vec::new();
+    for persisted in lines.into_iter().filter_map(persisted_acp_tool_update) {
+        let marked =
+            crate::session::code_mode::is_code_mode_transport_meta(persisted.meta.as_ref());
+        let (id, output) = match persisted.update {
+            acp::SessionUpdate::ToolCall(call) => {
+                let id = call.tool_call_id;
+                if marked && crate::session::code_mode::is_code_mode_transport_tool(&call.title) {
+                    transport_ids.insert(id.clone());
+                }
+                if call.title == xai_grok_code_mode_protocol::PUBLIC_TOOL_NAME {
+                    exec_ids.insert(id.clone());
+                    if call.kind == acp::ToolKind::Other
+                        && call.raw_input.as_ref().is_some_and(|v| {
+                            v.is_string() || is_legacy_function_envelope_exec_input(v)
+                        })
+                    {
+                        legacy_candidates.insert(id.clone());
+                    }
+                } else if call.title == xai_grok_code_mode_protocol::WAIT_TOOL_NAME
+                    && call.kind == acp::ToolKind::Other
+                    && let Some(cell) = raw_cell_id(call.raw_input.as_ref())
+                {
+                    waits.push((id.clone(), cell.to_owned()));
+                }
+                (id, call.raw_output)
             }
             acp::SessionUpdate::ToolCallUpdate(update) => {
-                transport_ids.insert(update.tool_call_id.clone());
+                if marked {
+                    transport_ids.insert(update.tool_call_id.clone());
+                }
+                (update.tool_call_id, update.fields.raw_output)
             }
-            _ => {}
+            _ => continue,
+        };
+        if let Some(cell) = raw_cell_id(output.as_ref()) {
+            output_cells.push((id, cell.to_owned()));
         }
     }
 
-    let mut recognized_exec_ids = persisted
-        .iter()
-        .filter_map(|persisted| match &persisted.update {
-            acp::SessionUpdate::ToolCall(call)
-                if call.title == xai_grok_code_mode_protocol::PUBLIC_TOOL_NAME
-                    && transport_ids.contains(&call.tool_call_id) =>
-            {
-                Some(call.tool_call_id.clone())
-            }
-            _ => None,
-        })
-        .collect::<std::collections::HashSet<_>>();
-    let cell_id_bearing_call_ids = persisted
-        .iter()
-        .filter_map(|persisted| match &persisted.update {
-            acp::SessionUpdate::ToolCall(call)
-                if raw_cell_id(call.raw_output.as_ref()).is_some() =>
-            {
-                Some(call.tool_call_id.clone())
-            }
-            acp::SessionUpdate::ToolCallUpdate(update)
-                if raw_cell_id(update.fields.raw_output.as_ref()).is_some() =>
-            {
-                Some(update.tool_call_id.clone())
-            }
-            _ => None,
-        })
-        .collect::<std::collections::HashSet<_>>();
-
-    fn is_legacy_function_envelope_exec_input(value: &serde_json::Value) -> bool {
-        let Some(obj) = value.as_object() else {
-            return false;
-        };
-        obj.get("source").is_some_and(serde_json::Value::is_string)
-            && obj
-                .keys()
-                .all(|key| matches!(key.as_str(), "source" | "yield_time_ms" | "max_tokens"))
-    }
-
-    let legacy_exec_ids = persisted
-        .iter()
-        .filter_map(|persisted| match &persisted.update {
-            acp::SessionUpdate::ToolCall(call)
-                if call.title == xai_grok_code_mode_protocol::PUBLIC_TOOL_NAME
-                    && call.kind == acp::ToolKind::Other
-                    && cell_id_bearing_call_ids.contains(&call.tool_call_id)
-                    && call.raw_input.as_ref().is_some_and(|v| {
-                        v.is_string() || is_legacy_function_envelope_exec_input(v)
-                    }) =>
-            {
-                Some(call.tool_call_id.clone())
-            }
-            _ => None,
-        })
-        .collect::<std::collections::HashSet<_>>();
-    transport_ids.extend(legacy_exec_ids.iter().cloned());
-    recognized_exec_ids.extend(legacy_exec_ids);
-
-    let legacy_cell_ids = persisted
-        .iter()
-        .filter_map(|persisted| match &persisted.update {
-            acp::SessionUpdate::ToolCall(call)
-                if recognized_exec_ids.contains(&call.tool_call_id) =>
-            {
-                raw_cell_id(call.raw_output.as_ref())
-            }
-            acp::SessionUpdate::ToolCallUpdate(update)
-                if recognized_exec_ids.contains(&update.tool_call_id) =>
-            {
-                raw_cell_id(update.fields.raw_output.as_ref())
-            }
-            _ => None,
-        })
-        .map(str::to_owned)
-        .collect::<std::collections::HashSet<_>>();
-
-    for persisted in &persisted {
-        if let acp::SessionUpdate::ToolCall(call) = &persisted.update
-            && call.title == xai_grok_code_mode_protocol::WAIT_TOOL_NAME
-            && call.kind == acp::ToolKind::Other
-            && raw_cell_id(call.raw_input.as_ref())
-                .is_some_and(|cell_id| legacy_cell_ids.contains(cell_id))
+    let mut recognized_cells = HashSet::new();
+    for (id, cell) in output_cells {
+        if legacy_candidates.contains(&id)
+            || (exec_ids.contains(&id) && transport_ids.contains(&id))
         {
-            transport_ids.insert(call.tool_call_id.clone());
+            transport_ids.insert(id);
+            recognized_cells.insert(cell);
+        }
+    }
+    for (id, cell) in waits {
+        if recognized_cells.contains(&cell) {
+            transport_ids.insert(id);
         }
     }
 
@@ -2024,6 +1984,9 @@ fn line_is_code_mode_transport_update(
     line: &str,
     transport_ids: &std::collections::HashSet<acp::ToolCallId>,
 ) -> bool {
+    if transport_ids.is_empty() {
+        return false;
+    }
     match persisted_acp_tool_update(line).map(|persisted| persisted.update) {
         Some(acp::SessionUpdate::ToolCall(call)) => transport_ids.contains(&call.tool_call_id),
         Some(acp::SessionUpdate::ToolCallUpdate(update)) => {

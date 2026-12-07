@@ -1,10 +1,9 @@
 pub mod acp_types;
 pub mod announcement_state;
 pub(crate) mod batch_dream;
-pub mod cache_tracker;
 pub mod commands;
 pub(crate) mod compaction_config;
-pub(crate) mod doom_loop_telemetry;
+pub(crate) use xai_grok_session_metrics::doom_loop_telemetry;
 pub mod handle;
 pub(crate) mod mcp_elicitation;
 pub(crate) mod memory_observation;
@@ -528,7 +527,6 @@ pub mod goal_tracker;
 pub mod helpers;
 pub(crate) mod image_describe;
 pub(crate) mod image_normalize;
-pub(crate) mod inference_metrics;
 pub(crate) mod long_reasoning_reminder;
 pub mod tool_surface;
 pub use xai_grok_shared::session::info;
@@ -554,7 +552,7 @@ pub(crate) mod repo_status_prefix;
 #[path = "restore_stub.rs"]
 pub mod restore;
 pub mod result;
-pub mod signals;
+pub use xai_grok_session_metrics::{cache_tracker, signals};
 pub(crate) mod slash_authority;
 pub(crate) mod slash_commands;
 pub use slash_commands::{PAGER_COMMAND_KEYS, builtin_command};
@@ -566,7 +564,7 @@ pub(crate) mod telemetry;
 pub use telemetry::{complete_projected_call, grep_output, tool_execution_span};
 #[cfg(feature = "test-support")]
 pub mod testkit;
-pub mod tool_index;
+pub use xai_grok_tool_search as tool_index;
 pub(crate) mod turn_completion;
 pub mod unified_list;
 pub(crate) mod user_message;

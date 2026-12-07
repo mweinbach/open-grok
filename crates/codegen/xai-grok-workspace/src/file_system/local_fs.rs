@@ -32,6 +32,19 @@ impl AsyncFileSystem for LocalFs {
         Ok(fs::try_exists(path).await?)
     }
 
+    async fn file_revision(&self, path: &Path) -> Option<super::FileRevision> {
+        match fs::symlink_metadata(path).await {
+            Ok(info) if info.is_file() => Some(super::FileRevision::Regular {
+                bytes: info.len(),
+                modified: info.modified().ok()?,
+            }),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                Some(super::FileRevision::Missing)
+            }
+            _ => None,
+        }
+    }
+
     async fn read_file(&self, path: &Path) -> Result<Vec<u8>, FsError> {
         Ok(xai_grok_tools::util::file_reader::read_file(
             path,

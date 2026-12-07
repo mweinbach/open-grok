@@ -3,10 +3,13 @@ pub mod definition;
 mod ext;
 mod glob;
 mod grep;
+pub mod grok_definition;
+pub mod multi_agent_wire;
 mod read;
 mod schema_utils;
 pub mod serde_lenient;
 mod task;
+pub mod tool_index;
 mod types;
 mod web_search;
 

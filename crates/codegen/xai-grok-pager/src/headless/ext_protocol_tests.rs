@@ -731,8 +731,33 @@ fn background_wake_and_exact_terminal_are_decoded() {
         }),
     );
     assert!(
-        matches!(handle_ext_notification(&terminal), ExtEvent::TurnCompleted { prompt_id } if prompt_id == "task-completed-one")
+        matches!(handle_ext_notification(&terminal), ExtEvent::TurnCompleted { prompt_id, .. } if prompt_id == "task-completed-one")
     );
+}
+
+#[test]
+fn terminal_errors_never_become_accepted_answers() {
+    for (stop, expected) in [
+        ("end_turn", Some("answer")),
+        ("cancelled", None),
+        ("error", None),
+        ("max_tokens", None),
+    ] {
+        let terminal = make_ext_notif(
+            "x.ai/session/update",
+            serde_json::json!({
+                "sessionUpdate":"turn_completed", "prompt_id":"p",
+                "stop_reason":stop, "agent_result":"answer"
+            }),
+        );
+        let ExtEvent::TurnCompleted {
+            accepted_answer, ..
+        } = handle_ext_notification(&terminal)
+        else {
+            panic!("expected a terminal event")
+        };
+        assert_eq!(accepted_answer.as_deref(), expected);
+    }
 }
 
 #[test]

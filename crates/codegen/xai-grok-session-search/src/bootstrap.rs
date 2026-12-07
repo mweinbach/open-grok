@@ -9,7 +9,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
-use tokio::sync::Semaphore;
 use tokio::time::Instant;
 
 use crate::db::{
@@ -19,7 +18,7 @@ use crate::db::{
 use crate::doc::{UpsertOutcome, build_session_doc, should_skip_session, upsert_unless_unchanged};
 use crate::fts::{META_KEY_BOOTSTRAP_CLAIM, META_KEY_LAST_BOOTSTRAP, SessionSearchIndex};
 use crate::recovery;
-use crate::source::{ContentExtractor, IndexEnabled, IndexableSession, SessionSource};
+use crate::source::{Extractor, IndexEnabled, IndexableSession, SessionSource};
 
 const BOOTSTRAP_MAX_CONCURRENT: usize = 4;
 const BOOTSTRAP_PER_SESSION_TIMEOUT: Duration = Duration::from_secs(30);
@@ -105,15 +104,25 @@ impl Drop for BootstrappingGuard {
 
 static CLAIM_LOG: HealAwareLogCounter = HealAwareLogCounter::new(4);
 
+/// Test-only pause after the gate snaps `marker_at_start` and before the first
+/// claim attempt, so a peer can finish and release in between. Keyed by root
+/// so parallel tests do not steal each other's hook.
+#[cfg(test)]
+static TEST_PAUSE_AFTER_MARKER_SNAPSHOT: std::sync::Mutex<
+    Option<(PathBuf, tokio::sync::oneshot::Receiver<()>)>,
+> = std::sync::Mutex::new(None);
+
 /// Run [`reindex_all`] at most once at a time across concurrent grok
-/// processes. A launch's first claim always reindexes, even when a completed
-/// marker exists; waiters adopt any completed marker, stale ones included
-/// (the claimant refreshes the index either way), and give up after the
-/// bounded wait.
+/// processes. A launch's first claim reindexes when the completed marker is
+/// unchanged since gate entry (including a pre-existing stale marker the
+/// launch owes a refresh for); if a peer wrote or replaced the marker while
+/// this gate was delayed before claiming, the launch adopts it. Waiters
+/// adopt any completed marker, stale ones included (the claimant refreshes
+/// the index either way), and give up after the bounded wait.
 pub(crate) async fn bootstrap_with_lease(
     root_dir: &Path,
     source: &dyn SessionSource,
-    extract: ContentExtractor,
+    extract: Extractor,
     enabled: IndexEnabled,
     progress: &Arc<BootstrapProgress>,
 ) -> io::Result<BootstrapOutcome> {
@@ -136,7 +145,7 @@ pub(crate) async fn bootstrap_with_lease(
 pub(crate) async fn try_bootstrap_with_lease(
     root_dir: &Path,
     source: &dyn SessionSource,
-    extract: ContentExtractor,
+    extract: Extractor,
     enabled: IndexEnabled,
     progress: &Arc<BootstrapProgress>,
 ) -> io::Result<BootstrapOutcome> {
@@ -172,7 +181,7 @@ enum BootstrapRole {
 async fn bootstrap_with_lease_inner(
     root_dir: &Path,
     source: &dyn SessionSource,
-    extract: ContentExtractor,
+    extract: Extractor,
     enabled: IndexEnabled,
     progress: &Arc<BootstrapProgress>,
     timing: &BootstrapTiming,
@@ -185,6 +194,26 @@ async fn bootstrap_with_lease_inner(
     let db_path = search_db_path(root_dir);
     let token = ClaimToken::new();
     let started = Instant::now();
+    // Snapshot for the launch first-claim path: a peer may finish and release
+    // before this process's first `spawn_blocking` claim runs, so `peer_seen`
+    // never latches. A marker that appears or changes after this snapshot is
+    // that peer's completion, not the stale marker a launch owes a refresh.
+    let marker_at_start = read_bootstrap_marker(root_dir).await.unwrap_or(None);
+    #[cfg(test)]
+    {
+        let rx = {
+            let mut slot = TEST_PAUSE_AFTER_MARKER_SNAPSHOT
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            match slot.as_ref() {
+                Some((path, _)) if path == root_dir => slot.take().map(|(_, rx)| rx),
+                _ => None,
+            }
+        };
+        if let Some(rx) = rx {
+            let _ = rx.await;
+        }
+    }
     let peer_wait = match role {
         BootstrapRole::Launch => timing.peer_wait,
         BootstrapRole::Recheck => Duration::ZERO,
@@ -198,7 +227,7 @@ async fn bootstrap_with_lease_inner(
             return Ok(BootstrapOutcome::Done);
         }
 
-        // Skipped on the first iteration so a launch always reindexes.
+        // A launch refreshes the marker it saw on entry unless a peer replaced it.
         if peer_seen && has_completed_bootstrap_marker(root_dir).await == Some(true) {
             tracing::info!(
                 waited_ms = started.elapsed().as_millis() as u64,
@@ -208,11 +237,12 @@ async fn bootstrap_with_lease_inner(
         }
 
         if claim_bootstrap_lease(&db_path, &token, timing.lease).await? {
-            // Only a launch's first claim ignores an existing marker (the
-            // launch owes pruning and skipped retries); everyone else
-            // adopts any completed marker.
+            // A launch refreshes a pre-existing marker, but should adopt a peer's
+            // completion if it raced with our first attempt to claim the lease.
             let first_launch_claim = role != BootstrapRole::Recheck && !peer_seen;
-            if !first_launch_claim && has_completed_bootstrap_marker(root_dir).await == Some(true) {
+            if let Some(Some(current)) = read_bootstrap_marker(root_dir).await
+                && (!first_launch_claim || Some(&current) != marker_at_start.as_ref())
+            {
                 release_bootstrap_claim(&db_path, &token).await;
                 tracing::info!(
                     waited_ms = started.elapsed().as_millis() as u64,
@@ -371,14 +401,18 @@ async fn release_bootstrap_claim(db_path: &Path, token: &ClaimToken) {
 /// needed), `None` transient read failure, which must not be mistaken for
 /// absence.
 pub(crate) async fn has_completed_bootstrap_marker(root_dir: &Path) -> Option<bool> {
+    read_bootstrap_marker(root_dir)
+        .await
+        .map(|marker| marker.is_some())
+}
+
+/// `Some(None)` absent, `Some(Some(value))` present, `None` transient read
+/// failure.
+async fn read_bootstrap_marker(root_dir: &Path) -> Option<Option<String>> {
     let db_path = search_db_path(root_dir);
-    with_search_index_blocking(&db_path, |index| {
-        index
-            .get_meta(META_KEY_LAST_BOOTSTRAP)
-            .map(|marker| marker.is_some())
-    })
-    .await
-    .ok()
+    with_search_index_blocking(&db_path, |index| index.get_meta(META_KEY_LAST_BOOTSTRAP))
+        .await
+        .ok()
 }
 
 /// Preserves read failures so "absent" and "could not read" stay distinct.
@@ -455,10 +489,43 @@ impl SharedIndex {
     }
 }
 
+/// Limit both running and waiting Tokio tasks, including completed tasks that
+/// have not yet been joined. Session metadata remains in the input iterator.
+struct BoundedIndexTasks {
+    tasks: tokio::task::JoinSet<()>,
+}
+
+impl BoundedIndexTasks {
+    fn new() -> Self {
+        Self {
+            tasks: tokio::task::JoinSet::new(),
+        }
+    }
+
+    async fn spawn(&mut self, task: impl std::future::Future<Output = ()> + Send + 'static) {
+        if self.tasks.len() >= BOOTSTRAP_MAX_CONCURRENT.max(1) {
+            self.join_one().await;
+        }
+        self.tasks.spawn(task);
+    }
+
+    async fn join_one(&mut self) {
+        if let Some(Err(e)) = self.tasks.join_next().await {
+            tracing::warn!(error = %e, "session indexing task panicked");
+        }
+    }
+
+    async fn drain(&mut self) {
+        while !self.tasks.is_empty() {
+            self.join_one().await;
+        }
+    }
+}
+
 async fn reindex_all(
     root_dir: &Path,
     source: &dyn SessionSource,
-    extract: ContentExtractor,
+    extract: Extractor,
     enabled: IndexEnabled,
     progress: &Arc<BootstrapProgress>,
     claim_token: &ClaimToken,
@@ -495,14 +562,12 @@ async fn reindex_all(
         "session search bootstrap starting"
     );
 
-    let semaphore = Arc::new(Semaphore::new(BOOTSTRAP_MAX_CONCURRENT.max(1)));
     let root = root_dir.to_path_buf();
     let shared = SharedIndex::new();
 
-    let mut join_set = tokio::task::JoinSet::new();
+    let mut tasks = BoundedIndexTasks::new();
 
     for session in sessions {
-        let semaphore = semaphore.clone();
         let progress = progress.clone();
         let root = root.clone();
         let shared = shared.clone();
@@ -510,12 +575,7 @@ async fn reindex_all(
         let per_session_timeout = BOOTSTRAP_PER_SESSION_TIMEOUT;
         let max_file_size = BOOTSTRAP_MAX_FILE_SIZE;
 
-        join_set.spawn(async move {
-            let _permit = semaphore
-                .acquire()
-                .await
-                .expect("semaphore is never closed");
-
+        let task = async move {
             // A successor owns the index once the claim is lost. These upserts are idempotent,
             // not fenced, so stopping just avoids contending with it.
             if claim_lost.load(Ordering::Acquire) || !enabled() {
@@ -556,20 +616,29 @@ async fn reindex_all(
             }
 
             match tokio::time::timeout(per_session_timeout, async move {
-                let (content, bytes_read) = if let Some(path) = updates_path {
-                    match tokio::task::spawn_blocking(move || extract(&path)).await {
-                        Ok(Ok(result)) => result,
-                        Ok(Err(e)) => return Err(e),
-                        Err(e) => return Err(io::Error::other(e)),
-                    }
-                } else {
+                let Some(path) = updates_path else {
                     return Ok(UpsertOutcome::NoContent);
                 };
-
+                let extracted =
+                    tokio::task::spawn_blocking(move || extract.read(&path, max_file_size))
+                        .await
+                        .map_err(io::Error::other)??;
                 // The read above takes seconds, and a write the timeout abandoned still lands.
                 if !enabled() {
                     return Ok(UpsertOutcome::Declined);
                 }
+                let Some((content, bytes_read)) = extracted else {
+                    // Compressed files can pass the on-disk check yet exceed the
+                    // decoded budget. Never replace a fuller row with a stub.
+                    let doc = build_session_doc(&session, String::new());
+                    let db_path = search_db_path(&root);
+                    tokio::task::spawn_blocking(move || {
+                        shared.with(&db_path, |index| index.insert_doc_if_absent(&doc))
+                    })
+                    .await
+                    .map_err(io::Error::other)??;
+                    return Ok(UpsertOutcome::TooLarge);
+                };
                 let doc = build_session_doc(&session, content);
                 let db_path = search_db_path(&root);
 
@@ -595,6 +664,10 @@ async fn reindex_all(
                         progress.bytes_read.fetch_add(bytes_read, Ordering::Relaxed);
                     }
                     UpsertOutcome::NoContent => {}
+                    UpsertOutcome::TooLarge => {
+                        progress.skipped.fetch_add(1, Ordering::Relaxed);
+                        return;
+                    }
                     // Not indexed and not a failure: the switch closed under it.
                     UpsertOutcome::Declined => return,
                 },
@@ -615,14 +688,11 @@ async fn reindex_all(
                 }
             }
             progress.indexed.fetch_add(1, Ordering::Relaxed);
-        });
+        };
+        tasks.spawn(task).await;
     }
 
-    while let Some(result) = join_set.join_next().await {
-        if let Err(e) = result {
-            tracing::warn!(error = %e, "session indexing task panicked");
-        }
-    }
+    tasks.drain().await;
 
     if !enabled() {
         tracing::info!(

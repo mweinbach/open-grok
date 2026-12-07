@@ -9,6 +9,72 @@ fn agent_chunk(text: &str) -> acp::SessionUpdate {
         acp::TextContent::new(text.to_string()),
     )))
 }
+
+#[test]
+fn provisional_scrollback_matches_prompt_and_preserves_rejected_drafts() {
+    for is_replay in [false, true] {
+        let mut sb = ScrollbackState::new();
+        let mut tracker = AcpUpdateTracker::new();
+        let mut meta = NotificationMeta::from_json(
+            serde_json::json!({
+                "promptId":"turn", "provisional":true, "isReplay":is_replay, "streamStartMs":1
+            })
+            .as_object(),
+        );
+        tracker.handle_update(agent_chunk("stale"), &meta, &mut sb);
+        let first = tracker.current_agent_msg.unwrap();
+        meta.stream_start_ms = Some(2);
+        tracker.handle_update(agent_chunk("new"), &meta, &mut sb);
+        tracker.handle_update(agent_chunk(" answer"), &meta, &mut sb);
+        let last = tracker.current_agent_msg.unwrap();
+        assert_ne!(first, last);
+        tracker.finish_turn(&mut sb);
+        assert!(!tracker.settle_draft(&mut sb, "previous", "end_turn", Some("wrong")));
+        assert!(tracker.settle_draft(&mut sb, "turn", "end_turn", Some("new answer")));
+        assert!(!tracker.settle_draft(&mut sb, "turn", "end_turn", Some("duplicate")));
+        for (id, provisional, text) in [(first, true, "stale"), (last, false, "new answer")] {
+            let RenderBlock::AgentMessage(message) = &sb.get_by_id(id).unwrap().block else {
+                panic!("expected an assistant message")
+            };
+            assert_eq!(message.provisional, provisional);
+            assert_eq!(message.text(), text);
+        }
+    }
+}
+
+#[test]
+fn provisional_scrollback_appends_host_correction_once_and_ignores_cancellation() {
+    for stop in ["end_turn", "cancelled", "error"] {
+        let mut sb = ScrollbackState::new();
+        let mut tracker = AcpUpdateTracker::new();
+        let metadata = NotificationMeta {
+            provisional: true,
+            prompt_id: Some("p".into()),
+            ..Default::default()
+        };
+        tracker.handle_update(agent_chunk("passed"), &metadata, &mut sb);
+        let accepted = stop == "end_turn";
+        assert_eq!(
+            tracker.settle_draft(&mut sb, "p", stop, Some("incomplete")),
+            accepted
+        );
+        assert!(!tracker.settle_draft(&mut sb, "p", "end_turn", Some("again")));
+        assert_eq!(sb.len(), 1 + usize::from(accepted));
+        let RenderBlock::AgentMessage(first) = &sb.get(0).unwrap().block else {
+            panic!()
+        };
+        assert!(first.provisional);
+        assert_eq!(first.text(), "passed");
+        if accepted {
+            let RenderBlock::AgentMessage(last) = &sb.get(1).unwrap().block else {
+                panic!()
+            };
+            assert!(!last.provisional);
+            assert_eq!(last.text(), "incomplete");
+        }
+    }
+}
+
 fn thought_chunk(text: &str) -> acp::SessionUpdate {
     acp::SessionUpdate::AgentThoughtChunk(acp::ContentChunk::new(acp::ContentBlock::Text(
         acp::TextContent::new(text.to_string()),

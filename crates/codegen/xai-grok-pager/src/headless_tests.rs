@@ -631,6 +631,58 @@ fn bash_colon_wildcard_deny_translates_to_prefix() {
 }
 
 #[test]
+fn provisional_answers_publish_only_the_accepted_plain_text() {
+    let mut emitter = HeadlessEmitter::new_capturing(OutputFormat::Plain, false);
+    emitter.on_draft("rejected");
+    emitter.on_draft("corrected");
+    assert!(emitter.captured_output().is_empty());
+    emitter.complete_answer(Some("corrected"), None);
+    emitter.on_end("end_turn", "s", "p");
+    assert_eq!(emitter.captured_output(), "corrected\n");
+}
+
+#[test]
+fn accepted_json_keeps_earlier_wakes_and_discards_cancelled_drafts() {
+    let mut emitter = HeadlessEmitter::new_capturing(OutputFormat::Json, false);
+    emitter.on_text_chunk("earlier ");
+    emitter.complete_answer(None, None);
+    emitter.on_draft("cancelled ");
+    emitter.complete_answer(None, None);
+    emitter.on_draft("rejected");
+    let summary = serde_json::json!({"status":"passed"});
+    emitter.complete_answer(Some("corrected"), Some(&summary));
+    let result = emitter.build_json_result("end_turn", "s", "p");
+    assert_eq!(result["text"], "earlier corrected");
+    assert_eq!(result["verification"], summary);
+}
+
+#[test]
+fn streaming_drafts_keep_progress_and_one_authoritative_terminal() {
+    for format in [
+        OutputFormat::StreamingJson,
+        OutputFormat::StreamingMessagesJson,
+    ] {
+        let mut emitter = HeadlessEmitter::new_capturing(format, false);
+        emitter.on_draft("provisional");
+        emitter.on_draft("corrected");
+        emitter.complete_answer(
+            Some("corrected"),
+            Some(&serde_json::json!({"status":"passed"})),
+        );
+        emitter.on_end("end_turn", "s", "p");
+        let output = emitter.captured_output();
+        assert!(output.contains("provisional"), "{output}");
+        assert!(output.lines().any(|line| {
+            serde_json::from_str::<serde_json::Value>(line).is_ok_and(|v| v["provisional"] == true)
+        }));
+        let last: serde_json::Value = serde_json::from_str(output.lines().last().unwrap()).unwrap();
+        assert_eq!(last["verification"]["status"], "passed");
+        assert!(last.to_string().contains("corrected"), "{last}");
+        assert!(!last.to_string().contains("provisional"));
+    }
+}
+
+#[test]
 fn structured_output_without_meta_errors_never_parses_text() {
     let mut emitter = HeadlessEmitter::new(OutputFormat::Json, true);
     emitter.text_buffer = r#"{"name":"alice","age":30}"#.into();
@@ -892,6 +944,9 @@ fn background_wait_tracks_exact_wake_across_both_event_orders() {
                 super::track_background_lifecycle(
                     ExtEvent::TurnCompleted {
                         prompt_id: prompt_id.into(),
+                        session_id: None,
+                        accepted_answer: None,
+                        verification: None,
                     },
                     &mut pending,
                     &mut completed,
@@ -906,6 +961,9 @@ fn background_wait_tracks_exact_wake_across_both_event_orders() {
             super::track_background_lifecycle(
                 ExtEvent::TurnCompleted {
                     prompt_id: "task-completed-other".into(),
+                    session_id: None,
+                    accepted_answer: None,
+                    verification: None,
                 },
                 &mut pending,
                 &mut completed,
@@ -917,6 +975,9 @@ fn background_wait_tracks_exact_wake_across_both_event_orders() {
             super::track_background_lifecycle(
                 ExtEvent::TurnCompleted {
                     prompt_id: prompt_id.into(),
+                    session_id: None,
+                    accepted_answer: None,
+                    verification: None,
                 },
                 &mut pending,
                 &mut completed,
@@ -1199,6 +1260,9 @@ fn tagged_subagent_lifecycles_handle_reordering_and_reused_ids() {
     track_background_lifecycle(
         ExtEvent::TurnCompleted {
             prompt_id: "subagent-completed-reused".into(),
+            session_id: None,
+            accepted_answer: None,
+            verification: None,
         },
         &mut pending,
         &mut completed,

@@ -89,8 +89,15 @@ pub struct HeadlessOptions {
 
 struct HeadlessEmitter {
     format: OutputFormat,
+    /// Child sessions share the ACP channel. Their text and terminal events
+    /// belong to the task result, never to the parent's answer.
+    root_session: Option<acp::SessionId>,
     parse_structured_output: bool,
     text_buffer: String,
+    /// Earlier background-wake turns remain committed if a later draft is replaced.
+    committed_len: usize,
+    accepted_from: Option<usize>,
+    verification: Option<serde_json::Value>,
     thought_buffer: String,
     /// Schema-validated output read from the prompt-response `_meta`.
     structured_output: Option<Result<serde_json::Value, String>>,
@@ -117,8 +124,12 @@ impl HeadlessEmitter {
     fn new(format: OutputFormat, parse_structured_output: bool) -> Self {
         Self {
             format,
+            root_session: None,
             parse_structured_output,
             text_buffer: String::new(),
+            committed_len: 0,
+            accepted_from: None,
+            verification: None,
             thought_buffer: String::new(),
             structured_output: None,
             usage: None,
@@ -294,6 +305,29 @@ impl HeadlessEmitter {
         }
     }
 
+    fn on_draft(&mut self, text: &str) {
+        // Streaming clients retain progress events. Plain and JSON wait for
+        // the authoritative answer, even if a Stop hook starts another round.
+        if self.reducer.is_some() {
+            self.reduce_and_emit(StreamEvent::AgentDraft(text.to_owned()));
+        }
+    }
+
+    fn complete_answer(&mut self, answer: Option<&str>, verification: Option<&serde_json::Value>) {
+        self.accepted_from = None;
+        if let Some(text) = answer {
+            if matches!(self.format, OutputFormat::Plain) {
+                let _ = self.write_out(text.as_bytes(), true);
+            } else {
+                self.text_buffer.truncate(self.committed_len);
+                self.accepted_from = Some(self.text_buffer.len());
+                self.text_buffer.push_str(text);
+            }
+        }
+        self.committed_len = self.text_buffer.len();
+        self.verification = verification.cloned();
+    }
+
     fn on_thought_chunk(&mut self, text: &str) {
         match self.format {
             OutputFormat::Plain => {}
@@ -334,6 +368,9 @@ impl HeadlessEmitter {
         if !self.thought_buffer.is_empty() {
             result["thought"] = serde_json::Value::String(self.thought_buffer.clone());
         }
+        if let Some(verification) = &self.verification {
+            result["verification"] = verification.clone();
+        }
         if let Some(usage) = &self.usage {
             attach_result_usage(&mut result, usage);
         }
@@ -370,7 +407,25 @@ impl HeadlessEmitter {
                     };
                     reducer.finish(&end)
                 });
-                if let Some(lines) = lines {
+                if let Some(mut lines) = lines {
+                    if let Some(last) = lines.last_mut() {
+                        if let Some(verification) = &self.verification {
+                            last["verification"] = verification.clone();
+                        }
+                        if let Some(start) = self.accepted_from
+                            && stop_reason == "end_turn"
+                            && last["is_error"] != true
+                        {
+                            // The Messages reducer normally selects the last
+                            // assistant frame. A gate can replace it entirely.
+                            let field = if self.format == OutputFormat::StreamingJson {
+                                "text"
+                            } else {
+                                "result"
+                            };
+                            last[field] = result_text[start..].into();
+                        }
+                    }
                     self.emit_lines(lines);
                 }
             }
@@ -1292,6 +1347,7 @@ pub async fn run_single_turn(
             anyhow::bail!("{msg}");
         }
     };
+    emitter.root_session = Some(session_id.clone());
     // Mode is session state. Wait for the shell's acknowledgement before a
     // prompt on either a new or a resumed session can dispatch its first tool.
     if options.permission_mode_flag.as_deref() == Some("plan")
@@ -2042,7 +2098,7 @@ fn track_background_lifecycle(
                 );
             }
         }
-        ExtEvent::TurnCompleted { prompt_id } | ExtEvent::WakeResolved { prompt_id } => {
+        ExtEvent::TurnCompleted { prompt_id, .. } | ExtEvent::WakeResolved { prompt_id } => {
             // Preserve terminals that race ahead of task_completed. Ignore other
             // prompts: only an exact wake terminal may clear a follow-up.
             if prompt_id.starts_with("task-completed-")
@@ -2251,6 +2307,19 @@ fn handle_headless_acp_message(
 ) {
     match msg {
         AcpClientMessageBox::SessionNotification(boxed) => {
+            if emitter
+                .root_session
+                .as_ref()
+                .is_some_and(|root| root != &boxed.request.session_id)
+                && matches!(
+                    &boxed.request.update,
+                    acp::SessionUpdate::AgentMessageChunk(_)
+                        | acp::SessionUpdate::AgentThoughtChunk(_)
+                )
+            {
+                let _ = boxed.response_tx.send(Ok(()));
+                return;
+            }
             match &boxed.request.update {
                 acp::SessionUpdate::AgentMessageChunk(chunk) => {
                     if let acp::ContentBlock::Text(text) = &chunk.content
@@ -2263,7 +2332,18 @@ fn handle_headless_acp_message(
                                 "headless: time-to-first-chunk"
                             );
                         }
-                        emitter.on_text_chunk(&text.text);
+                        if boxed
+                            .request
+                            .meta
+                            .as_ref()
+                            .and_then(|m| m.get("provisional"))
+                            .and_then(serde_json::Value::as_bool)
+                            == Some(true)
+                        {
+                            emitter.on_draft(&text.text);
+                        } else {
+                            emitter.on_text_chunk(&text.text);
+                        }
                     }
                 }
                 acp::SessionUpdate::AgentThoughtChunk(chunk) => {
@@ -2316,6 +2396,22 @@ fn handle_headless_acp_message(
         AcpClientMessageBox::ExtNotification(notif) => {
             let event = handle_ext_notification(&notif);
             let _ = notif.response_tx.send(Ok(()));
+            if let ExtEvent::TurnCompleted {
+                session_id,
+                accepted_answer,
+                verification,
+                ..
+            } = &event
+            {
+                if emitter
+                    .root_session
+                    .as_ref()
+                    .is_some_and(|root| session_id.as_deref() != Some(root.0.as_ref()))
+                {
+                    return;
+                }
+                emitter.complete_answer(accepted_answer.as_deref(), verification.as_ref());
+            }
             match event {
                 ExtEvent::Lifecycle(l) => emitter.on_lifecycle(l),
                 ExtEvent::Stream(event) => emitter.reduce_and_emit(*event),

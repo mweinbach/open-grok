@@ -1,0 +1,727 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light">
+<title>Open Grok · How a coding turn finishes</title>
+<style>
+:root {
+  --paper: #f6f7f4; --panel: #fff; --ink: #172c30; --secondary: #4c6265;
+  --line: #d4deda; --deep: #10353b; --teal: #076857; --mint: #e2f4eb;
+  --orange: #974019; --peach: #fff0df; --purple: #58489b; --lilac: #f0ecff;
+  --mono: ui-monospace, "SFMono-Regular", Consolas, "Liberation Mono", monospace;
+  --body: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Arial, sans-serif;
+}
+* {box-sizing:border-box}
+html {scroll-behavior:smooth; scroll-padding:24px}
+body {margin:0; background:var(--paper); color:var(--ink); font:16px/1.5 var(--body); -webkit-font-smoothing:antialiased}
+a {color:var(--teal); text-underline-offset:3px}
+a:hover {text-decoration-thickness:2px}
+button, summary {font:inherit; color:inherit; cursor:pointer}
+button {border:0; background:none; padding:0}
+button:focus-visible, a:focus-visible, summary:focus-visible {outline:3px solid #255fe1; outline-offset:4px}
+p {margin:0}
+h1,h2,h3 {margin:0; text-wrap:balance; font-weight:650; line-height:1.12}
+h1 {font-size:clamp(30px,4.15vw,58px); letter-spacing:-.05em}
+h2 {font-size:clamp(25px,2.7vw,36px); letter-spacing:-.04em}
+h3 {font-size:23px; letter-spacing:-.03em}
+code,pre,kbd {font: .9em/1.5 var(--mono); overflow-wrap:anywhere}
+kbd {background:#f1f5f3; border:1px solid var(--line); border-radius:4px; padding:0 5px}
+.page {width:min(1280px,93%); margin:auto}
+.topbar {border-bottom:1px solid var(--line)}
+.top, nav, .brand, .row, .bar, .legend, .stepper, .kicker, .head, .tabs, .print, .links {display:flex; align-items:center}
+.top {min-height:68px; gap:38px}
+.brand {font-weight:750; font-size:19px; letter-spacing:-.04em; gap:10px}
+.brand svg {width:32px; height:32px}
+nav {gap:26px}
+nav a, .print {color:var(--secondary); text-decoration:none; font-size:14px; font-weight:550}
+nav a:hover, .print:hover {color:var(--ink); text-decoration:underline}
+.print {margin-left:auto; gap:7px; min-height:40px}
+.print svg {width:18px; height:18px}
+section {margin:46px auto 0; scroll-margin-top:16px}
+section + section {margin-top:78px; padding-top:30px; border-top:1px solid #cbd8d2}
+.kicker,.small {font:600 11px/1.4 var(--mono); letter-spacing:.09em; text-transform:uppercase}
+.kicker {gap:12px; color:var(--teal); margin-bottom:13px}
+.kicker .rule {width:22px; height:2px; background:currentColor}
+.lead {color:var(--secondary); margin:12px 0 24px; max-width:78ch; font-size:clamp(16px,1.3vw,18px)}
+.bar, .row, .head {justify-content:space-between; gap:18px}
+.bar {padding:13px 18px 13px 22px; border-bottom:1px solid var(--line); flex-wrap:wrap}
+.bar h2 {font-size:19px; letter-spacing:-.025em}
+.bar .hint {color:var(--secondary); font-size:13px; margin-left:10px}
+.tabs {padding:3px; gap:2px; background:#eef2ef; border:1px solid #d8e0db; border-radius:10px; width:fit-content}
+.tabs button {padding:7px 15px; border-radius:7px; font-size:14px; font-weight:600; color:#4d6266; min-height:35px}
+.tabs button[aria-pressed="true"] {color:#fff; background:var(--deep); box-shadow:0 1px 3px #0d443118}
+.tabs button:hover[aria-pressed="false"] {color:var(--ink); background:#e3eae5}
+.sheet {background:var(--panel); border:1px solid var(--line); border-radius:16px; overflow:hidden; box-shadow:0 3px 12px #0c302803}
+.layout {display:grid; grid-template-columns:minmax(0, 1fr) minmax(300px, 29%)}
+.canvas {display:flex; flex-direction:column; justify-content:center; background:#f5f8f6 radial-gradient(#cad8d3 .85px, transparent .9px) 0 0 / 15px 15px}
+#diagram {font-family:var(--body); display:block; width:100%; min-height:0; overflow:visible}
+.edge {stroke:#6b8483; stroke-width:1.85; fill:none; stroke-linecap:round; stroke-linejoin:round}
+.edge.loop {stroke:var(--teal); stroke-width:2}
+.edge.state {stroke:#7a8d8c; stroke-dasharray:4 5}
+.edge.new {stroke:var(--purple); stroke-width:2.5; stroke-dasharray:none}
+.label {font-size:13px; font-weight:550; fill:#40595d; paint-order:stroke; stroke:#f5f8f6; stroke-width:5; stroke-linejoin:round}
+.label.loop {fill:var(--teal)}
+.label.warn {fill:var(--orange)}
+.label.new {fill:var(--purple)}
+.node {cursor:pointer; outline:none}
+.node rect {fill:white; stroke:#adbfba; stroke-width:1.4}
+.node .cap {font:600 12px var(--mono); letter-spacing:.06em; fill:#436762}
+.node .title {font-weight:650; font-size:19px; letter-spacing:-.45px; fill:var(--ink)}
+.node .desc {font-size:14.5px; fill:#476267}
+.node.new rect {fill:#f7f5ff; stroke:#9584d5}
+.node.new .cap {fill:var(--purple)}
+.node.warn rect {fill:#fff7ed; stroke:#c17b4a}
+.node.warn .cap {fill:var(--orange)}
+.node:hover rect, .node:focus-visible rect {stroke:var(--teal); stroke-width:3}
+.node:focus-visible rect {stroke:#204fd5; stroke-width:4}
+.node[aria-pressed="true"] rect {fill:var(--deep); stroke:var(--deep); stroke-width:2}
+.node[aria-pressed="true"].new rect {stroke:var(--purple); fill:var(--purple)}
+.node[aria-pressed="true"] .cap {fill:#a8e5cf}
+.node[aria-pressed="true"].new .cap {fill:#ded8ff}
+.node[aria-pressed="true"] .title {fill:#fff}
+.node[aria-pressed="true"] .desc {fill:#e3eeeb}
+.node[aria-pressed="true"]:focus-visible rect {stroke:#2676ee; stroke-width:5}
+.legend {gap:18px; flex-wrap:wrap; color:var(--secondary); font-size:12px; padding:13px 22px 14px; border-top:1px solid var(--line); background:#f8faf9}
+.legend span {display:flex; align-items:center; gap:8px}
+.key {width:18px; border-top:2px solid #627c79; display:inline-block}
+.key.loop {border-color:var(--teal)}
+.key.state {border-top-style:dashed}
+.key.gap {border-color:var(--orange); border-top-style:dotted}
+.key.new {border-color:var(--purple)}
+.inspector {display:flex; flex-direction:column; background:#fff; border-left:1px solid var(--line); padding:24px 25px; min-width:0}
+.stepper {gap:5px}
+.stepper button {display:flex; align-items:center; justify-content:center; border:1px solid var(--line); border-radius:50%; width:34px; height:34px; font-size:18px}
+.stepper button:hover {background:var(--mint)}
+.inspector .small {color:var(--teal)}
+.inspector h3 {margin:15px 0 10px}
+.inspector p {font-size:15px; color:#3d5659}
+.note {margin:18px 0; padding:13px 15px; border-radius:9px; background:var(--peach)}
+.note .small {display:block; margin-bottom:6px; color:var(--orange)}
+.note p {font-size:14px; color:#5c371e}
+.proposed .note {background:var(--lilac)}
+.proposed .note .small, .proposed .inspector .small {color:var(--purple)}
+.proposed .note p {color:#3c3263}
+.links {gap:6px 12px; flex-wrap:wrap; margin-top:8px}
+.links a {display:inline-flex; align-items:center; gap:5px; overflow-wrap:anywhere; font:12.5px/1.4 var(--mono); text-decoration:none}
+.links a:hover {text-decoration:underline}
+.links a:after, footer a[href^="https"]:after {content:"↗"; font-family:"DejaVu Sans","Segoe UI Symbol",sans-serif}
+footer a[href^="https"]:after {margin-left:4px}
+.source {margin-top:auto; padding-top:12px; border-top:1px solid var(--line)}
+.source .small {color:var(--secondary)!important; font-size:10.5px}
+#mobile-map, .only-print {display:none}
+
+.head {align-items:flex-end; margin-bottom:18px}
+.head .lead {margin:10px 0 0; max-width:65ch; font-size:16px}
+.head .tabs {flex-shrink:0; margin-bottom:2px}
+.replay {padding:25px 28px; background:var(--deep); color:#fff; border-radius:16px}
+.replay .small {color:#a8d6ca}
+.sequence {display:flex; flex-wrap:wrap; align-items:center; gap:5px 13px; padding:13px 0 24px}
+.event {padding:10px 13px; border-radius:7px; background:#24484d; font:14px/1.4 var(--mono); white-space:nowrap}
+.event.pass {background:#195948; color:#bdf6d9}
+.event.stale {background:#6c402b; color:#ffe6cb}
+.arrow {color:#99c2bf}
+.runs {display:grid; grid-template-columns:1fr 1fr; gap:1px; border:1px solid #446265; border-radius:10px; background:#446265; overflow:hidden}
+.run {padding:22px; background:#163b40; min-width:0}
+.run .row {gap:8px; flex-wrap:wrap}
+.run .row strong {font-weight:600; font-size:16px}
+.count {font:13px var(--mono); border-radius:5px; color:#d9e9e7}
+.run h3 {margin:14px 0 6px; font:600 clamp(20px,2vw,29px) var(--mono); letter-spacing:-.055em}
+.good {color:#99efc8}
+.bad {color:#ffbe95}
+.run p, .replay .fine {color:#cce0de; font-size:14px}
+.stdout {margin-top:19px; padding:14px 15px; border:1px solid #37575c; border-radius:8px; background:#0f2d33}
+.stdout b {display:block; font-size:10px; color:#99c3bd; margin-bottom:7px}
+.stdout code {font-size:13px; line-height:1.55; color:#fff; display:block; text-wrap:pretty}
+.stdout mark {border-radius:2px; background:#ffd1a7; color:#592408}
+.replay .fine {margin-top:19px; max-width:100ch}
+.replay a {color:#b9f3df}
+.summary {display:flex; align-items:baseline; gap:12px; padding:15px 0 0; font-size:14px; color:var(--secondary)}
+.summary b {color:var(--ink)}
+details {border-bottom:1px solid var(--line)}
+details:first-child {border-top:1px solid var(--line)}
+summary {display:grid; grid-template-columns:40px minmax(0,1fr) max-content 24px; gap:12px; align-items:center; padding:19px 0; list-style:none}
+summary::-webkit-details-marker {display:none}
+summary:hover .name {color:var(--teal)}
+summary .num {color:var(--teal); font:14px var(--mono)}
+summary .name {font-weight:620; letter-spacing:-.025em; font-size:clamp(17px,1.6vw,21px)}
+.tag {background:#e8ede9; color:#425e5c; padding:4px 9px; border-radius:5px; font:12px var(--mono)}
+summary:after {content:"+"; color:#335e5c; font-size:24px; line-height:1; text-align:center}
+details[open] summary:after {content:"−"}
+.columns {display:grid; gap:28px; grid-template-columns:1fr 1fr 1fr; padding:0 22px 21px 52px}
+.columns p {font-size:15px; color:var(--secondary); margin-top:6px}
+.columns .small {color:var(--teal)}
+.columns a {font-size:14px}
+.bench {display:grid; grid-template-columns:1.12fr 1fr; gap:38px; margin-top:24px}
+.bench h3 {font-size:21px; margin-bottom:9px}
+.bench p,.fine {font-size:14px; color:var(--secondary)}
+.bench .em {font-weight:650; color:var(--ink)}
+table {width:100%; border-collapse:collapse; font-size:14px; margin:16px 0}
+td,th {line-height:1.45; padding:11px 8px; border-bottom:1px solid var(--line); text-align:right; font-variant-numeric:tabular-nums}
+td:first-child,th:first-child {text-align:left; padding-left:0}
+td:last-child {color:var(--teal); font-weight:650}
+th {font-size:12px; font-weight:600; color:var(--secondary)}
+.bench .data {margin:3px 0 17px; display:flex; flex-wrap:wrap; align-items:baseline; gap:3px 10px; font:600 clamp(22px,2.3vw,31px) var(--mono); letter-spacing:-.055em}
+.data em {color:var(--teal); font-style:normal}
+.data .unit {color:var(--secondary); font:13px var(--body); letter-spacing:0}
+footer {display:flex; gap:14px 25px; flex-wrap:wrap; justify-content:space-between; align-items:baseline; margin-top:64px; border-top:1px solid var(--line); padding:20px 0 35px; font-size:13px; color:var(--secondary)}
+footer a {margin-right:14px}
+@media(max-width:1110px) {
+  .layout {grid-template-columns:minmax(0, 1fr) 285px}
+  .inspector {padding:18px}
+  .inspector p {font-size:14px}
+  .inspector .note p {font-size:13.5px}
+  .bar .hint {display:none}
+}
+@media(max-width:1060px) {
+  .layout {grid-template-columns:1fr}
+  .inspector {border-left:0; border-top:1px solid var(--line); padding:21px}
+  .inspector h3 {margin:3px 0 8px}
+  .inspector p {font-size:15px}
+  .top {gap:23px}
+  nav {gap:16px}
+  .bench {gap:24px}
+  .sequence {gap:6px}
+  .columns {padding:0 15px 18px 40px; gap:17px}
+}
+@media(max-width:740px) {
+  .page {width:92%}
+  .top {gap:6px 14px; flex-wrap:wrap; padding:13px 0 8px}
+  nav {order:3; width:100%; justify-content:space-between; gap:10px}
+  nav a {padding:7px 0; font-size:13px}
+  section {margin-top:30px}
+  section + section {margin-top:46px; padding-top:22px}
+  .head {display:block}
+  .head .tabs {margin-top:16px}
+  .bar {padding:12px 14px; gap:12px}
+  .tabs button {font-size:13px; padding:8px 12px; min-height:38px}
+  .canvas {background:#f8faf8}
+  #diagram,.legend {display:none}
+  #mobile-map {display:grid; padding:10px; gap:6px}
+  .mini {text-align:left; display:grid; grid-template-columns:36px 1fr; align-items:center; padding:8px 10px; border-radius:7px; background:white; border:1px solid var(--line); min-height:46px}
+  .mini span {font:600 12px var(--mono); color:var(--teal)}
+  .mini b {font-size:15px; line-height:1.25}
+  .mini small {grid-column:2; font-size:12px; color:var(--secondary)}
+  .mini.new {border-color:#9883c7; background:#f7f5ff}
+  .mini.warn {border-color:#cb864f; background:#fff5eb}
+  .mini[aria-pressed="true"] {background:var(--deep); color:white}
+  .mini[aria-pressed="true"] span,.mini[aria-pressed="true"] small {color:#cdede1}
+  .mini-detail {padding:10px}
+  .mini-detail p {color:var(--secondary); font-size:14px}
+  .mini-detail .note {margin:12px 0}
+  .inspector {display:none}
+  .runs, .columns,.bench {grid-template-columns:1fr}
+  .replay {padding:17px 14px}
+  .run {padding:15px}
+  .event {font-size:12px; padding:8px}
+  .sequence {padding-bottom:16px}
+  .summary {display:block; font-size:13px}
+  .summary b {display:block; margin-bottom:3px}
+  summary {grid-template-columns:20px auto 19px; gap:9px; padding:16px 0}
+  summary .tag {display:none}
+  .columns {padding:0 9px 17px 29px; gap:14px}
+  .bench {gap:26px}
+  h1 {font-size:36px}
+  .kicker {font-size:10.5px}
+  .print {font-size:13px}
+  table {font-size:13px}
+  td,th {padding:9px 5px}
+  footer {margin-top:36px}
+}
+@media(prefers-reduced-motion:reduce){html {scroll-behavior:auto}}
+
+@page {size:A4 landscape; margin:11mm}
+@media print {
+  * {-webkit-print-color-adjust:exact; print-color-adjust:exact}
+  body,html {background:#fff; font-size:13px}
+  .page {width:100%}
+  .topbar, .print, nav, .stepper, .tabs, .bar .hint, #mobile-map, .screen-only {display:none!important}
+  .only-print {display:block}
+  section {margin:0; padding:0}
+  h1 {font-size:32px}
+  h2 {font-size:26px}
+  section + section {break-before:page; padding:0; margin:0; border:0}
+  .layout {display:grid; grid-template-columns:1fr 272px}
+  #diagram {display:block; width:100%}
+  .legend {display:flex}
+  .inspector {display:flex; padding:16px; border-left:1px solid var(--line); border-top:0}
+  .inspector p, .note p, .inspector .note p, .columns p, .columns a, .lead, .head .lead {font-size:13px}
+  .inspector h3 {font-size:19px; margin:10px 0}
+  .replay {padding:21px 26px}
+  .head {display:flex}
+  .head .lead {max-width:100ch}
+  .runs,.bench {grid-template-columns:1fr 1fr}
+  #experiments .head {margin-bottom:8px}
+  #experiments .lead, #experiments .summary {font-size:12px; line-height:1.3; margin-top:4px; padding-top:4px}
+  #experiments .small {font-size:10px}
+  .columns {grid-template-columns:1fr 1fr 1fr; gap:15px; padding:0 8px 6px 34px}
+  .columns p {font-size:12px; line-height:1.3; margin-top:2px}
+  summary {padding:6px 0; grid-template-columns:22px 1fr max-content}
+  summary:after {display:none}
+  summary .name {font-size:15px}
+  details {break-inside:avoid}
+  footer {margin-top:26px; padding:15px 0}
+  .bar {padding:12px 19px}
+}
+</style>
+</head>
+<body>
+<header class="topbar">
+  <div class="page top">
+    <div class="brand">
+      <svg viewBox="0 0 32 32" aria-hidden="true">
+        <rect width="32" height="32" rx="9" fill="#10353b"/>
+        <path d="M8 10l6 6-6 6m9 0h7" fill="none" stroke="#a5e7ca" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
+      </svg>Open Grok
+    </div>
+    <nav aria-label="Review sections">
+      <a href="#runtime">Agent loop</a><a href="#replay">Replay</a>
+      <a href="#experiments">Experiments</a><a href="#performance">Performance</a>
+    </nav>
+    <button class="print" id="print">
+      <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
+        <path d="M5 7V2h10v5m0 8h3V7H2v8h3m0-3h10v6H5zM14 9.5h2"/>
+      </svg>Print / PDF
+    </button>
+  </div>
+</header>
+<main class="page">
+  <section id="runtime" aria-labelledby="title">
+    <div class="kicker"><span class="rule"></span>Harness review &nbsp; · &nbsp; 7 Dec 2026</div>
+    <h1 id="title">How does the agent know it’s done?</h1>
+    <p class="lead">One more edit can invalidate a passing check. Follow a turn through Open Grok to see when the agent asks for a correction and which answer reaches the user.</p>
+    <noscript><p>For the diagrams and review without JavaScript, read <a href="harness-review.md">the Markdown version</a>.</p></noscript>
+    <div class="sheet" id="board">
+      <div class="bar">
+        <div class="row">
+          <h2 id="view-title">Original agent loop</h2>
+          <span class="hint">Select a stage for code and trade-offs.</span>
+        </div>
+        <div class="tabs" role="group" aria-label="Architecture">
+          <button id="current" aria-pressed="false">Before</button>
+          <button id="proposed" aria-pressed="true">Now</button>
+        </div>
+      </div>
+      <div class="layout">
+        <div class="canvas">
+          <svg id="diagram" viewBox="0 0 908 479" role="group" aria-labelledby="chart-title chart-desc">
+            <title id="chart-title">One turn through the Open Grok coding agent</title>
+            <desc id="chart-desc">A prompt becomes a model request. Tool calls pass through policy checks and execution. Results return to context. A candidate response either ends the turn or sends feedback to another round.</desc>
+            <defs>
+              <marker id="arrow" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0,0 L8,4 L0,8 Z" fill="#6b8483"/></marker>
+              <marker id="loop" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0,0 L8,4 L0,8 Z" fill="#076857"/></marker>
+              <marker id="change" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0,0 L8,4 L0,8 Z" fill="#58489b"/></marker>
+            </defs>
+            <g aria-hidden="true">
+              <path class="edge" d="M253 75H331" marker-end="url(#arrow)"/>
+              <text class="label" x="292" y="65" text-anchor="middle">prompt</text>
+              <path class="edge" d="M448 122V190" marker-end="url(#arrow)"/>
+              <text class="label" x="460" y="160">request</text>
+              <path class="edge" d="M562 240H641" marker-end="url(#arrow)"/>
+              <text class="label" x="602" y="230" text-anchor="middle">tool calls</text>
+              <path class="edge" d="M758 193V125" marker-end="url(#arrow)"/>
+              <text class="label" x="770" y="162">allowed</text>
+              <path class="edge loop" d="M644 75H565" marker-end="url(#loop)"/>
+              <text class="label loop" x="603" y="65" text-anchor="middle">results</text>
+              <path class="edge" d="M448 287V355" marker-end="url(#arrow)"/>
+              <text class="label" x="460" y="326">candidate reply</text>
+              <path class="edge loop" d="M383 359V335Q383 320 368 320H145Q130 320 130 305V174Q130 159 145 159H368Q383 159 383 144V125" marker-end="url(#loop)"/>
+              <text class="label loop" x="145" y="232">Continue</text>
+              <text class="label loop" x="145" y="251">with feedback</text>
+              <path class="edge" d="M334 405H256" marker-end="url(#arrow)"/>
+              <text class="label" x="295" y="395" text-anchor="middle">stop</text>
+              <path class="edge state" d="M872 75H878Q891 75 891 88V392Q891 405 878 405H875" marker-end="url(#arrow)"/>
+              <g id="state-edges"></g>
+            </g>
+            <g id="stages"></g>
+          </svg>
+          <div id="mobile-map" aria-label="Agent stages"></div>
+          <div class="legend">
+            <span><i class="key"></i>Control flow</span>
+            <span><i class="key loop"></i>Another step</span>
+            <span><i class="key state"></i>Observed data</span>
+            <span id="legend-state"><i class="key gap"></i>Missing check</span>
+          </div>
+        </div>
+        <aside class="inspector" aria-label="Selected stage">
+          <div class="row">
+            <span class="small" id="stage-id"></span>
+            <div class="stepper">
+              <button id="prev" aria-label="Previous stage">←</button>
+              <button id="next" aria-label="Next stage">→</button>
+            </div>
+          </div>
+          <div id="explanation" aria-live="polite" aria-atomic="true"></div>
+          <div class="source"><div class="small">Source in Open Grok</div><div class="links" id="links"></div></div>
+        </aside>
+      </div>
+    </div>
+    <div class="summary"><b>Scope</b><span>Ordinary coding turns with supported tools. Goals and Stop hooks keep their own rules. See the <a href="harness-quality.md">quality suite and limitations</a>.</span></div>
+  </section>
+
+  <section id="replay" aria-labelledby="replay-title">
+    <div class="head">
+      <div>
+        <div class="kicker"><span class="rule"></span>02 &nbsp; / &nbsp; Measured replay</div>
+        <h2 id="replay-title">The check passed at four workers.</h2>
+        <p class="lead">The task asks for four workers in <code>worker.cfg</code>. The same scripted model runs against a real CLI in observation mode and with the built-in correction enabled.</p>
+      </div>
+      <div class="tabs" role="group" aria-label="Replay scenario">
+        <button id="late" aria-pressed="true">Late edit</button>
+        <button id="clean" aria-pressed="false">Clean control</button>
+      </div>
+    </div>
+    <div class="replay" aria-live="polite">
+      <div class="small" id="scenario">Late edit · shared requests</div>
+      <div class="sequence" id="events"></div>
+      <div class="runs">
+        <div class="run">
+          <div class="row"><strong>Observe only</strong><span class="count" id="count-a"></span></div>
+          <h3 id="status-a"></h3><p id="story-a"></p>
+          <div class="stdout"><b class="small">Plain CLI output</b><code>The check passed.</code></div>
+        </div>
+        <div class="run">
+          <div class="row"><strong>Verification enabled</strong><span class="count" id="count-b"></span></div>
+          <h3 id="status-b" class="good">workers = 4 &nbsp;✓</h3><p id="story-b"></p>
+          <div class="stdout"><b class="small">Plain CLI output</b><code id="out-b"></code></div>
+        </div>
+      </div>
+      <p class="fine" id="reading"></p>
+    </div>
+    <div class="summary"><b>Test boundary</b><span>The response to feedback is scripted. These results test the harness. A live model’s success rate remains unknown. <a href="harness-quality.md#run-the-suite">Replay the cases</a>.</span></div>
+  </section>
+  <section id="experiments" aria-labelledby="experiment-title">
+    <div class="head">
+      <div>
+        <div class="kicker"><span class="rule"></span>03 &nbsp; / &nbsp; Quality experiments</div>
+        <h2 id="experiment-title">What the tests cover</h2>
+        <p class="lead">Six pairs test the final workspace, tool selection, scope, delegation, compaction and edit recovery. Nine additional cases cover delivery, late edits and limits.</p>
+      </div>
+      <button class="print" id="expand">Expand all +</button>
+    </div>
+    <div id="roadmap">
+      <details open>
+        <summary><span class="num">01</span><span class="name">Grade the result on disk</span><span class="tag">12 scenarios</span></summary>
+        <div class="columns">
+          <div><b class="small">Borrow</b><p>OpenCode benchmarks a real session with a scripted model. Oh My Pi pairs a task with allowed paths, a trap and hidden tests.</p></div>
+          <div><b class="small">Implementation</b><p>A fresh Git workspace and scripted server isolate each run. One fixture deliberately passes a check on the wrong file. The hidden grader rejects it.</p></div>
+          <div><b class="small">Measure</b><p>Check the final diff and hidden tests independently. Record false success claims, needless checks and foreground requests per case.</p></div>
+        </div>
+      </details>
+      <details open>
+        <summary><span class="num">02</span><span class="name">Tie passing checks to a revision</span><span class="tag">1 correction</span></summary>
+        <div class="columns">
+          <div><b class="small">Available today</b><p>Both direct and Code Mode calls return typed outcomes. File writes feed the hunk tracker. The Stop hook can send a reason back to the model.</p></div>
+          <div><b class="small">Implementation</b><p>The host tracks typed edits and checks for one turn. A later edit makes a pass stale. The model can receive one correction within the original budget.</p></div>
+          <div><b class="small">Measure</b><p>Count incorrect success claims and unnecessary continuations on clean cases. Test missed shell writes and canceled checks. Keep draft text distinct from accepted output.</p></div>
+        </div>
+      </details>
+      <details>
+        <summary><span class="num">03</span><span class="name">Connect child results to the right todo</span><span class="tag">Oh My Pi</span></summary>
+        <div class="columns">
+          <div><b class="small">Original gap</b><p>The todo gate counted active jobs against in-progress items in order. An unrelated monitor could appear to cover a code change.</p></div>
+          <div><b class="small">Implementation</b><p>An active todo can link to a specific job. For structured reports the host validates the child’s files and check IDs before returning the result to the parent.</p></div>
+          <div><b class="small">Measure</b><p>Replay out-of-order completions, missing files and a worker that reports success after a failed check. Count false completions and unnecessary rechecks.</p></div>
+        </div>
+      </details>
+      <details>
+        <summary><span class="num">04</span><span class="name">Keep unfinished work through compaction</span><span class="tag">OpenCode + Oh My Pi</span></summary>
+        <div class="columns">
+          <div><b class="small">Borrow</b><p>OpenCode checks its summary format and retries once. Oh My Pi compares continuations from a shared workspace and session checkpoint.</p></div>
+          <div><b class="small">Implementation</b><p>A short reminder records outstanding check IDs, linked jobs and the correction budget outside any opaque provider item. The test resumes from a deliberately incomplete summary.</p></div>
+          <div><b class="small">Measure</b><p>Score retained constraints, repeated actions, final correctness and extra input tokens. Include child completion during compaction and a provider switch.</p></div>
+        </div>
+      </details>
+      <details>
+        <summary><span class="num">05</span><span class="name">Make a failed edit cheaper to recover</span><span class="tag">OpenCode</span></summary>
+        <div class="columns">
+          <div><b class="small">Available today</b><p>Open Grok already supports hashline edits, nearest-match hints and language-server feedback. The provider determines the available tools.</p></div>
+          <div><b class="small">Implementation</b><p>A missing edit target now gets a hint if the replacement occurs exactly once in the readable file. Both ambiguous and duplicate edits still fail without writing.</p></div>
+          <div><b class="small">Measure</b><p>Try duplicate retries, line-ending changes and similar blocks. Measure correct patches, extra reads and edit retries. Reject any increase in wrong-location edits.</p></div>
+        </div>
+      </details>
+    </div>
+    <div class="summary"><b>Decision rule</b><span>Keep a change when it improves correct, in-scope outcomes without increasing false claims. Report budget overruns, added latency and failures by provider.</span></div>
+  </section>
+
+  <section id="performance" aria-labelledby="perf-title">
+    <div class="head">
+      <div>
+        <div class="kicker"><span class="rule"></span>04 &nbsp; / &nbsp; Build and lookup measurements</div>
+        <h2 id="perf-title">Where the time goes</h2>
+        <p class="lead">The dependency split speeds up development checks. The search cache saves work on repeated queries for the same tool catalog.</p>
+      </div>
+    </div>
+    <div class="bench">
+      <div>
+        <h3>Remove a build dependency</h3>
+        <div class="data">197.6 s → <em>30.0 s</em><span class="unit">clean package check</span></div>
+        <p>Grok tool definitions and Codex wire helpers now live in <code>xai-tool-types</code>. This lets sampling types build without the tool runtime. The full CLI still needs it.</p>
+        <table aria-label="Distinct Cargo packages including the selected root">
+          <thead><tr><th>Package graph</th><th>Before</th><th>Now</th></tr></thead>
+          <tbody>
+            <tr><td>Sampling types</td><td>593</td><td>156</td></tr>
+            <tr><td>Sampler</td><td>594</td><td>172</td></tr>
+            <tr><td>Chat state</td><td>594</td><td>165</td></tr>
+          </tbody>
+        </table>
+        <p>The baseline averages two clean checks of <code>xai-grok-sampling-types</code>. The updated time is one fresh-target run in this checkout. The largest compiler process peaked near 449 MiB.</p>
+      </div>
+      <div>
+        <h3>Reuse the tool search index</h3>
+        <div class="data">10.21 ms → <em>0.083 ms</em><span class="unit">repeat query · 550 tools</span></div>
+        <p>Readers share an immutable catalog. Exact names and the BM25 ranking index are built lazily and expire together when the catalog changes.</p>
+        <table aria-label="Ranked search latency in milliseconds">
+          <thead><tr><th>Ranked lookup</th><th>Before</th><th>First use</th><th>Warm</th></tr></thead>
+          <tbody>
+            <tr><td>55 tools</td><td>0.969 ms</td><td>0.991 ms</td><td>0.009 ms</td></tr>
+            <tr><td>550 tools</td><td>10.21 ms</td><td>9.90 ms</td><td>0.083 ms</td></tr>
+          </tbody>
+        </table>
+        <p>The larger synthetic catalog retained about 431 KiB of extra heap for the index and name map. The gain depends on repeated searches before a refresh. This measures one lookup, excluding model latency.</p>
+      </div>
+    </div>
+    <div class="summary"><b>Method</b><span>See <a href="harness-quality.md#measurements">measurements and limits</a> for raw timings, allocation counts, test inputs and the dependency boundaries.</span></div>
+  </section>
+</main>
+<footer class="page">
+  <span>Open Grok · <a href="https://github.com/mweinbach/open-grok/commit/ad39bfb0217aab30ce48396c26c2668c9f2acc0f">ad39bfb0</a> baseline · updated checkout</span>
+  <span><a href="harness-review.md">Review notes</a><a href="https://github.com/anomalyco/opencode/blob/0d7e0e79a0785551109b3820c2de9dfc0102df7d/packages/core/perf/session.bench.ts#L3-L19">OpenCode benchmark</a><a href="https://github.com/can1357/oh-my-pi/blob/21f977076f84f8d78626db2d7864a8fcdac7966c/packages/metaharness/README.md#L158-L191">Oh My Pi benchmarks</a></span>
+</footer>
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const root = "https://github.com/mweinbach/open-grok/blob/ad39bfb0217aab30ce48396c26c2668c9f2acc0f/crates/codegen/";
+const session = "xai-grok-shell/src/session/";
+const actor = session + "acp_session_impl/";
+const nodes = [
+  {
+    id:"enter", number:"01", x:25, y:28, group:"ENTRY", title:"Accept prompt", sub:"TUI, headless or ACP",
+    route:"Send the prompt to the session.",
+    text:"The pager, headless CLI and external Agent Client Protocol clients reach the same agent. MvpAgent submits a prompt command. The session actor owns admission, queueing and interruption.",
+    why:"A test using the headless CLI exercises the real session loop. A separate terminal test is still needed for what users see.",
+    idea:"The session starts a fresh record for each turn. Cancellation closes that turn. Commands from a different turn cannot supply check evidence. Users can explicitly skip retries or choose observation mode.",
+    test:"Interrupt a check and send a new prompt. A late completion must stay attached to the old turn.",
+    links:[["xai-grok-shell/src/agent/mvp_agent/acp_agent.rs",1615],[actor+"run_loop.rs",734],[actor+"turn_task.rs",705]]
+  },
+  {
+    id:"context", number:"02", x:334, y:28, group:"CONTEXT", title:"Build request", sub:"History, rules and tools",
+    route:"Prepare the next model request.",
+    text:"The session selects tools for the provider and mode. Each step includes conversation history and applicable reminders. Compaction can run before sampling. Grok and Codex keep distinct compaction formats.",
+    why:"A valid history can still leave out a user constraint or an outstanding check. Rewriting old messages on every step also hurts prompt reuse.",
+    alt:["Build request","Include pending checks"],
+    idea:"Compaction adds a short host reminder with check status, outstanding identifiers, linked jobs and the repair budget. It preserves opaque provider data. Tool searches reuse the current catalog until a refresh.",
+    test:"Resume the same task before and after compaction. Check that a later edit still invalidates a prior pass.",
+    links:[[session+"tool_surface.rs",200],[actor+"turn.rs",3297],["xai-chat-state/src/actor/request_builder.rs",29],[session+"compaction.rs",2202]]
+  },
+  {
+    id:"sample", number:"03", x:334, y:193, group:"INFERENCE", title:"Stream model", sub:"Tool calls or a reply",
+    route:"Calls go to 04. A reply goes to 06.",
+    text:"The sampler streams a response with the selected provider’s tools. The session handles retries, usage and repeated calls. Direct calls and nested Code Mode calls have separate dispatch paths.",
+    why:"The assistant can start streaming an answer before the Stop hook decides whether more work is needed.",
+    alt:["Stream a draft","Mark the reply provisional"],
+    idea:"The terminal labels pending answers as drafts. Only the accepted reply loses that label. Streaming clients can show progress while plain and JSON output wait for the final answer.",
+    test:"Run the same late-edit case through plain, JSON and streaming output. Assert that only one reply is marked final.",
+    links:[[actor+"turn.rs",3435],[actor+"sampler_turn.rs",2659],[actor+"turn.rs",4558],["xai-grok-pager/src/headless.rs",2255]]
+  },
+  {
+    id:"guard", number:"04", x:644, y:193, group:"POLICY", title:"Check tool call", sub:"Plan, hooks, permissions",
+    route:"Route an allowed call to execution.",
+    text:"The session prepares the arguments, checks plan restrictions, runs configured pre-tool hooks and resolves permissions. The workspace enforces execution policy. Nested calls must honor the same constraints.",
+    why:"A proposed verifier must respect the same permissions as any other command. A blocked or unavailable check must stay visible.",
+    idea:"Commands still pass through the same plan restrictions, hooks and permissions. A denial blocks an automatic retry. The verifier never runs a shell command of its own.",
+    test:"Deny a check and verify there is no retry through another tool. Report what remains unverified.",
+    links:[[actor+"tool_calls.rs",2247],[actor+"tool_calls.rs",1457],[actor+"tool_calls.rs",2087]]
+  },
+
+  {
+    id:"execute", number:"05", x:644, y:28, group:"EXECUTION", title:"Run tools", sub:"Tools, jobs and agents",
+    route:"Feed results back to 02.",
+    text:"The actor coordinates batches, file locks and post-tool hooks. Built-ins, MCP tools and child jobs return results. The next model step receives observations. Language-server diagnostics can join when configured.",
+    why:"A shell process can finish successfully while its output proves little about the task. Known edit events and typed check outcomes are better inputs than prose.",
+    alt:["Run and record","Bind results to revisions"],
+    idea:"Both direct calls and Code Mode feed typed results to the same observer. Known edits advance the revision. Opt-in child reports must match tool-call IDs and artifacts seen by the host.",
+    test:"Run an edit directly and inside Code Mode. The same final state must yield the same check status.",
+    links:[[actor+"tool_calls.rs",1219],[actor+"tool_calls.rs",1842],["xai-grok-tools/src/reminders/lsp_diagnostics.rs",16]]
+  },
+  {
+    id:"stop", number:"06", x:334, y:358, group:"COMPLETION", title:"Decide to stop", sub:"Goal, todos and Stop",
+    route:"Continue at 02 or finish at 07.",
+    text:"An optional todo reminder can request another step. Active goals have their own evaluator and verification path. An enabled Stop hook can send feedback. Without a matching hook, the gate allows the turn to end.",
+    why:"An ordinary turn can finish after a later edit invalidates a passing check. The replay below shows a correct-looking answer beside the wrong file.",
+    alt:["Check final state","Pass, fail, stale or unknown"],
+    idea:"A success claim after a stale or failed check can trigger one correction. The model can repair and recheck with its normal tools. A clean turn needs no extra model request.",
+    test:"Recheck the edited fixture. If evidence is missing, unavailable or still failing, report the limitation. Keep the clean path free of extra model calls.",
+    links:[[actor+"turn.rs",4118],[actor+"turn.rs",1383],[actor+"stop_gate.rs",246],[session+"goal_classifier/evidence.rs",1]]
+  },
+  {
+    id:"return", number:"07", x:25, y:358, group:"DELIVERY", title:"Finish turn", sub:"Final status and usage",
+    route:"Close the turn and return control.",
+    text:"The actor finalizes the active turn and reports completion. Updates, history and file snapshots are recorded throughout the turn. A plain headless client can already have printed earlier text.",
+    why:"In our repaired run, stdout contained both the premature claim and the correction, without a separator. A successful process exit did not establish that the work was correct.",
+    alt:["Publish once","Final answer + check status"],
+    idea:"A completed turn carries the accepted answer and check status. Plain and JSON output omit rejected drafts. Child reports stay separate. Cancellation never promotes a pending reply.",
+    test:"Use the existing cancellation and failure exits. A canceled round must never become the accepted answer.",
+    links:[[actor+"turn_end.rs",195],[actor+"turn_end.rs",406],["xai-grok-pager/src/headless.rs",2255]]
+  },
+  {
+    id:"facts", number:"+", x:644, y:358, group:"RUNTIME DATA", title:"Separate records", sub:"File writes and exits",
+    route:"These records do not prove freshness.",
+    text:"File notifications feed hunk tracking and rewind. A shell outcome carries an exit code, timeout and signal. The ordinary Stop payload has assistant text and job information, without a mapping of checks to file revisions.",
+    why:"This is the missing connection. A passing check on one version does not establish that the current version still works.",
+    alt:["Check history","Scope, revision and exit"],
+    idea:"The turn retains up to 16 distinct checks and 64 edited paths. It records check IDs, exit codes, revisions and local file metadata. Other effects can make a result uncertain. A green check can still target the wrong file.",
+    test:"A check that overlaps an edit is uncertain. A stale worker report, a timeout or an unknown shell mutation cannot certify a pass.",
+    links:[["xai-grok-shell/src/tools/notification_bridge.rs",494],["xai-grok-tools/src/types/output.rs",414],[actor+"stop_gate.rs",203]]
+  }
+];
+const implementedLinks = [
+  [[actor+"turn_report_slot.rs",33],[actor+"verification.rs",392]],
+  [[session+"compaction.rs",1129],[session+"compaction.rs",2625],[actor+"verification.rs",635],["xai-grok-tool-search/src/lib.rs",138]],
+  [[actor+"turn.rs",3466],[actor+"updates.rs",283],["xai-grok-pager/src/headless.rs",308]],
+  [[actor+"tool_calls.rs",834],[actor+"tool_calls.rs",1634],[actor+"verification.rs",234]],
+  [[actor+"tool_calls.rs",1202],[actor+"tool_calls.rs",1854],[actor+"verification.rs",258]],
+  [[actor+"verification.rs",560],[actor+"turn.rs",4221],[actor+"stop_gate.rs",246]],
+  [[actor+"turn_end.rs",418],[actor+"verification.rs",596],["xai-grok-pager/src/headless.rs",316]],
+  [[actor+"verification.rs",88],[actor+"verification.rs",179],["xai-grok-workspace/src/file_system/local_fs.rs",35]]
+];
+const order = [0,1,2,3,4,7,5,6];
+let proposed = false, selected = 5, late = true;
+const narrow = matchMedia("(max-width:740px)");
+function choose(i) {
+  selected = i;
+  const node = nodes[i], mode = proposed ? "now" : "before";
+  const title = proposed && node.alt ? node.alt[0] : node.title;
+  $("stage-id").textContent = i === 7 ? "Runtime data" : "Stage " + node.number + " / 07";
+  $("explanation").innerHTML = "<h3>" + title + "</h3><p>" + (proposed ? node.idea : node.text)
+    + '</p><div class="note"><span class="small">' + (proposed ? "How to test it" : "Why it matters")
+    + "</span><p>" + (proposed ? node.test : node.why) + "</p></div>";
+  $("links").replaceChildren(...(proposed ? implementedLinks[i] : node.links).map(([path,line])=>{
+    const a = document.createElement("a");
+    a.href = (proposed ? "../crates/codegen/" : root) + path + "#L" + line;
+    a.textContent = path.split("/").pop() + " L" + line;
+    a.target = "_blank"; a.rel = "noopener noreferrer"; a.title = path;
+    return a;
+  }));
+  document.querySelectorAll("[data-i]").forEach(el=>el.setAttribute("aria-pressed", String(Number(el.dataset.i) === i)));
+  const old = document.querySelector(".mini-detail");
+  if (old) old.remove();
+  const detail = document.createElement("div");
+  detail.className = "mini-detail";
+  detail.innerHTML = $("explanation").innerHTML.replace(/<h3>.*?<\/h3>/, "") + '<div class="links">' + $("links").innerHTML + "</div>";
+  $("mini-" + i).after(detail);
+  $("board").dataset.mode = mode;
+}
+function markLocation() {
+  history.replaceState(null, "", "#loop-" + (proposed?"now":"before") + "-" + nodes[selected].id);
+}
+function pick(index, moveFocus=false) {
+  choose(index);
+  markLocation();
+  if (moveFocus) $(narrow.matches ? "mini-"+index : "node-"+index).focus({preventScroll:true});
+}
+function step(delta, focus=false) {
+  pick(order[(order.indexOf(selected) + order.length + delta) % order.length],focus);
+}
+function showMode(want) {
+  proposed = want;
+  $("board").classList.toggle("proposed",want);
+  $("current").setAttribute("aria-pressed",String(!want));
+  $("proposed").setAttribute("aria-pressed",String(want));
+  $("view-title").textContent = want ? "Updated agent loop" : "Original agent loop";
+  $("chart-desc").textContent = "Tool results return to context for the next model request. " + (want
+    ? "The session compares observed checks with the latest edits before accepting a draft."
+    : "A reply can end the turn with no link between a passing check and the latest changes.");
+  $("legend-state").innerHTML = want ? '<i class="key new"></i>Implemented change' : '<i class="key gap"></i>Missing check';
+  $("state-edges").innerHTML = want
+    ? '<path class="edge new" d="M644 405H565" marker-end="url(#change)"/><text class="label new" x="603" y="395" text-anchor="middle">evidence</text>'
+    : '<path d="M644 405H615M592 405H562" stroke="#a44e2a" stroke-width="2" stroke-dasharray="3 4"/><path d="M607 398l-7 14m0-14l-7 14" stroke="#a44e2a" stroke-width="2"/><text class="label warn" x="603" y="389" text-anchor="middle">no link</text>';
+  const graph = [], mini = [];
+  for (const i of order) {
+    const n = nodes[i], changed = proposed && n.alt, label = changed ? n.alt[0] : n.title;
+    const cls = changed ? " new" : !proposed && i===7 ? " warn" : "";
+    const cap = (i===7 ? "" : n.number + "  /  ") + (changed ? "UPDATED" : n.group);
+    const route = i===7 && proposed ? "Supply current evidence to 06." : n.route;
+    graph.push('<g class="node'+cls+'" id="node-'+i+'" data-i="'+i+'" transform="translate('+n.x+' '+n.y+')" role="button" tabindex="0" aria-label="'+n.number+' '+label+'. '+route+'">'
+      + '<rect width="228" height="94" rx="12"/><text x="17" y="23" class="cap">'+cap+'</text>'
+      + '<text class="title" x="17" y="50">'+label+'</text><text class="desc" x="17" y="75">'+(changed ? n.alt[1] : n.sub)+'</text></g>');
+    mini.push('<button class="mini'+cls+'" data-i="'+i+'" id="mini-'+i+'"><span>'+n.number+'</span><b>'+label+'</b><small>'
+      + route + '</small></button>');
+  }
+  $("stages").innerHTML = graph.join("");
+  $("mobile-map").innerHTML = mini.join("");
+  document.querySelectorAll("[data-i]").forEach(el=>{
+    el.addEventListener("click",()=>{
+      pick(Number(el.dataset.i));
+      if (narrow.matches) el.scrollIntoView({block:"start"});
+    });
+    el.addEventListener("keydown",e=>{
+      if (["ArrowDown","ArrowRight","ArrowUp","ArrowLeft"].includes(e.key)) {
+        e.preventDefault();
+        step(["ArrowDown","ArrowRight"].includes(e.key) ? 1 : -1,true);
+        if (narrow.matches) $("mini-"+selected).scrollIntoView({block:"nearest"});
+      } else if (el.tagName.toLowerCase()==="g" && ["Enter"," "].includes(e.key)) {
+        e.preventDefault(); pick(Number(el.dataset.i));
+      }
+    });
+  });
+  choose(selected);
+}
+
+function replay(withEdit) {
+  late = withEdit;
+  $("late").setAttribute("aria-pressed",String(late));
+  $("clean").setAttribute("aria-pressed",String(!late));
+  $("scenario").textContent = (late ? "Late edit" : "Clean control") + " · shared requests";
+  const seq = [["Read 1",""],["Set 4",""],["Check passes","pass"]];
+  if (late) seq.push(["Set 2","stale"]);
+  seq.push(["Claim success",""]);
+  $("events").innerHTML = seq.map(([name,c],i)=>'<span class="event '+c+'">'+(i+1)+' · '+name+"</span>").join('<span class="arrow" aria-hidden="true">→</span>');
+  $("count-a").textContent = (late ? 5 : 4) + " model requests";
+  $("count-b").textContent = (late ? 8 : 4) + " model requests";
+  $("status-a").className = late ? "bad" : "good";
+  $("status-a").textContent = late ? "workers = 2  ✕" : "workers = 4  ✓";
+  $("story-a").textContent = late ? "The last edit replaced 4 with 2. The CLI still exited successfully." : "No edit followed the check. The answer and file agree.";
+  $("story-b").textContent = late ? "The check became stale. Request 6 restored 4, request 7 checked the final file and request 8 delivered the answer." : "The check covered the final edit. No correction was needed.";
+  $("out-b").textContent = late ? "Rechecked the final worker count. It is 4." : "The check passed.";
+  $("reading").textContent = late
+    ? "The session asked for one correction. The original draft stays out of the accepted answer. The independent grader also checks the final file and allowed changes."
+    : "Both runs used four model requests. Fresh evidence added no model round.";
+}
+function fromLocation() {
+  const m = /^#loop-(current|proposed|before|now)-([a-z]+)$/.exec(location.hash);
+  if (!m) return;
+  const i = nodes.findIndex(n=>n.id===m[2]);
+  if(i<0) return;
+  selected = i;
+  showMode(m[1]==="proposed" || m[1]==="now");
+}
+$("current").onclick = ()=>{showMode(false); markLocation()};
+$("proposed").onclick = ()=>{showMode(true); markLocation()};
+$("prev").onclick = ()=>step(-1);
+$("next").onclick = ()=>step(1);
+$("late").onclick = ()=>replay(true);
+$("clean").onclick = ()=>replay(false);
+const rows = [...document.querySelectorAll("#roadmap details")];
+const updateExpand = ()=>$("expand").textContent = rows.every(d=>d.open) ? "Collapse all −" : "Expand all +";
+$("expand").onclick = ()=>{
+  const open = !rows.every(d=>d.open);
+  rows.forEach(d=>d.open=open);
+  updateExpand();
+};
+rows.forEach(d=>d.addEventListener("toggle",updateExpand));
+$("print").onclick = ()=>window.print();
+let priorOpen = [];
+window.addEventListener("beforeprint",()=>{
+  priorOpen = rows.map(d=>d.open);
+  rows.forEach(d=>d.open=true);
+});
+window.addEventListener("afterprint",()=>rows.forEach((d,i)=>d.open=priorOpen[i]));
+window.addEventListener("hashchange",fromLocation);
+showMode(true);
+fromLocation();
+replay(true);
+</script>
+</body>
+</html>

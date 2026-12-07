@@ -52,16 +52,18 @@ async fn use_tool_actor() -> (
 }
 
 fn seed(actor: &SessionActor, schema: serde_json::Value) {
-    actor.tool_metadata_snapshot.lock().unwrap().tools.push(
-        crate::session::tool_index::ToolMetadata {
+    let mut snapshot = crate::session::tool_index::ToolMetadataSnapshot::default();
+    snapshot
+        .tools
+        .push(crate::session::tool_index::ToolMetadata {
             qualified_name: SPLUNK.to_owned(),
             server_name: "splunk".to_owned(),
             tool_name: "RunSearch".to_owned(),
             description: String::new(),
             parameters: vec!["input".to_owned()],
             input_schema: schema,
-        },
-    );
+        });
+    *actor.tool_metadata_snapshot.lock().unwrap() = snapshot.into();
 }
 
 async fn prepare(actor: &SessionActor, name: &str, arguments: &str) -> PreparedToolCall {

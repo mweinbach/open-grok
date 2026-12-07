@@ -46,6 +46,25 @@ pub type SessionSourceFactory = fn(PathBuf) -> Box<dyn SessionSource>;
 /// Always called from a blocking thread.
 pub type ContentExtractor = fn(&Path) -> io::Result<(String, u64)>;
 
+/// Streaming extraction with a decoded-byte budget. Return `None` when the
+/// budget is exceeded, so bootstrap can retain an existing full-text row.
+pub type BoundedContentExtractor = fn(&Path, u64) -> io::Result<Option<(String, u64)>>;
+
+#[derive(Clone, Copy)]
+pub(crate) enum Extractor {
+    Plain(ContentExtractor),
+    Bounded(BoundedContentExtractor),
+}
+
+impl Extractor {
+    pub(crate) fn read(self, path: &Path, limit: u64) -> io::Result<Option<(String, u64)>> {
+        match self {
+            Self::Plain(extract) => extract(path).map(Some),
+            Self::Bounded(extract) => extract(path, limit),
+        }
+    }
+}
+
 /// Asked before this crate creates the database, indexes into it, or reads it. Deletes ignore it.
 /// Asked at each decision rather than read once, because a host can turn the index off long
 /// after the manager has started.

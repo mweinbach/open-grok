@@ -20,7 +20,6 @@ pub mod git_info;
 pub mod headless;
 pub mod hyperlink_route;
 pub mod inline_media_ffmpeg;
-pub mod input;
 pub mod input_log;
 pub mod mcp_cmd;
 pub mod memory_cmd;
@@ -48,7 +47,6 @@ pub mod plugin_cmd;
 pub mod pty_wrap;
 pub mod recent_dirs;
 pub mod scrollback;
-pub mod search;
 pub mod sessions_cmd;
 pub mod settings;
 pub mod share_cmd;
@@ -70,6 +68,8 @@ pub use xai_grok_pager_render::{
     appearance, clipboard, gboom, glyphs, host, link_opener, modal_window_state, prompt_images,
     render, syntax, terminal, theme, util,
 };
+pub use xai_grok_pager_search as search;
+pub use xai_grok_pager_widgets::{input, key};
 pub mod trace_cmd;
 pub mod tracing;
 pub mod unified_log;

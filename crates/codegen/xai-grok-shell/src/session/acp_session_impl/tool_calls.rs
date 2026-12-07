@@ -829,6 +829,12 @@ impl SessionActor {
                     }
                 }
                 Err(tool_loop) => {
+                    if matches!(
+                        tool_loop,
+                        ToolLoop::PermissionReject { .. } | ToolLoop::HookDenied { .. }
+                    ) {
+                        self.turn_report.verification.borrow_mut().repair_blocked = true;
+                    }
                     self.events.tool_finished();
                     if let Some((server, tool)) =
                         crate::session::mcp_servers::parse_mcp_tool_name(&call_name)
@@ -920,6 +926,7 @@ impl SessionActor {
         let display_cwd = self.display_cwd.get().cloned();
         let hook_stop_token = self.current_hook_stop_token();
         let plan_mode = self.plan_mode.clone();
+        let verification_window = self.verification_window(&approved).await;
         let dispatch_futures: Vec<_> = approved
             .iter()
             .enumerate()
@@ -1192,6 +1199,7 @@ impl SessionActor {
             let prepared = approved_slots[idx]
                 .take()
                 .expect("dispatch index should match an approved slot exactly once");
+            self.observe_tool(&verification_window, &prepared, result.as_ref().ok());
             self.signals_handle().record_tool_call(&prepared.tool_name);
             let tool_call_id = if prepared.call_id.is_empty() {
                 tracing::warn!(
@@ -1623,6 +1631,7 @@ impl SessionActor {
                 match result.map_err(|error| error.to_string())? {
                     Ok(prepared) => prepared,
                     Err(ToolLoop::PermissionReject { tool_name: rejected_tool, reason }) => {
+                        self.turn_report.verification.borrow_mut().repair_blocked = true;
                         self.record_code_mode_nested_abort(
                             &identity,
                             NestedTurnAbort::PermissionReject {
@@ -1637,6 +1646,7 @@ impl SessionActor {
                         return Err(format!("permission rejected for `{tool_name}`: {reason}"));
                     }
                     Err(ToolLoop::HookDenied { hook_name }) => {
+                        self.turn_report.verification.borrow_mut().repair_blocked = true;
                         return Err(format!("hook `{hook_name}` denied `{tool_name}`"));
                     }
                     Err(ToolLoop::HookStop(stop)) => {
@@ -1792,6 +1802,9 @@ impl SessionActor {
             )
             .await
         };
+        let verification_window = self
+            .verification_window(std::slice::from_ref(&prepared))
+            .await;
         let (result, was_cancelled, wait_aborted) = tokio::select! {
             biased;
             _ = cancellation_token.cancelled() => {
@@ -1838,6 +1851,7 @@ impl SessionActor {
         drop(wait_guard);
 
         let duration_ms = tool_started_at.elapsed().as_millis() as u64;
+        self.observe_tool(&verification_window, &prepared, result.as_ref().ok());
         if let Ok(tool_result) = &result {
             crate::session::telemetry::record_completed_tool_output(
                 &tool_result.output,

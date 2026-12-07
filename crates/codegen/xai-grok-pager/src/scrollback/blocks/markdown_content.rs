@@ -189,6 +189,11 @@ impl MarkdownContent {
         self.state.borrow().renderer.source().to_string()
     }
 
+    /// Compare the accepted response with a streamed draft without copying it.
+    pub(crate) fn matches_source(&self, answer: &str) -> bool {
+        self.state.borrow().renderer.source() == expand_tabs(answer).as_ref()
+    }
+
     /// Whether the source markdown is empty (zero-alloc, unlike `text()`).
     pub fn is_empty(&self) -> bool {
         self.state.borrow().renderer.source().is_empty()

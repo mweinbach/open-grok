@@ -7,7 +7,7 @@ Launches grok agent stdio in isolated environments ($HOME override)
 with pre-populated memory files. Tests the entire memory lifecycle:
 indexing, search, embeddings, flush, session-end, compaction, pruning.
 
-The script auto-builds the binary (release + dev features) before running.
+The script builds the open-grok release binary before running.
 Requires: cargo, rg (ripgrep).
 
 Usage:
@@ -21,7 +21,7 @@ Usage:
     python3 crates/codegen/xai-grok-shell/tests/memory_integration/run_tests.py test_fts_search_quality
 
     # Skip build (use pre-built binary):
-    GROK_BINARY=/path/to/xai-grok-pager python3 run_tests.py --fast
+    GROK_BINARY=/path/to/open-grok python3 run_tests.py --fast
 """
 
 import json
@@ -1013,7 +1013,7 @@ def test_memory_log_events():
                 fail(f"log missing: {ev}")
 
         if not log:
-            fail("memory.log empty (--features dev not enabled?)")
+            fail("memory.log empty")
         else:
             lines = log.strip().split("\n")
             ok(f"memory.log has {len(lines)} line(s)")
@@ -1035,7 +1035,7 @@ def test_memory_log_contains_session_id():
 
         log = env.memory_log()
         if not log:
-            skip("memory.log empty (--features dev not enabled?)")
+            skip("memory.log empty")
             return
 
         # Log should contain structured fields — at least the MEMORY_INIT event
@@ -2575,26 +2575,30 @@ def find_repo_root():
 
 
 def build_binary():
-    """Build xai-grok-pager with --features dev --release. Returns binary path."""
+    """Build only the open-grok CLI and return its path."""
     repo = find_repo_root()
     if not repo:
         print(f"{R}Could not find repo root (no Cargo.toml + crates/ above cwd){N}")
         sys.exit(1)
 
-    binary = os.path.join(repo, "target", "release", "xai-grok-pager")
+    target = os.environ.get("CARGO_TARGET_DIR", "target")
+    binary = os.path.join(repo, target, "release", "open-grok")
 
-    # Find rg for GROK_SHELL_BUNDLE_RG_PATH
-    rg = shutil.which("rg")
+    # The tools crate owns the bundled ripgrep executable.
+    rg = os.environ.get("GROK_TOOLS_BUNDLE_RG_PATH") or shutil.which("rg")
     if not rg:
         print(f"{R}rg (ripgrep) not found — required for build{N}")
         sys.exit(1)
 
     env = os.environ.copy()
-    env["GROK_SHELL_BUNDLE_RG_PATH"] = rg
+    env["GROK_TOOLS_BUNDLE_RG_PATH"] = rg
 
-    print(f"{B}Building xai-grok-pager (release + dev)...{N}")
+    print(f"{B}Building open-grok (release)...{N}")
     result = subprocess.run(
-        ["cargo", "build", "-p", "xai-grok-pager", "--features", "dev", "--release"],
+        [
+            "cargo", "build", "--locked", "--release",
+            "-p", "xai-grok-pager-bin", "--bin", "open-grok",
+        ],
         cwd=repo,
         env=env,
     )

@@ -28,6 +28,9 @@ pub struct NotificationMeta {
     /// echoes it on every notification it emits while processing that
     /// prompt. Used to drop chunks for cancelled / rewound turns.
     pub prompt_id: Option<String>,
+    /// The shell can still reject this answer at the end of the turn.
+    #[serde(default)]
+    pub provisional: bool,
     /// Whether this notification is historical replay from `session/load`.
     pub is_replay: bool,
     /// Raw `eventId` string (`"{sessionId}-{counter}"`). Tracked per session
@@ -134,6 +137,10 @@ impl NotificationMeta {
                 .get("promptId")
                 .and_then(|v| v.as_str())
                 .map(|s| s.to_string()),
+            provisional: m
+                .get("provisional")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
             is_replay: m.get("isReplay").and_then(|v| v.as_bool()).unwrap_or(false),
             event_id,
             event_seq,

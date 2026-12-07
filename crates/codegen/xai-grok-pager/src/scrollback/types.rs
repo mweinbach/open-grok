@@ -275,21 +275,7 @@ impl BlockLine {
     }
 }
 
-/// Flatten a rendered line's spans into the plain text drawn on that row.
-/// Shared by selection-text derivation and the search-highlight post-pass.
-pub fn line_plain_text(line: &Line) -> String {
-    let mut out = String::new();
-    line_plain_text_into(line, &mut out);
-    out
-}
-
-/// Append a rendered line's plain text to `out`, reusing its capacity. Lets the
-/// per-frame highlight pass avoid a fresh allocation for every visible row.
-pub fn line_plain_text_into(line: &Line, out: &mut String) {
-    for span in &line.spans {
-        out.push_str(span.content.as_ref());
-    }
-}
+pub use crate::render::line_utils::{line_plain_text, line_plain_text_into};
 
 pub fn derive_selection_text(line: &BlockLine) -> String {
     if let Some(text) = &line.selection_text {

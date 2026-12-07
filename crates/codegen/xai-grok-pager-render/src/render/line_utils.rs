@@ -7,6 +7,22 @@ use unicode_width::UnicodeWidthStr;
 pub use super::tool_paths::{path_basename, path_for_tool_header, shorten_path};
 pub use crate::util::byte_offset_at_width;
 
+/// Flatten a rendered line's spans into the plain text drawn on that row.
+/// Shared by selection-text derivation and the search-highlight post-pass.
+pub fn line_plain_text(line: &Line) -> String {
+    let mut out = String::new();
+    line_plain_text_into(line, &mut out);
+    out
+}
+
+/// Append a rendered line's plain text to `out`, reusing its capacity. Lets the
+/// per-frame highlight pass avoid a fresh allocation for every visible row.
+pub fn line_plain_text_into(line: &Line, out: &mut String) {
+    for span in &line.spans {
+        out.push_str(span.content.as_ref());
+    }
+}
+
 /// Clone a borrowed ratatui `Line` into an owned `'static` line.
 pub fn line_to_static(line: &Line<'_>) -> Line<'static> {
     Line {

@@ -41,6 +41,7 @@ pub(crate) struct MessagesReducer {
     blocks: Vec<ContentBlock>,
     open_kind: Option<TextKind>,
     open_text: String,
+    provisional: bool,
     msg_seq: u64,
     /// Assistant frames flushed this turn; gates the `result.result` final-text fallback.
     assistant_frames: u64,
@@ -83,6 +84,7 @@ impl MessagesReducer {
             blocks: Vec::new(),
             open_kind: None,
             open_text: String::new(),
+            provisional: false,
             msg_seq: 0,
             assistant_frames: 0,
             completed_responses: 0,
@@ -299,7 +301,11 @@ impl MessagesReducer {
         };
         self.assistant_frames += 1;
         self.completed_responses += 1;
-        Some(to_line(&MessagesLine::Assistant(frame)))
+        let mut line = to_line(&MessagesLine::Assistant(frame));
+        if std::mem::take(&mut self.provisional) {
+            line["provisional"] = true.into();
+        }
+        Some(line)
     }
 
     /// Drop all per-response state so none leaks onto a later response.
@@ -489,6 +495,7 @@ impl Reducer for MessagesReducer {
 
     fn reduce(&mut self, event: StreamEvent) -> Vec<Value> {
         let mut out = Vec::new();
+        let draft = matches!(event, StreamEvent::AgentDraft(_));
         // Metadata accumulates before init; `ResponseCompleted` must not force init.
         let is_metadata = matches!(
             event,
@@ -517,10 +524,11 @@ impl Reducer for MessagesReducer {
                 }
             }
             // Skip empty chunks so the partial block index can never desync.
-            StreamEvent::AgentMessage(text) if text.is_empty() => {}
+            StreamEvent::AgentMessage(text) | StreamEvent::AgentDraft(text) if text.is_empty() => {}
             StreamEvent::AgentThought(text) if text.is_empty() => {}
-            StreamEvent::AgentMessage(text) => {
+            StreamEvent::AgentMessage(text) | StreamEvent::AgentDraft(text) => {
                 self.flush_boundary(&mut out);
+                self.provisional |= draft;
                 self.partial_signature_only_block(&mut out);
                 if self.include_partials() && self.open_kind.is_some_and(|k| k != TextKind::Text) {
                     self.partial_close_block(&mut out);

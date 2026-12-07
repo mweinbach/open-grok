@@ -296,7 +296,7 @@ fn sanitize_paths(paths: Vec<String>) -> Vec<String> {
     paths
 }
 
-fn extract_command(arguments: &serde_json::Value) -> Option<&str> {
+pub(crate) fn extract_command(arguments: &serde_json::Value) -> Option<&str> {
     arguments
         .get("command")
         .or_else(|| arguments.get("cmd"))
@@ -323,7 +323,7 @@ fn is_search_replace_tool(name: &str) -> bool {
     )
 }
 
-fn structured_process_status(
+pub(crate) fn structured_process_status(
     value: &serde_json::Value,
     depth: usize,
 ) -> Option<(Option<i32>, Option<bool>)> {

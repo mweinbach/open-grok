@@ -42,7 +42,9 @@ use crate::agent::feedback_client::{
 use crate::session::feedback::{
     FeedbackEvaluation, FeedbackHeuristics, FeedbackRequest, FeedbackTier, TriggerCondition,
 };
-use crate::session::signals::{SessionSignalsActor, SessionSignalsHandle, TurnDeltaSnapshot};
+use crate::session::signals::{
+    SessionSignalsActor, SessionSignalsHandle, TurnDeltaSnapshot, UploadQueueSnapshot,
+};
 
 use prod_mc_cli_chat_proxy_types::feedback_types::{
     ClientType, ContextType, CreateFeedbackRequestInput, FeedbackContent, FeedbackMode,
@@ -808,7 +810,16 @@ impl FeedbackManager {
         }
 
         if let Some(stats) = self.upload_queue_stats.get() {
-            self.signals_handle.snapshot_gcs_queue(stats);
+            self.signals_handle.snapshot_gcs_queue(UploadQueueSnapshot {
+                enqueued: stats.enqueued.load(Ordering::Relaxed),
+                uploaded: stats.uploaded.load(Ordering::Relaxed),
+                failed: stats.failed.load(Ordering::Relaxed),
+                fallbacks: stats.enqueue_fallbacks.load(Ordering::Relaxed),
+                circuit_breaker_trips: stats.circuit_breaker_trips.load(Ordering::Relaxed),
+                pending: stats.pending.load(Ordering::Relaxed),
+                pending_bytes: stats.pending_bytes.load(Ordering::Relaxed),
+                orphans_cleaned: xai_file_utils::queue::last_orphans_cleaned(),
+            });
         }
 
         let Some(signals) = self.signals_handle.snapshot().await else {

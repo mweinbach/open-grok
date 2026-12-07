@@ -18,7 +18,7 @@
           "content": "fix open review issues"
         }
       ],
-      "backing_task_count": 0,
+      "live_task_ids": [],
       "expected_gate_decision": "nudge",
       "expected_reason": "in_flight",
       "expected_reminder_contains": [

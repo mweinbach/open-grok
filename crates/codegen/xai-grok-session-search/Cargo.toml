@@ -21,10 +21,12 @@ tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
 tracing = { workspace = true }
 uuid = { workspace = true, features = ["v4"] }
 xai-grok-config = { workspace = true }
-xai-grok-telemetry = { workspace = true }
+xai-grok-unified-log = { path = "../xai-grok-unified-log" }
 xai-sqlite-journal = { workspace = true }
 
 [dev-dependencies]
+ctor = { workspace = true }
+serial_test = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread"] }
 

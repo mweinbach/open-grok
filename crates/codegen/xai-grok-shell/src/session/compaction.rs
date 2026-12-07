@@ -1124,6 +1124,9 @@ impl SessionActor {
                 }
                 _ => None,
             });
+        // Keep evidence outside opaque provider data and persist the exact
+        // same history that the actor will install.
+        let active_plan = self.append_recovery_context(&mut replacement).await;
         self.persist_compaction_checkpoint_durable(
             &replacement,
             prompt_index_at_compaction,
@@ -1160,9 +1163,7 @@ impl SessionActor {
         let _ = self
             .notifications
             .persistence_tx
-            .send(PersistenceMsg::PlanState(
-                crate::tools::todo::TodoState::default(),
-            ));
+            .send(PersistenceMsg::PlanState(active_plan));
         self.agent
             .borrow()
             .tool_bridge()
@@ -2610,7 +2611,7 @@ impl SessionActor {
         } else {
             self.startup_hints.inherited_prefix_len.unwrap_or(0)
         };
-        let compacted_history = if prefix_len == 0 {
+        let mut compacted_history = if prefix_len == 0 {
             compacted_history
         } else {
             self.resolve_forked_compacted_history(
@@ -2621,6 +2622,7 @@ impl SessionActor {
             )
             .await
         };
+        let active_plan = self.append_recovery_context(&mut compacted_history).await;
         // Persist the exact resolved history (including any preserved inherited
         // fork prefix) and wait for durable checkpoint ack BEFORE mutating
         // ChatState or emitting the CompactionCheckpoint marker.
@@ -2677,9 +2679,7 @@ impl SessionActor {
         let _ = self
             .notifications
             .persistence_tx
-            .send(PersistenceMsg::PlanState(
-                crate::tools::todo::TodoState::default(),
-            ));
+            .send(PersistenceMsg::PlanState(active_plan));
         self.agent
             .borrow()
             .tool_bridge()

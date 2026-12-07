@@ -40,6 +40,8 @@ pub(crate) fn attach_structured_output(
 /// One event from the agent stream, independent of transport; the single input every reducer folds.
 pub(crate) enum StreamEvent {
     AgentMessage(String),
+    /// Progress that still awaits the turn's acceptance gates.
+    AgentDraft(String),
     AgentThought(String),
     ToolCall(ToolCallEvent),
     ToolCallUpdate(ToolCallUpdateEvent),

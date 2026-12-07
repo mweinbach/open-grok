@@ -279,6 +279,11 @@ impl SessionActor {
         if let Some(idx) = chunk_index {
             obj.insert("chunkId".to_string(), idx.into());
         }
+        if matches!(update, acp::SessionUpdate::AgentMessageChunk(_))
+            && self.turn_report.verification.borrow().provisional
+        {
+            obj.insert("provisional".to_string(), true.into());
+        }
         if is_replay {
             obj.insert("isReplay".to_string(), true.into());
         }

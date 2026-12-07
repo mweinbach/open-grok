@@ -12,6 +12,7 @@ default-bazel = []
 memory-log = []
 
 [dependencies]
+xai-grok-unified-log = { path = "../xai-grok-unified-log" }
 anyhow = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

@@ -269,6 +269,8 @@ mod hook_dispatch;
 use hook_dispatch::*;
 #[path = "acp_session_impl/turn_report_slot.rs"]
 mod turn_report_slot;
+#[path = "acp_session_impl/verification.rs"]
+mod verification;
 use turn_report_slot::{CommitOutcome, TurnEpoch, TurnReportClaim};
 #[path = "acp_session_impl/turn_end_hooks.rs"]
 mod turn_end_hooks;
@@ -1151,7 +1153,7 @@ pub(crate) struct SessionActor {
     pub(crate) initial_client_mcp_servers: std::cell::RefCell<Vec<acp::McpServer>>,
     /// Shared MCP tool metadata for the BM25 search index. Updated after MCP init.
     pub(crate) tool_metadata_snapshot:
-        Arc<std::sync::Mutex<crate::session::tool_index::ToolMetadataSnapshot>>,
+        Arc<std::sync::Mutex<crate::session::tool_index::ToolCatalog>>,
     /// Tracks which servers have been announced via system-reminder, for
     /// change detection. Maps server_name -> (tool_count, description_hash).
     pub(crate) mcp_announcements: Mutex<crate::session::announcement_state::McpAnnounced>,
@@ -1824,7 +1826,7 @@ mod managed_gateway_descriptor_tests {
             ));
         }
         let snapshot = Arc::new(std::sync::Mutex::new(
-            crate::session::tool_index::ToolMetadataSnapshot::default(),
+            crate::session::tool_index::ToolCatalog::default(),
         ));
         refresh_mcp_snapshot_for_test(bridge, mcp_state, managed, snapshot.clone()).await;
         let snapshot = snapshot.lock().unwrap();
@@ -1889,7 +1891,7 @@ mod managed_gateway_descriptor_tests {
             ));
         }
         let snapshot = Arc::new(std::sync::Mutex::new(
-            crate::session::tool_index::ToolMetadataSnapshot::default(),
+            crate::session::tool_index::ToolCatalog::default(),
         ));
         let disabled: std::collections::HashMap<String, std::collections::HashSet<String>> =
             std::collections::HashMap::from([
@@ -2397,7 +2399,7 @@ mod managed_gateway_tool_tests {
             ));
         }
         let snapshot = Arc::new(std::sync::Mutex::new(
-            crate::session::tool_index::ToolMetadataSnapshot::default(),
+            crate::session::tool_index::ToolCatalog::default(),
         ));
         refresh_mcp_snapshot_for_test(bridge.clone(), mcp_state, managed, snapshot.clone()).await;
         let catalog = bridge
@@ -2457,7 +2459,7 @@ mod managed_gateway_tool_tests {
             ));
         }
         let snapshot = Arc::new(std::sync::Mutex::new(
-            crate::session::tool_index::ToolMetadataSnapshot::default(),
+            crate::session::tool_index::ToolCatalog::default(),
         ));
         let disabled: std::collections::HashMap<String, std::collections::HashSet<String>> =
             std::collections::HashMap::from([
