@@ -31,7 +31,7 @@ pub(crate) const CODEX_MODELS_CACHE_FILE: &str = "codex_models_cache.json";
 pub(crate) const CODEX_CLIENT_VERSION_ENV: &str = "OPENGROK_CODEX_CLIENT_VERSION";
 /// Codex compatibility version advertised to the backend. This is independent
 /// from Open Grok's package version and the source revisions recorded in the port docs.
-pub(crate) const DEFAULT_CODEX_CLIENT_VERSION: &str = "0.167.0-alpha.3";
+pub(crate) const DEFAULT_CODEX_CLIENT_VERSION: &str = "0.177.3";
 const CODEX_MODELS_CACHE_TTL: Duration = Duration::from_secs(300);
 const CODEX_MODELS_REFRESH_TIMEOUT: Duration = Duration::from_secs(5);
 const REFRESH_TIMED_OUT: &str = "Codex models refresh timed out";
@@ -1370,7 +1370,7 @@ mod tests {
         assert_eq!(requests.len(), 1);
         assert_eq!(
             requests[0].query.get("client_version").map(String::as_str),
-            Some("0.167.0")
+            Some("0.177.3")
         );
         assert_eq!(
             requests[0].authorization.as_deref(),
@@ -1378,14 +1378,14 @@ mod tests {
         );
         assert_eq!(requests[0].account_id.as_deref(), Some("workspace-1"));
         assert_eq!(requests[0].fedramp.as_deref(), Some("true"));
-        assert_eq!(requests[0].version.as_deref(), Some("0.167.0-alpha.3"));
+        assert_eq!(requests[0].version.as_deref(), Some("0.177.3"));
         assert_eq!(
             requests[0].originator.as_deref(),
             Some(codex_auth::CODEX_ORIGINATOR)
         );
         assert_eq!(
             requests[0].user_agent.as_deref(),
-            Some("codex_cli_rs/0.167.0-alpha.3")
+            Some("codex_cli_rs/0.177.3")
         );
         assert_eq!(requests[0].xai_token_auth, None);
         assert_eq!(requests[0].x_api_key, None);

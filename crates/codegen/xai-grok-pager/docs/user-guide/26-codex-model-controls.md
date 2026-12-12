@@ -1,6 +1,10 @@
 # Codex context and persistent work
 
-Open Grok uses the Codex 0.167.0 catalog. GPT-6.1 Sol and Terra, GPT-6 Astra,
+Open Grok requests the live catalog as Codex 0.177.3 so accounts with access
+to GPT-6.3 Astra can see it in `/model`. If you set `OPENGROK_CODEX_CLIENT_VERSION`
+to an older version, unset it and restart Open Grok to use the default.
+
+The bundled catalog is based on Codex 0.167.0. GPT-6.1 Sol and Terra, GPT-6 Astra,
 Sol and Luna, and the GPT-5.6 family are available in the offline picker for
 Codex accounts. When connected, the live catalog controls reasoning, tools and
 service tiers. Ultra uses the model's advertised multi-agent effort. Max remains Max.
